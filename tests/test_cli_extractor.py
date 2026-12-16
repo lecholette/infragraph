@@ -229,3 +229,38 @@ def test_ip_permissions_structured_cidrs_trigger_cli001(
     ]
     assert "tok=abc" not in cli["attrs_json"]
     assert "Description" not in cli["attrs_json"]
+
+
+DASH_SECRETS = ("DashLeakLiteral1", "DashLeakLiteral2")
+
+
+def test_cli_dash_prefixed_secrets_not_persisted_or_emitted(
+    tmp_path: Path, capsys
+) -> None:
+    db = _sync("sec_regressions/cli_dash_secrets", tmp_path)
+    table_text = _all_table_text(db)
+    for secret in DASH_SECRETS:
+        assert secret not in table_text
+    for line in range(1, 3):
+        for fmt in ("xml", "json", "markdown"):
+            assert (
+                main(
+                    [
+                        "slice",
+                        "--db",
+                        str(db),
+                        f"cli.deploy.sh:{line}",
+                        "--format",
+                        fmt,
+                    ]
+                )
+                == 0
+            )
+            out = capsys.readouterr().out
+            for secret in DASH_SECRETS:
+                assert secret not in out
+    for fmt in ("markdown", "json", "sarif"):
+        main(["exposure", "--db", str(db), "--format", fmt])
+        out = capsys.readouterr().out
+        for secret in DASH_SECRETS:
+            assert secret not in out

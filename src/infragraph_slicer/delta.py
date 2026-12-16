@@ -217,17 +217,17 @@ def _findings_diff(
 
 def _port_key(
     rule: IngressRule,
-) -> tuple[str, int | None, int | None]:
-    return (rule.sg, rule.from_port, rule.to_port)
+) -> tuple[str, str, int | None, int | None]:
+    return (rule.sg, rule.sg_instance, rule.from_port, rule.to_port)
 
 
 def _port_classes(
     rules: list[IngressRule],
-) -> dict[tuple[str, int | None, int | None], str]:
-    groups: dict[tuple[str, int | None, int | None], list[str]] = {}
+) -> dict[tuple[str, str, int | None, int | None], str]:
+    groups: dict[tuple[str, str, int | None, int | None], list[str]] = {}
     for rule in rules:
         groups.setdefault(_port_key(rule), []).extend(rule.cidrs)
-    out: dict[tuple[str, int | None, int | None], str] = {}
+    out: dict[tuple[str, str, int | None, int | None], str] = {}
     for key, cidrs in groups.items():
         if netcheck.union_is_internet(cidrs):
             out[key] = "internet"
@@ -240,9 +240,10 @@ def _port_classes(
 
 def _rule_identity(
     rule: IngressRule,
-) -> tuple[str, int | None, int | None, str, tuple[str, ...]]:
+) -> tuple[str, str, int | None, int | None, str, tuple[str, ...]]:
     return (
         rule.sg,
+        rule.sg_instance,
         rule.from_port,
         rule.to_port,
         rule.protocol,

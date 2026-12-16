@@ -602,16 +602,15 @@ def _group_cidrs(group: list[IngressRule]) -> tuple[str, ...]:
 
 
 def _ranked_ingress_groups(
-    rules: list[IngressRule], *, group_by_instance: bool = True
+    rules: list[IngressRule],
 ) -> dict[
     IngressGroupKey, tuple[IngressRule, str, tuple[str, ...], int]
 ]:
     groups: dict[IngressGroupKey, list[IngressRule]] = {}
     for rule in rules:
-        instance = rule.instance if group_by_instance else ""
         key: IngressGroupKey = (
             rule.sg,
-            instance,
+            rule.sg_instance,
             rule.from_port,
             rule.to_port,
         )
@@ -741,7 +740,7 @@ def _note_instance_disagreements(
 ) -> None:
     groups: dict[tuple[str, str], list[IngressRule]] = {}
     for rule in rules:
-        if rule.instance:
+        if rule.instance and rule.source == rule.sg:
             groups.setdefault((rule.sg, rule.source), []).append(rule)
     for grouped in groups.values():
         labels = {rule.instance for rule in grouped}
@@ -965,7 +964,7 @@ def _rule_exp007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     unresolved = [
         rule for rule in netcheck.ingress_rules(graph) if not rule.sg_resolved
     ]
-    ranked = _ranked_ingress_groups(unresolved, group_by_instance=False)
+    ranked = _ranked_ingress_groups(unresolved)
     for key in sorted(ranked, key=lambda item: (item[0], item[2], item[3])):
         rule, kind, cidrs, rule_count = ranked[key]
         why = (

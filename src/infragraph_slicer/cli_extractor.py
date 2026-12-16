@@ -64,6 +64,9 @@ ALLOWLIST_FLAGS = frozenset(
 BOOLEAN_FLAGS = frozenset({"--dry-run", "--no-dry-run", "--force", "--recursive"})
 POLICY_FLAGS = frozenset({"--policy", "--policy-document"})
 IP_PERMISSIONS_FLAG = "--ip-permissions"
+RECOGNIZED_FLAGS = (
+    ALLOWLIST_FLAGS | BOOLEAN_FLAGS | POLICY_FLAGS | {IP_PERMISSIONS_FLAG}
+)
 INNER_SECRET_RE = re.compile(
     r"(secret|password|passwd|token|key|credential|auth|private)", re.IGNORECASE
 )
@@ -388,7 +391,7 @@ def _flag_value(
 ) -> tuple[str | None, int]:
     if eq:
         return eq_value, 1
-    if index + 1 < len(tokens) and not _looks_like_flag(tokens[index + 1]):
+    if index + 1 < len(tokens):
         return tokens[index + 1], 2
     return None, 1
 
@@ -443,7 +446,7 @@ def _redact_args(tokens: list[str]) -> tuple[list[str], dict[str, Any]]:
             continue
         value, consumed = _flag_value(tokens, index, eq, eq_value)
         if value is None:
-            out.append(token)
+            out.append(token if name in RECOGNIZED_FLAGS else REDACTED)
             index += consumed
             continue
         rendered = _render_flag_value(name, value, structured)

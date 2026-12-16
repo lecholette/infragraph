@@ -262,3 +262,127 @@ def test_existing_fixtures_keep_exact_findings(tmp_path: Path) -> None:
     for name in sorted(names):
         result = _evaluate_path(FIXTURES / name, tmp_path / f"{name}.db")
         assert _rule_ids(result) == EXPECTED_FIXTURE_RULES[name], name
+
+
+def test_count_quarters_union_exp001_high(tmp_path: Path, capsys: Any) -> None:
+    fixture = REGRESSIONS / "count_quarters"
+    db = tmp_path / "count_quarters.db"
+    assert (
+        main(
+            [
+                "sync",
+                str(fixture),
+                "--db",
+                str(db),
+                "--plan",
+                str(fixture / "plan.json"),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    conn = store.connect(db)
+    try:
+        result = evaluate(conn)
+    finally:
+        conn.close()
+    findings = _exp001(result)
+    assert findings
+    assert findings[0].severity == "high"
+    assert any("0.0.0.0/2" in hop.why for hop in findings[0].path)
+
+
+def test_inline_rules_stay_keyed_per_sg_instance(tmp_path: Path) -> None:
+    from infragraph_slicer import netcheck
+    from infragraph_slicer.exposure import _Graph, _ranked_ingress_groups
+
+    stack = tmp_path / "stack"
+    stack.mkdir()
+    (stack / "main.tf").write_text(
+        'variable "cidrs" { type = list(list(string)) }\n'
+        'resource "aws_security_group" "db" {\n'
+        "  count = 2\n"
+        '  name  = "db-${count.index}"\n'
+        "  ingress {\n"
+        "    from_port   = 5432\n"
+        "    to_port     = 5432\n"
+        '    protocol    = "tcp"\n'
+        "    cidr_blocks = var.cidrs[count.index]\n"
+        "  }\n"
+        "}\n"
+        'resource "aws_db_instance" "main" {\n'
+        '  identifier             = "db"\n'
+        "  vpc_security_group_ids = ["
+        "aws_security_group.db[0].id, aws_security_group.db[1].id]\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    plan = {
+        "format_version": "1.2",
+        "terraform_version": "1.13.0",
+        "resource_changes": [
+            {
+                "address": f"aws_security_group.db[{index}]",
+                "mode": "managed",
+                "type": "aws_security_group",
+                "name": "db",
+                "index": index,
+                "change": {
+                    "actions": ["create"],
+                    "before": None,
+                    "after": {
+                        "name": f"db-{index}",
+                        "ingress": [
+                            {
+                                "from_port": 5432,
+                                "to_port": 5432,
+                                "protocol": "tcp",
+                                "cidr_blocks": [cidr],
+                            }
+                        ],
+                    },
+                    "after_unknown": {},
+                    "after_sensitive": {},
+                },
+            }
+            for index, cidr in enumerate(("0.0.0.0/1", "128.0.0.0/1"))
+        ]
+        + [
+            {
+                "address": "aws_db_instance.main",
+                "mode": "managed",
+                "type": "aws_db_instance",
+                "name": "main",
+                "change": {
+                    "actions": ["create"],
+                    "before": None,
+                    "after": {"identifier": "db"},
+                    "after_unknown": {},
+                    "after_sensitive": {},
+                },
+            }
+        ],
+    }
+    plan_path = stack / "plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    db = tmp_path / "stack.db"
+    sync_root(stack, db, plan_path=plan_path)
+    conn = store.connect(db)
+    try:
+        graph = _Graph(conn)
+        rules = netcheck.ingress_rules(graph)
+        ranked = _ranked_ingress_groups(rules)
+        result = evaluate(conn)
+    finally:
+        conn.close()
+    assert {key[:2] for key in ranked} == {
+        ("aws_security_group.db", "0"),
+        ("aws_security_group.db", "1"),
+    }
+    for key, (_rule, kind, cidrs, _count) in ranked.items():
+        assert kind == "internet"
+        expected = ("0.0.0.0/1",) if key[1] == "0" else ("128.0.0.0/1",)
+        assert cidrs == expected
+    exp001 = _exp001(result)
+    assert exp001
+    assert all(finding.severity == "high" for finding in exp001)

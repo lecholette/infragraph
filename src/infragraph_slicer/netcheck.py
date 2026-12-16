@@ -60,6 +60,7 @@ class IngressRule:
     value_source: str = ""
     sg_resolved: bool = True
     instance: str = ""
+    sg_instance: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -210,6 +211,7 @@ def _make_rule(
     protocol: Any,
     sg_resolved: bool = True,
     instance: str = "",
+    sg_instance: str = "",
 ) -> IngressRule | None:
     entries = _cidr_entries(container, cidr_attrs)
     if not entries:
@@ -231,6 +233,7 @@ def _make_rule(
         value_source=_value_source(graph, node, cidr_attrs, instance),
         sg_resolved=sg_resolved,
         instance=instance,
+        sg_instance=sg_instance,
     )
 
 
@@ -253,10 +256,31 @@ def _inline_rules(graph: GraphLike, node: NodeRecord) -> list[IngressRule]:
                     "protocol", container.get("ip_protocol")
                 ),
                 instance=instance,
+                sg_instance=instance,
             )
             if rule is not None:
                 rules.append(rule)
     return rules
+
+
+def _target_sg_instance(
+    graph: GraphLike,
+    target: NodeRecord,
+    variant: NodeRecord,
+    rule_instance: str,
+) -> str:
+    variants = _node_variants(graph, target)
+    if len(variants) <= 1:
+        return ""
+    labels = [label for label, _node in variants]
+    raw = variant.attrs.get("security_group_id")
+    if isinstance(raw, str):
+        for label in labels:
+            if f"[{label}]" in raw:
+                return label
+    if rule_instance in labels:
+        return rule_instance
+    return ""
 
 
 def _standalone_rules_for(
@@ -271,24 +295,24 @@ def _standalone_rules_for(
         (variant.attrs[a] for a in protocol_attrs if a in variant.attrs), None
     )
     targets = graph.resolved_targets(variant, ("security_group_id",))
-    keys: list[tuple[str, bool]] = [
-        (target.id, True)
+    keys: list[tuple[str, bool, str]] = [
+        (target.id, True, _target_sg_instance(graph, target, variant, instance))
         for target in targets
         if target.kind == "resource" and target.type in SG_TYPES
     ]
     keys.extend(
-        (f"data:{target.id}", False)
+        (f"data:{target.id}", False, "")
         for target in targets
         if target.kind == "data"
     )
     if not keys:
         raw = variant.attrs.get("security_group_id")
         if isinstance(raw, str) and raw and "${" not in raw:
-            keys = [(f"external:{raw}", False)]
+            keys = [(f"external:{raw}", False, "")]
         else:
-            keys = [(f"unresolved:{node.id}", False)]
+            keys = [(f"unresolved:{node.id}", False, "")]
     rules: list[IngressRule] = []
-    for sg_id, sg_resolved in keys:
+    for sg_id, sg_resolved, sg_instance in keys:
         rule = _make_rule(
             graph,
             sg_id=sg_id,
@@ -300,6 +324,7 @@ def _standalone_rules_for(
             to_port=variant.attrs.get("to_port"),
             protocol=protocol,
             instance=instance,
+            sg_instance=sg_instance,
         )
         if rule is not None:
             rules.append(rule)
