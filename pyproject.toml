@@ -29,3 +29,6 @@ testpaths = ["tests"]
 
 [tool.pyright]
 include = ["src"]
+venvPath = "."
+venv = ".venv"
+extraPaths = ["src"]

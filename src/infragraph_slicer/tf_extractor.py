@@ -1,0 +1,622 @@
+"""Terraform/OpenTofu .tf extraction into graph nodes and edges."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+import hcl2
+
+from infragraph_slicer import __version__
+from infragraph_slicer import store
+from infragraph_slicer.refs import extract_refs_with_meta
+from infragraph_slicer.store import (
+    DiagnosticRecord,
+    EdgeRecord,
+    FileRecord,
+    NodeRecord,
+    sha256_file,
+)
+
+META_KEYS = frozenset({"__is_block__", "__start_line__", "__end_line__"})
+NON_INPUT_ATTRS = frozenset(
+    {"source", "version", "providers", "count", "for_each", "depends_on"}
+)
+SKIP_DIRS = frozenset({".terraform", ".infragraph", "__pycache__"})
+SENSITIVE_KEY_RE = re.compile(r"(password|secret|token|private_key)", re.IGNORECASE)
+REDACTED = "<redacted>"
+SERIALIZATION_OPTIONS = hcl2.utils.SerializationOptions(
+    with_meta=True, strip_string_quotes=True
+)
+DERIVED_CODES = ("UNRESOLVED_REF", "DYNAMIC_REF")
+
+
+def unquote_label(value: str) -> str:
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    return value
+
+
+def _block_lines(body: dict[str, Any]) -> tuple[int, int]:
+    start = int(body.get("__start_line__", 0) or 0)
+    end = int(body.get("__end_line__", start) or start)
+    return start, end
+
+
+def _clean_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return _clean_dict(value)
+    if isinstance(value, list):
+        return [_clean_value(item) for item in value]
+    return value
+
+
+def _clean_dict(body: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in body.items():
+        if key in META_KEYS:
+            continue
+        if isinstance(key, str) and SENSITIVE_KEY_RE.search(key):
+            out[unquote_label(key)] = REDACTED
+        else:
+            out[str(key)] = _clean_value(value)
+    return out
+
+
+def _join(prefix: str, ident: str) -> str:
+    return f"{prefix}.{ident}" if prefix else ident
+
+
+def _skip_dir(name: str) -> bool:
+    return name.startswith(".") or name in SKIP_DIRS
+
+
+def _is_remote_source(source: str) -> bool:
+    return not (
+        source.startswith("./") or source.startswith("../") or source.startswith("/")
+    )
+
+
+def _make_node(
+    node_id: str,
+    kind: str,
+    node_type: str,
+    name: str,
+    module_prefix: str,
+    rel_path: str,
+    body: dict[str, Any],
+    attrs: dict[str, Any],
+) -> NodeRecord:
+    start, end = _block_lines(body)
+    return NodeRecord(
+        id=node_id,
+        kind=kind,
+        type=node_type,
+        name=name,
+        module_path=module_prefix,
+        file=rel_path,
+        start_line=start,
+        end_line=end,
+        attrs=attrs,
+    )
+
+
+def _collect_typed(
+    blocks: list[dict[str, Any]] | None,
+    kind: str,
+    prefix: str,
+    rel_path: str,
+) -> list[NodeRecord]:
+    nodes: list[NodeRecord] = []
+    for block in blocks or []:
+        for type_raw, named in block.items():
+            if type_raw in META_KEYS or not isinstance(named, dict):
+                continue
+            node_type = unquote_label(str(type_raw))
+            for name_raw, body in named.items():
+                if name_raw in META_KEYS or not isinstance(body, dict):
+                    continue
+                name = unquote_label(str(name_raw))
+                ident = f"{node_type}.{name}" if kind == "resource" else f"data.{node_type}.{name}"
+                nodes.append(
+                    _make_node(
+                        _join(prefix, ident),
+                        kind,
+                        node_type,
+                        name,
+                        prefix,
+                        rel_path,
+                        body,
+                        _clean_dict(body),
+                    )
+                )
+    return nodes
+
+
+def _collect_simple(
+    blocks: list[dict[str, Any]] | None,
+    kind: str,
+    singular_type: str,
+    prefix: str,
+    rel_path: str,
+) -> list[NodeRecord]:
+    nodes: list[NodeRecord] = []
+    for block in blocks or []:
+        for name_raw, body in block.items():
+            if name_raw in META_KEYS or not isinstance(body, dict):
+                continue
+            name = unquote_label(str(name_raw))
+            attrs = _clean_dict(body)
+            if singular_type == "variable" and attrs.get("sensitive") is True:
+                if "default" in attrs:
+                    attrs["default"] = REDACTED
+            id_kind = "var" if kind == "variable" else kind
+            nodes.append(
+                _make_node(
+                    _join(prefix, f"{id_kind}.{name}"),
+                    kind,
+                    singular_type,
+                    name,
+                    prefix,
+                    rel_path,
+                    body,
+                    attrs,
+                )
+            )
+    return nodes
+
+
+def _collect_locals(
+    blocks: list[dict[str, Any]] | None, prefix: str, rel_path: str
+) -> list[NodeRecord]:
+    nodes: list[NodeRecord] = []
+    for block in blocks or []:
+        for name_raw, value in block.items():
+            if name_raw in META_KEYS:
+                continue
+            name = unquote_label(str(name_raw))
+            nodes.append(
+                _make_node(
+                    _join(prefix, f"local.{name}"),
+                    "local",
+                    "local",
+                    name,
+                    prefix,
+                    rel_path,
+                    block,
+                    {"value": _clean_value(value)},
+                )
+            )
+    return nodes
+
+
+def _collect_providers(
+    blocks: list[dict[str, Any]] | None, prefix: str, rel_path: str
+) -> list[NodeRecord]:
+    nodes: list[NodeRecord] = []
+    for block in blocks or []:
+        for name_raw, body in block.items():
+            if name_raw in META_KEYS or not isinstance(body, dict):
+                continue
+            pname = unquote_label(str(name_raw))
+            attrs = _clean_dict(body)
+            alias_raw = attrs.get("alias")
+            alias = unquote_label(alias_raw) if isinstance(alias_raw, str) else None
+            ident = f"provider.{pname}" + (f".{alias}" if alias else "")
+            nodes.append(
+                _make_node(
+                    _join(prefix, ident),
+                    "provider",
+                    pname,
+                    alias or pname,
+                    prefix,
+                    rel_path,
+                    body,
+                    attrs,
+                )
+            )
+    return nodes
+
+
+def _collect_modules(
+    blocks: list[dict[str, Any]] | None,
+    prefix: str,
+    rel_path: str,
+    base_dir: Path,
+    diagnostics: list[DiagnosticRecord],
+) -> list[NodeRecord]:
+    nodes: list[NodeRecord] = []
+    for block in blocks or []:
+        for name_raw, body in block.items():
+            if name_raw in META_KEYS or not isinstance(body, dict):
+                continue
+            name = unquote_label(str(name_raw))
+            attrs = _clean_dict(body)
+            source = attrs.get("source", "")
+            source_str = source if isinstance(source, str) else str(source)
+            attrs["source"] = source_str
+            remote = _is_remote_source(source_str)
+            attrs["remote"] = remote
+            node = _make_node(
+                _join(prefix, f"module.{name}"),
+                "module",
+                "module",
+                name,
+                prefix,
+                rel_path,
+                body,
+                attrs,
+            )
+            nodes.append(node)
+            if remote:
+                diagnostics.append(
+                    DiagnosticRecord(
+                        rel_path,
+                        node.start_line,
+                        "REMOTE_MODULE",
+                        f"remote module source not fetched: {source_str}",
+                    )
+                )
+            elif not (base_dir / source_str).resolve().is_dir():
+                diagnostics.append(
+                    DiagnosticRecord(
+                        rel_path,
+                        node.start_line,
+                        "MODULE_NOT_FOUND",
+                        f"module source directory not found: {source_str}",
+                    )
+                )
+    return nodes
+
+
+def parse_tf_file(path: Path, rel_path: str, module_prefix: str) -> tuple[
+    list[NodeRecord], list[DiagnosticRecord]
+]:
+    """Parse one .tf file into nodes and structural diagnostics."""
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
+    except Exception as exc:  # noqa: BLE001 - untrusted input must never raise
+        return [], [DiagnosticRecord(rel_path, 0, "PARSE_ERROR", str(exc))]
+    diagnostics: list[DiagnosticRecord] = []
+    nodes: list[NodeRecord] = []
+    nodes += _collect_typed(data.get("resource"), "resource", module_prefix, rel_path)
+    nodes += _collect_typed(data.get("data"), "data", module_prefix, rel_path)
+    nodes += _collect_simple(
+        data.get("variable"), "variable", "variable", module_prefix, rel_path
+    )
+    nodes += _collect_simple(
+        data.get("output"), "output", "output", module_prefix, rel_path
+    )
+    nodes += _collect_locals(data.get("locals"), module_prefix, rel_path)
+    nodes += _collect_providers(data.get("provider"), module_prefix, rel_path)
+    nodes += _collect_modules(
+        data.get("module"), module_prefix, rel_path, path.parent, diagnostics
+    )
+    return nodes, diagnostics
+
+
+def _strip_expr(value: str) -> str:
+    text = value.strip()
+    if text.startswith("${") and text.endswith("}"):
+        text = text[2:-1]
+    return unquote_label(text).strip()
+
+
+def _resolve_ref(ref: str, prefix: str, node_ids: set[str]) -> str | None:
+    candidate = _join(prefix, ref)
+    if ref.startswith("module."):
+        parts = ref.split(".")
+        if len(parts) == 3:
+            candidate = _join(prefix, f"module.{parts[1]}.output.{parts[2]}")
+        elif len(parts) == 2:
+            candidate = _join(prefix, ref)
+    return candidate if candidate in node_ids else None
+
+
+def _iter_attr_refs(
+    node: NodeRecord, skip: frozenset[str]
+) -> Iterator[tuple[str, list[str], bool]]:
+    for attr, value in node.attrs.items():
+        if attr in skip or attr in META_KEYS:
+            continue
+        info = extract_refs_with_meta(value)
+        if info.refs or info.dynamic:
+            yield attr, info.refs, info.dynamic
+
+
+def _resolve_regular_node(
+    node: NodeRecord, node_ids: set[str]
+) -> tuple[list[EdgeRecord], list[DiagnosticRecord]]:
+    edges: list[EdgeRecord] = []
+    diags: list[DiagnosticRecord] = []
+    for attr, refs, dynamic in _iter_attr_refs(node, frozenset({"provider", "source"})):
+        if dynamic:
+            diags.append(
+                DiagnosticRecord(
+                    node.file, node.start_line, "DYNAMIC_REF", f"{node.id}.{attr}"
+                )
+            )
+        for ref in refs:
+            resolved = _resolve_ref(ref, node.module_path, node_ids)
+            if resolved is None:
+                diags.append(
+                    DiagnosticRecord(
+                        node.file,
+                        node.start_line,
+                        "UNRESOLVED_REF",
+                        f"{node.id}.{attr} -> {ref}",
+                    )
+                )
+                continue
+            kind = "DEPENDS_ON" if attr == "depends_on" else "REFERENCES"
+            if ref.startswith("module.") and kind == "REFERENCES":
+                kind = "MODULE_OUTPUT"
+            edges.append(
+                EdgeRecord(node.id, resolved, kind, attr, node.file, node.start_line)
+            )
+    return edges, diags
+
+
+def _resolve_module_node(
+    node: NodeRecord, node_ids: set[str]
+) -> tuple[list[EdgeRecord], list[DiagnosticRecord]]:
+    if node.attrs.get("remote") is True:
+        return [], []
+    edges: list[EdgeRecord] = []
+    diags: list[DiagnosticRecord] = []
+    for attr, refs, dynamic in _iter_attr_refs(node, NON_INPUT_ATTRS):
+        if dynamic:
+            diags.append(
+                DiagnosticRecord(
+                    node.file, node.start_line, "DYNAMIC_REF", f"{node.id}.{attr}"
+                )
+            )
+        input_id = f"{node.id}.var.{attr}"
+        for ref in refs:
+            resolved = _resolve_ref(ref, node.module_path, node_ids)
+            if resolved is None or input_id not in node_ids:
+                target = ref if resolved is None else input_id
+                diags.append(
+                    DiagnosticRecord(
+                        node.file,
+                        node.start_line,
+                        "UNRESOLVED_REF",
+                        f"{node.id}.{attr} -> {target}",
+                    )
+                )
+                continue
+            edges.append(
+                EdgeRecord(
+                    resolved, input_id, "MODULE_INPUT", attr, node.file, node.start_line
+                )
+            )
+            if ref.startswith("module."):
+                edges.append(
+                    EdgeRecord(
+                        node.id, resolved, "MODULE_OUTPUT", attr, node.file, node.start_line
+                    )
+                )
+    return edges, diags
+
+
+def _explicit_provider_id(node: NodeRecord) -> str | None:
+    raw = node.attrs.get("provider")
+    if not isinstance(raw, str):
+        return None
+    parts = _strip_expr(raw).split(".")
+    if not parts[0]:
+        return None
+    suffix = parts[1] if len(parts) == 2 and parts[1] else None
+    ident = f"provider.{parts[0]}" + (f".{suffix}" if suffix else "")
+    return _join(node.module_path, ident)
+
+
+def _provided_by_edges(node: NodeRecord, node_ids: set[str]) -> list[EdgeRecord]:
+    if node.kind not in ("resource", "data"):
+        return []
+    pid = _explicit_provider_id(node)
+    if pid is None:
+        pname = node.type.split("_")[0] if "_" in node.type else node.type
+        pid = _join(node.module_path, f"provider.{pname}")
+    if pid not in node_ids:
+        return []
+    return [EdgeRecord(node.id, pid, "PROVIDED_BY", "", node.file, node.start_line)]
+
+
+def resolve_graph(
+    nodes: list[NodeRecord],
+) -> tuple[list[EdgeRecord], list[DiagnosticRecord]]:
+    """Resolve references across all nodes into edges and diagnostics."""
+    node_ids = {n.id for n in nodes}
+    edges: list[EdgeRecord] = []
+    diags: list[DiagnosticRecord] = []
+    for node in nodes:
+        if node.kind == "module":
+            e, d = _resolve_module_node(node, node_ids)
+        elif node.kind == "provider":
+            e, d = [], []
+        else:
+            e, d = _resolve_regular_node(node, node_ids)
+        edges.extend(e)
+        edges.extend(_provided_by_edges(node, node_ids))
+        diags.extend(d)
+    return edges, diags
+
+
+def _recompute_graph(conn: sqlite3.Connection) -> None:
+    rows = conn.execute(
+        "SELECT id, kind, type, name, module_path, file, start_line, end_line, "
+        "attrs_json FROM nodes ORDER BY id"
+    ).fetchall()
+    nodes: list[NodeRecord] = []
+    for row in rows:
+        node_id, kind, node_type, name, module_path, file_name, start, end, raw = row
+        parsed: Any = json.loads(raw or "{}")
+        nodes.append(
+            NodeRecord(
+                str(node_id),
+                str(kind),
+                str(node_type),
+                str(name),
+                str(module_path),
+                str(file_name),
+                int(start),
+                int(end),
+                parsed if isinstance(parsed, dict) else {},
+            )
+        )
+    edges, diags = resolve_graph(nodes)
+    conn.execute("DELETE FROM diagnostics WHERE code IN (?, ?)", DERIVED_CODES)
+    store.replace_edges(conn, edges)
+    conn.executemany(
+        "INSERT INTO diagnostics(file, line, code, message) VALUES(?, ?, ?, ?)",
+        [(d.file, d.line, d.code, d.message) for d in diags],
+    )
+    conn.commit()
+
+
+def _module_meta(raw: Any) -> tuple[str, bool]:
+    if not isinstance(raw, dict):
+        return "", False
+    return str(raw.get("source", "")), bool(raw.get("remote"))
+
+
+def _stored_modules(
+    conn: sqlite3.Connection, rel_path: str
+) -> list[tuple[str, str, bool]]:
+    rows = conn.execute(
+        "SELECT id, attrs_json FROM nodes WHERE file = ? AND kind = 'module'",
+        (rel_path,),
+    ).fetchall()
+    out: list[tuple[str, str, bool]] = []
+    for row in rows:
+        node_id, attrs_json = row[0], row[1]
+        source, remote = _module_meta(json.loads(attrs_json or "{}"))
+        out.append((str(node_id), source, remote))
+    return out
+
+
+def _module_refs_from_nodes(nodes: list[NodeRecord]) -> list[tuple[str, str, bool]]:
+    return [
+        (n.id, str(n.attrs.get("source", "")), bool(n.attrs.get("remote")))
+        for n in nodes
+        if n.kind == "module"
+    ]
+
+
+def _process_file(
+    conn: sqlite3.Connection,
+    root_path: Path,
+    path: Path,
+    prefix: str,
+    stored_sha: dict[str, str],
+) -> tuple[bool, list[tuple[str, str, bool]]]:
+    rel = path.relative_to(root_path).as_posix()
+    sha = sha256_file(path)
+    if stored_sha.get(rel) == sha:
+        return False, _stored_modules(conn, rel)
+    nodes, diags = parse_tf_file(path, rel, prefix)
+    parse_error = next((d for d in diags if d.code == "PARSE_ERROR"), None)
+    error = parse_error.message if parse_error is not None else None
+    record = FileRecord(rel, sha, parse_error is None, error)
+    store.replace_file(conn, record, nodes, [], diags)
+    return True, _module_refs_from_nodes(nodes)
+
+
+def _tf_files_in(dir_path: Path) -> list[Path]:
+    return sorted(p for p in dir_path.iterdir() if p.is_file() and p.suffix == ".tf")
+
+
+def _child_targets(
+    dir_path: Path, stack: tuple[Path, ...], modules: list[tuple[str, str, bool]]
+) -> list[tuple[Path, str]]:
+    targets: list[tuple[Path, str]] = []
+    for module_id, source, remote in modules:
+        if remote:
+            continue
+        target = (dir_path / source).resolve()
+        if target.is_dir() and target not in stack:
+            targets.append((target, module_id))
+    return targets
+
+
+def _scan_dir(
+    conn: sqlite3.Connection,
+    root_path: Path,
+    dir_path: Path,
+    prefix: str,
+    stack: tuple[Path, ...],
+    stored_sha: dict[str, str],
+    seen: set[str],
+) -> tuple[list[tuple[Path, str, tuple[Path, ...]]], int, int]:
+    items: list[tuple[Path, str, tuple[Path, ...]]] = []
+    parsed = 0
+    skipped = 0
+    for path in _tf_files_in(dir_path):
+        seen.add(path.relative_to(root_path).as_posix())
+        was_parsed, modules = _process_file(conn, root_path, path, prefix, stored_sha)
+        parsed += 1 if was_parsed else 0
+        skipped += 0 if was_parsed else 1
+        for target, module_id in _child_targets(dir_path, stack, modules):
+            items.append((target, module_id, stack))
+    return items, parsed, skipped
+
+
+def _discover_and_parse(
+    conn: sqlite3.Connection, root_path: Path
+) -> tuple[set[str], int, int]:
+    stored_sha = store.get_files(conn)
+    seen: set[str] = set()
+    walked: set[tuple[Path, str]] = set()
+    queue: list[tuple[Path, str, tuple[Path, ...]]] = [(root_path, "", ())]
+    parsed = 0
+    skipped = 0
+    while queue:
+        dir_path, prefix, stack = queue.pop(0)
+        if dir_path in stack or (dir_path, prefix) in walked:
+            continue
+        walked.add((dir_path, prefix))
+        stack = stack + (dir_path,)
+        items, p, s = _scan_dir(
+            conn, root_path, dir_path, prefix, stack, stored_sha, seen
+        )
+        parsed += p
+        skipped += s
+        queue.extend(items)
+    return seen, parsed, skipped
+
+
+def sync_root(root: str | Path, db_path: str | Path) -> dict[str, int]:
+    """Index a Terraform root into SQLite, incrementally."""
+    root_path = Path(root).resolve()
+    conn = store.connect(db_path)
+    try:
+        seen, parsed, skipped = _discover_and_parse(conn, root_path)
+        stored = store.get_files(conn)
+        stale = [rel for rel in stored if rel not in seen]
+        if stale:
+            store.delete_stale_files(conn, stale)
+        _recompute_graph(conn)
+        store.set_meta(conn, "schema_version", str(store.SCHEMA_VERSION))
+        store.set_meta(conn, "root", str(root_path))
+        store.set_meta(
+            conn, "synced_at", datetime.now(timezone.utc).isoformat(timespec="seconds")
+        )
+        store.set_meta(conn, "tool_version", __version__)
+        conn.commit()
+        return {
+            "files_total": len(seen),
+            "files_parsed": parsed,
+            "files_skipped_unchanged": skipped,
+            "nodes": store.count_nodes(conn),
+            "edges": store.count_edges(conn),
+            "diagnostics": store.count_diagnostics(conn),
+        }
+    finally:
+        conn.close()

@@ -1,0 +1,274 @@
+"""SQLite graph store: schema, snapshot metadata, staleness check."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+SCHEMA_VERSION = 1
+
+
+class StaleSnapshotError(Exception):
+    """Raised when indexed files changed since the snapshot was synced."""
+
+    def __init__(self, changed: list[str], root: str) -> None:
+        self.changed = changed
+        self.root = root
+        super().__init__(f"{len(changed)} file(s) changed since sync: {', '.join(changed)}")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+CREATE TABLE IF NOT EXISTS files (
+    path TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    parsed_ok INTEGER NOT NULL DEFAULT 1,
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS nodes (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    type TEXT NOT NULL,
+    name TEXT NOT NULL,
+    module_path TEXT NOT NULL DEFAULT '',
+    file TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    attrs_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS edges (
+    src TEXT NOT NULL,
+    dst TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    attr TEXT NOT NULL DEFAULT '',
+    file TEXT NOT NULL DEFAULT '',
+    line INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS diagnostics (
+    file TEXT NOT NULL,
+    line INTEGER NOT NULL DEFAULT 0,
+    code TEXT NOT NULL,
+    message TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file);
+CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
+CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src);
+CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);
+CREATE INDEX IF NOT EXISTS idx_edges_file ON edges(file);
+CREATE INDEX IF NOT EXISTS idx_diag_file ON diagnostics(file);
+"""
+
+
+@dataclass(frozen=True)
+class NodeRecord:
+    id: str
+    kind: str
+    type: str
+    name: str
+    module_path: str
+    file: str
+    start_line: int
+    end_line: int
+    attrs: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class EdgeRecord:
+    src: str
+    dst: str
+    kind: str
+    attr: str
+    file: str
+    line: int
+
+
+@dataclass(frozen=True)
+class DiagnosticRecord:
+    file: str
+    line: int
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class FileRecord:
+    path: str
+    sha256: str
+    parsed_ok: bool
+    error: str | None
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    return sha256_bytes(path.read_bytes())
+
+
+def connect(db_path: str | Path) -> sqlite3.Connection:
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    ensure_schema(conn)
+    return conn
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    conn.commit()
+
+
+def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return None if row is None else str(row["value"])
+
+
+def get_files(conn: sqlite3.Connection) -> dict[str, str]:
+    """Return stored file path -> sha256."""
+    rows = conn.execute("SELECT path, sha256 FROM files").fetchall()
+    return {str(r["path"]): str(r["sha256"]) for r in rows}
+
+
+def replace_file(
+    conn: sqlite3.Connection,
+    file_record: FileRecord,
+    nodes: Sequence[NodeRecord],
+    edges: Sequence[EdgeRecord],
+    diagnostics: Sequence[DiagnosticRecord],
+) -> None:
+    """Replace all stored rows belonging to one file."""
+    path = file_record.path
+    conn.execute("DELETE FROM nodes WHERE file = ?", (path,))
+    conn.execute("DELETE FROM edges WHERE file = ?", (path,))
+    conn.execute("DELETE FROM diagnostics WHERE file = ?", (path,))
+    conn.execute(
+        "INSERT INTO files(path, sha256, parsed_ok, error) VALUES(?, ?, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, "
+        "parsed_ok = excluded.parsed_ok, error = excluded.error",
+        (path, file_record.sha256, 1 if file_record.parsed_ok else 0, file_record.error),
+    )
+    conn.executemany(
+        "INSERT OR REPLACE INTO nodes(id, kind, type, name, module_path, file, "
+        "start_line, end_line, attrs_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                n.id,
+                n.kind,
+                n.type,
+                n.name,
+                n.module_path,
+                n.file,
+                n.start_line,
+                n.end_line,
+                json.dumps(n.attrs, sort_keys=True, default=str),
+            )
+            for n in nodes
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO edges(src, dst, kind, attr, file, line) VALUES(?, ?, ?, ?, ?, ?)",
+        [(e.src, e.dst, e.kind, e.attr, e.file, e.line) for e in edges],
+    )
+    conn.executemany(
+        "INSERT INTO diagnostics(file, line, code, message) VALUES(?, ?, ?, ?)",
+        [(d.file, d.line, d.code, d.message) for d in diagnostics],
+    )
+    conn.commit()
+
+
+def delete_stale_files(conn: sqlite3.Connection, removed: Iterable[str]) -> None:
+    for path in removed:
+        conn.execute("DELETE FROM files WHERE path = ?", (path,))
+        conn.execute("DELETE FROM nodes WHERE file = ?", (path,))
+        conn.execute("DELETE FROM edges WHERE file = ?", (path,))
+        conn.execute("DELETE FROM diagnostics WHERE file = ?", (path,))
+    conn.commit()
+
+
+def replace_edges(conn: sqlite3.Connection, edges: Sequence[EdgeRecord]) -> None:
+    """Rewrite the full edge table (after a global re-resolution pass)."""
+    conn.execute("DELETE FROM edges")
+    conn.executemany(
+        "INSERT INTO edges(src, dst, kind, attr, file, line) VALUES(?, ?, ?, ?, ?, ?)",
+        [(e.src, e.dst, e.kind, e.attr, e.file, e.line) for e in edges],
+    )
+    conn.commit()
+
+
+def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
+    """Compare file hashes on disk against the snapshot; return changed paths."""
+    root_path = Path(root).resolve()
+    stored = get_files(conn)
+    changed: set[str] = set()
+    seen: set[str] = set()
+    for dirpath, dirnames, filenames in __import__("os").walk(root_path):
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not d.startswith(".")
+            and d not in (".terraform", ".infragraph", "__pycache__")
+        ]
+        for name in filenames:
+            if not name.endswith(".tf"):
+                continue
+            full = Path(dirpath) / name
+            rel = full.relative_to(root_path).as_posix()
+            seen.add(rel)
+            digest = sha256_file(full)
+            if stored.get(rel) != digest:
+                changed.add(rel)
+    for rel in stored:
+        if rel not in seen:
+            changed.add(rel)
+    return sorted(changed)
+
+
+def load_nodes(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM nodes ORDER BY id").fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        out.append(dict(r))
+    return out
+
+
+def load_edges(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM edges").fetchall()
+    return [dict(r) for r in rows]
+
+
+def load_diagnostics(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM diagnostics").fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_edges(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
+
+
+def count_nodes(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
+
+
+def count_diagnostics(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COUNT(*) FROM diagnostics").fetchone()[0])
+
+
+def node_exists(conn: sqlite3.Connection, node_id: str) -> bool:
+    row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone()
+    return row is not None
