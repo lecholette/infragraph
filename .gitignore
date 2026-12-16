@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.infragraph/
+*.sqlite
+.terraform/
+*.tfstate*
+.pytest_cache/

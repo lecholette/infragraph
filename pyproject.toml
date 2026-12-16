@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "infragraph-slicer"
+version = "0.1.0"
+description = "Static infrastructure graph for Terraform, AWS and aws CLI scripts"
+requires-python = ">=3.12"
+dependencies = [
+    "python-hcl2>=8.3",
+    "boto3",
+]
+
+[project.optional-dependencies]
+moto = ["moto[server]>=5.2"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pyright"]
+
+[project.scripts]
+infragraph-slicer = "infragraph_slicer.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/infragraph_slicer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.pyright]
+include = ["src"]
