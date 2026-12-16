@@ -6,6 +6,12 @@ from pathlib import Path
 
 from infragraph_slicer import __version__
 from infragraph_slicer import store
+from infragraph_slicer.exposure import (
+    SEVERITIES,
+    evaluate,
+    has_finding_at_or_above,
+    render_exposure,
+)
 from infragraph_slicer.mapper import render_map
 from infragraph_slicer.router import render_route_markdown, route
 from infragraph_slicer.slicer import (
@@ -43,10 +49,29 @@ def build_parser() -> argparse.ArgumentParser:
     map_parser.add_argument("--max-tokens", type=int, default=None)
     _add_slice_parser(subparsers)
     _add_route_parser(subparsers)
+    _add_exposure_parser(subparsers)
     for name in SUBCOMMANDS:
-        if name not in ("sync", "map", "slice", "route"):
+        if name not in ("sync", "map", "slice", "route", "exposure"):
             subparsers.add_parser(name)
     return parser
+
+
+def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
+    exposure_parser = subparsers.add_parser("exposure")
+    exposure_parser.add_argument("--db", required=True)
+    exposure_parser.add_argument("--spec", default=None)
+    exposure_parser.add_argument(
+        "--min-severity", dest="min_severity", choices=SEVERITIES, default=None
+    )
+    exposure_parser.add_argument(
+        "--format", choices=("markdown", "json", "sarif"), default="markdown"
+    )
+    exposure_parser.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=("high", "medium", "low", "none"),
+        default="none",
+    )
 
 
 def _add_slice_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -195,6 +220,22 @@ def _cmd_route(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _cmd_exposure(args: argparse.Namespace) -> int:
+    conn, _root = _load_snapshot(args)
+    if conn is None:
+        return 2
+    try:
+        try:
+            result = evaluate(conn, args.spec, args.min_severity)
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(render_exposure(result, args.format), end="")
+        return 1 if has_finding_at_or_above(result, args.fail_on) else 0
+    finally:
+        conn.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -209,5 +250,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_slice(args)
     if args.command == "route":
         return _cmd_route(args)
+    if args.command == "exposure":
+        return _cmd_exposure(args)
     print("not implemented yet", file=sys.stderr)
     return 2

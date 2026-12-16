@@ -1,0 +1,95 @@
+{
+  "rules": [
+    {
+      "id": "EXP001",
+      "severity": "high",
+      "title": "Security group open to the internet reaches a sensitive resource",
+      "remediation": "Restrict ingress cidr_blocks to trusted ranges or reference a specific security group instead of 0.0.0.0/0 or ::/0.",
+      "enabled": true
+    },
+    {
+      "id": "EXP002",
+      "severity": "high",
+      "title": "Resource policy allows public access without a condition",
+      "remediation": "Replace Principal \"*\" with specific account or role ARNs, or add a restrictive Condition such as aws:SourceAccount.",
+      "enabled": true
+    },
+    {
+      "id": "EXP003",
+      "severity": "high",
+      "title": "Role trust policy allows cross-account AssumeRole without ExternalId or PrincipalOrgID",
+      "remediation": "Add an sts:ExternalId or aws:PrincipalOrgID condition to the trust policy, or restrict the principal account.",
+      "enabled": true
+    },
+    {
+      "id": "EXP004",
+      "severity": "high",
+      "title": "IAM policy grants wildcard actions on all resources",
+      "remediation": "Scope Action and Resource to the specific services, actions and ARNs the workload needs.",
+      "enabled": true
+    },
+    {
+      "id": "EXP005",
+      "severity": "high",
+      "title": "iam:PassRole granted on Resource \"*\"",
+      "remediation": "Restrict the PassRole resource to the specific role ARNs the principal may pass.",
+      "enabled": true
+    },
+    {
+      "id": "HRD001",
+      "severity": "high",
+      "title": "S3 bucket lacks a complete public access block",
+      "remediation": "Attach an aws_s3_bucket_public_access_block with all four public access flags set to true.",
+      "enabled": true
+    },
+    {
+      "id": "HRD002",
+      "severity": "medium",
+      "title": "RDS storage encryption is not enabled",
+      "remediation": "Set storage_encrypted = true on the RDS instance or cluster.",
+      "enabled": true
+    },
+    {
+      "id": "HRD003",
+      "severity": "high",
+      "title": "Resource is publicly accessible",
+      "remediation": "Set publicly_accessible = false or omit it so the resource stays private.",
+      "enabled": true
+    },
+    {
+      "id": "HRD004",
+      "severity": "medium",
+      "title": "Instance metadata service allows IMDSv1",
+      "remediation": "Set metadata_options.http_tokens = \"required\" to enforce IMDSv2.",
+      "enabled": true
+    },
+    {
+      "id": "HRD005",
+      "severity": "medium",
+      "title": "TLS listener uses an outdated SSL policy",
+      "remediation": "Use a TLS 1.2+ policy such as ELBSecurityPolicy-TLS13-1-2-2021-06 or ELBSecurityPolicy-TLS-1-2-2017-01.",
+      "enabled": true
+    },
+    {
+      "id": "HRD006",
+      "severity": "low",
+      "title": "S3 bucket has no server-side encryption configuration",
+      "remediation": "Attach an aws_s3_bucket_server_side_encryption_configuration resource.",
+      "enabled": true
+    },
+    {
+      "id": "HRD007",
+      "severity": "low",
+      "title": "No CloudTrail trail in the stack",
+      "remediation": "Add an aws_cloudtrail resource with multi-region and log file validation enabled.",
+      "enabled": true
+    },
+    {
+      "id": "HRD008",
+      "severity": "medium",
+      "title": "KMS key policy grants kms:* to all principals",
+      "remediation": "Restrict kms:* to specific principals and actions in the key policy.",
+      "enabled": true
+    }
+  ]
+}

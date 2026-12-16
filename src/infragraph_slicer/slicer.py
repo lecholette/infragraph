@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from infragraph_slicer import store
+from infragraph_slicer import iam, store
+from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.tf_extractor import REDACTED, SENSITIVE_KEY_RE
 
 UNRESOLVED_CODES = ("UNRESOLVED_REF", "DYNAMIC_REF")
@@ -205,6 +206,7 @@ class SliceResult:
     coverage: Coverage = field(default_factory=Coverage)
     depth: int = 1
     max_tokens: int = 8000
+    iam_statements: list[dict[str, Any]] = field(default_factory=list)
 
 
 def token_cost(text: str) -> int:
@@ -587,6 +589,92 @@ def _build_coverage(
     )
 
 
+def _record_from_node(node: _Node) -> store.NodeRecord:
+    return store.NodeRecord(
+        id=node.id,
+        kind=node.kind,
+        type=node.type,
+        name=node.name,
+        module_path=node.module_path,
+        file=node.file,
+        start_line=node.start_line,
+        end_line=node.end_line,
+        attrs=node.attrs,
+    )
+
+
+def _statement_entry(statement: iam.Statement) -> dict[str, Any]:
+    return {
+        "node": statement.source_node,
+        "effect": statement.effect,
+        "actions": statement.actions,
+        "not_actions": statement.not_actions,
+        "resources": statement.resources,
+        "principals": [[ptype, pid] for ptype, pid in statement.principals],
+        "conditions": statement.conditions,
+        "file": statement.file,
+        "line": statement.line,
+    }
+
+
+def _attach_targets(node: store.NodeRecord) -> set[str]:
+    refs: list[str] = []
+    for attr in ("role", "roles", "policy_arn"):
+        if attr in node.attrs:
+            refs.extend(extract_refs(node.attrs[attr]))
+    prefix = node.module_path
+    return {f"{prefix}.{ref}" if prefix else ref for ref in refs}
+
+
+def _owned_statements(
+    records: list[store.NodeRecord], by_id: dict[str, store.NodeRecord]
+) -> dict[str, list[iam.Statement]]:
+    ctx = iam.make_context(set(by_id))
+    owned: dict[str, list[iam.Statement]] = {}
+    for record in records:
+        statements = iam.statements_for_node(record, ctx, by_id)
+        if statements:
+            owned[record.id] = statements
+    return owned
+
+
+def _statement_hit(
+    record: store.NodeRecord,
+    statement: iam.Statement,
+    wanted: set[str],
+    attached: bool,
+) -> bool:
+    return (
+        record.id in wanted
+        or statement.source_node in wanted
+        or attached
+        or bool(set(statement.resolved_nodes) & wanted)
+    )
+
+
+def _collect_iam_statements(
+    conn: sqlite3.Connection, resolved: list[str]
+) -> list[dict[str, Any]]:
+    raw_nodes = [_Node.from_row(row) for row in store.load_nodes(conn)]
+    records = [_record_from_node(node) for node in raw_nodes]
+    owned = _owned_statements(records, {record.id: record for record in records})
+    wanted = set(resolved)
+    entries: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, int]] = set()
+    for record in records:
+        attached = bool(_attach_targets(record) & wanted)
+        for statement in owned.get(record.id, []):
+            if not _statement_hit(record, statement, wanted, attached):
+                continue
+            key = (statement.source_node, statement.file, statement.line)
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append(_statement_entry(statement))
+    entries.sort(key=lambda e: (e["file"], e["line"], e["node"], e["effect"]))
+    return entries
+
+
 def build_slice(
     conn: sqlite3.Connection,
     root: str | Path,
@@ -606,6 +694,7 @@ def build_slice(
         coverage=coverage,
         depth=depth,
         max_tokens=max_tokens,
+        iam_statements=_collect_iam_statements(conn, resolved),
     )
 
 
@@ -648,6 +737,8 @@ def slice_payload(result: SliceResult) -> dict[str, Any]:
         "max_tokens": result.max_tokens,
         "targets": [_target_payload(t) for t in result.targets],
     }
+    if result.iam_statements:
+        payload["iam"] = result.iam_statements
     if not result.coverage.is_empty():
         payload["coverage"] = result.coverage.to_dict()
     return payload
@@ -757,6 +848,27 @@ def _xml_coverage_lines(coverage: Coverage) -> list[str]:
     return lines
 
 
+def _xml_iam_lines(statements: list[dict[str, Any]]) -> list[str]:
+    lines = ["  <iam>"]
+    for statement in statements:
+        actions = ",".join(str(a) for a in statement["actions"])
+        resources = ",".join(str(r) for r in statement["resources"])
+        principals = ",".join(
+            f"{ptype}:{pid}" for ptype, pid in statement["principals"]
+        )
+        lines.append(
+            f'    <statement node="{_xml_attr(statement["node"])}" '
+            f'file="{_xml_attr(statement["file"])}" '
+            f'line="{statement["line"]}" '
+            f'effect="{_xml_attr(statement["effect"])}" '
+            f'actions="{_xml_attr(actions)}" '
+            f'resources="{_xml_attr(resources)}" '
+            f'principals="{_xml_attr(principals)}" />'
+        )
+    lines.append("  </iam>")
+    return lines
+
+
 def render_xml(result: SliceResult) -> str:
     lines = ['<?xml version="1.0" encoding="UTF-8"?>']
     lines.append(
@@ -765,6 +877,8 @@ def render_xml(result: SliceResult) -> str:
     )
     for target in result.targets:
         lines.extend(_xml_target_lines(target))
+    if result.iam_statements:
+        lines.extend(_xml_iam_lines(result.iam_statements))
     if not result.coverage.is_empty():
         lines.extend(_xml_coverage_lines(result.coverage))
     lines.append("</infra_slice>")
@@ -830,6 +944,15 @@ def render_markdown(result: SliceResult) -> str:
     ]
     for target in result.targets:
         lines.extend(_md_target_lines(target))
+    if result.iam_statements:
+        lines.extend(["", "## IAM statements", ""])
+        for statement in result.iam_statements:
+            lines.append(
+                f"- `{statement['node']}` {statement['file']}:{statement['line']} "
+                f"{statement['effect']} actions={statement['actions']} "
+                f"resources={statement['resources']} "
+                f"principals={statement['principals']}"
+            )
     if not result.coverage.is_empty():
         lines.extend(_md_coverage_lines(result.coverage))
     return "\n".join(lines).rstrip() + "\n"

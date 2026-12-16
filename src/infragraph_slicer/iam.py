@@ -1,0 +1,371 @@
+"""IAM policy statement parsing for Terraform nodes."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import hcl2
+from lark.exceptions import LarkError
+
+from infragraph_slicer.refs import extract_refs
+from infragraph_slicer.store import DiagnosticRecord, NodeRecord
+
+SERIALIZATION_OPTIONS = hcl2.utils.SerializationOptions(strip_string_quotes=True)
+ACCOUNT_RE = re.compile(r"\b\d{12}\b")
+JSONENCODE_PREFIX = "${jsonencode("
+JSONENCODE_SUFFIX = ")}"
+PARSE_ERRORS = (
+    json.JSONDecodeError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    IndexError,
+    LarkError,
+)
+
+POLICY_ATTRS: dict[str, tuple[str, ...]] = {
+    "aws_iam_role": ("assume_role_policy",),
+    "aws_iam_role_policy": ("policy",),
+    "aws_iam_policy": ("policy",),
+    "aws_s3_bucket_policy": ("policy",),
+    "aws_kms_key": ("policy",),
+    "aws_sqs_queue_policy": ("policy",),
+    "aws_sns_topic_policy": ("policy",),
+    "aws_secretsmanager_secret_policy": ("policy",),
+}
+
+
+@dataclass
+class Statement:
+    effect: str
+    actions: list[str]
+    not_actions: list[str]
+    resources: list[str]
+    principals: list[tuple[str, str]]
+    conditions: dict[str, Any]
+    file: str
+    line: int
+    source_node: str = ""
+    not_resources: list[str] = field(default_factory=list)
+    resolved_nodes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class IamContext:
+    node_ids: set[str] = field(default_factory=set)
+    diagnostics: list[DiagnosticRecord] | None = None
+    file: str = ""
+    line: int = 1
+    source_node: str = ""
+
+
+@dataclass(frozen=True)
+class _RawStatement:
+    effect: str = ""
+    actions: tuple[str, ...] = ()
+    not_actions: tuple[str, ...] = ()
+    resources: tuple[str, ...] = ()
+    not_resources: tuple[str, ...] = ()
+    principals: tuple[tuple[str, str], ...] = ()
+    conditions: tuple[tuple[str, Any], ...] = ()
+
+
+def make_context(
+    node_ids: set[str],
+    diagnostics: list[DiagnosticRecord] | None = None,
+    file: str = "",
+    line: int = 1,
+    source_node: str = "",
+) -> IamContext:
+    return IamContext(
+        node_ids=set(node_ids),
+        diagnostics=diagnostics,
+        file=file,
+        line=line,
+        source_node=source_node,
+    )
+
+
+def _as_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(item) for item in value if item is not None]
+    return [str(value)]
+
+
+def _as_dicts(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        out: list[dict[str, Any]] = []
+        for item in value:
+            out.extend(_as_dicts(item))
+        return out
+    return []
+
+
+def _pick(mapping: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in mapping:
+            return mapping[key]
+    return None
+
+
+def _normalize_principals(value: Any) -> list[tuple[str, str]]:
+    if isinstance(value, str):
+        return [("*", "*") if value == "*" else ("AWS", value)]
+    if isinstance(value, list):
+        return [pair for item in value for pair in _normalize_principals(item)]
+    if isinstance(value, dict):
+        return [
+            (str(ptype), pid)
+            for ptype, ids in value.items()
+            for pid in _as_list(ids)
+        ]
+    return []
+
+
+def _conditions(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return {str(k): v for k, v in value.items()}
+    if value is None:
+        return {}
+    return {"condition": value}
+
+
+def _document_principals(block: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    out: list[tuple[str, str]] = []
+    for principal in _as_dicts(block.get("principals")):
+        ptype = str(principal.get("type", "*"))
+        for ident in _as_list(principal.get("identifiers")):
+            out.append((ptype, ident))
+    return tuple(out)
+
+
+def _document_conditions(block: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
+    conditions: dict[str, Any] = {}
+    for cond in _as_dicts(block.get("condition")):
+        variable = str(cond.get("variable", ""))
+        if not variable:
+            continue
+        test = str(cond.get("test", ""))
+        conditions.setdefault(variable, {})[test] = _as_list(cond.get("values"))
+    return tuple(conditions.items())
+
+
+def _policy_document_raws(attrs: dict[str, Any]) -> list[_RawStatement]:
+    return [
+        _RawStatement(
+            effect=str(block.get("effect", "") or ""),
+            actions=tuple(_as_list(block.get("actions"))),
+            not_actions=tuple(_as_list(block.get("not_actions"))),
+            resources=tuple(_as_list(block.get("resources"))),
+            not_resources=tuple(_as_list(block.get("not_resources"))),
+            principals=_document_principals(block),
+            conditions=_document_conditions(block),
+        )
+        for block in _as_dicts(attrs.get("statement"))
+    ]
+
+
+def _raw_statement(mapping: dict[str, Any]) -> _RawStatement:
+    return _RawStatement(
+        effect=str(_pick(mapping, "Effect", "effect") or ""),
+        actions=tuple(_as_list(_pick(mapping, "Action", "action"))),
+        not_actions=tuple(_as_list(_pick(mapping, "NotAction", "not_action"))),
+        resources=tuple(_as_list(_pick(mapping, "Resource", "resource"))),
+        not_resources=tuple(_as_list(_pick(mapping, "NotResource", "not_resource"))),
+        principals=tuple(_normalize_principals(_pick(mapping, "Principal", "principal"))),
+        conditions=tuple(_conditions(_pick(mapping, "Condition", "condition")).items()),
+    )
+
+
+def _normalize_doc(doc: Any) -> list[_RawStatement]:
+    if isinstance(doc, dict):
+        statements = _pick(doc, "Statement", "statement")
+        return [_raw_statement(item) for item in _as_dicts(statements)]
+    if isinstance(doc, list):
+        return [_raw_statement(item) for item in _as_dicts(doc)]
+    return []
+
+
+def _parse_inner_object(text: str) -> Any:
+    loaded = hcl2.loads("x = " + text, serialization_options=SERIALIZATION_OPTIONS)
+    if not isinstance(loaded, dict) or "x" not in loaded:
+        raise ValueError("jsonencode object literal did not parse")
+    return loaded["x"]
+
+
+def _parse_jsonencode_string(value: str) -> Any:
+    stripped = value.strip()
+    if stripped.startswith(JSONENCODE_PREFIX) and stripped.endswith(JSONENCODE_SUFFIX):
+        inner = stripped[len(JSONENCODE_PREFIX) : -len(JSONENCODE_SUFFIX)]
+        return _parse_inner_object(inner)
+    return json.loads(stripped)
+
+
+def _parse_value(value: Any) -> list[_RawStatement]:
+    if isinstance(value, (dict, list)):
+        return _normalize_doc(value)
+    if not isinstance(value, str):
+        raise ValueError(f"unsupported policy value type: {type(value).__name__}")
+    return _normalize_doc(_parse_jsonencode_string(value))
+
+
+def _policy_doc_refs(value: Any) -> list[str]:
+    return [
+        ref
+        for ref in extract_refs(value)
+        if ref.startswith("data.aws_iam_policy_document.")
+    ]
+
+
+def _statement_from_raw(
+    raw: _RawStatement, ctx: IamContext, file: str, line: int, source_node: str
+) -> Statement:
+    resources = list(raw.resources)
+    not_resources = list(raw.not_resources)
+    resolved = [
+        ref for ref in extract_refs([resources, not_resources]) if ref in ctx.node_ids
+    ]
+    return Statement(
+        effect=raw.effect,
+        actions=list(raw.actions),
+        not_actions=list(raw.not_actions),
+        resources=resources,
+        not_resources=not_resources,
+        principals=list(raw.principals),
+        conditions=dict(raw.conditions),
+        file=file,
+        line=line,
+        source_node=source_node,
+        resolved_nodes=resolved,
+    )
+
+
+def _context_fields(ctx: Any) -> tuple[IamContext, str, int, str]:
+    if isinstance(ctx, IamContext):
+        return ctx, ctx.file, ctx.line, ctx.source_node
+    state = IamContext()
+    if isinstance(ctx, dict):
+        state.node_ids = set(ctx.get("node_ids", set()))
+        state.diagnostics = ctx.get("diagnostics")
+        return (
+            state,
+            str(ctx.get("file", "")),
+            int(ctx.get("line", ctx.get("start_line", 1)) or 1),
+            str(ctx.get("source_node", ctx.get("id", ""))),
+        )
+    raw_ids = getattr(ctx, "node_ids", None)
+    if raw_ids is not None:
+        state.node_ids = set(raw_ids)
+    state.diagnostics = getattr(ctx, "diagnostics", None)
+    raw_line = getattr(ctx, "line", None)
+    if raw_line is None:
+        raw_line = getattr(ctx, "start_line", 1)
+    source = getattr(ctx, "source_node", None)
+    if source is None:
+        source = getattr(ctx, "id", "")
+    return (
+        state,
+        str(getattr(ctx, "file", "")),
+        int(raw_line or 1),
+        str(source),
+    )
+
+
+def parse_policy(value: Any, ctx: Any) -> list[Statement]:
+    """Parse a policy value into normalized statements, never raising."""
+    state, node_file, node_line, node_id = _context_fields(ctx)
+    try:
+        raws = _parse_value(value)
+    except PARSE_ERRORS as exc:
+        if state.diagnostics is not None:
+            state.diagnostics.append(
+                DiagnosticRecord(node_file, node_line, "POLICY_UNPARSED", str(exc)[:300])
+            )
+        return []
+    return [
+        _statement_from_raw(raw, state, node_file, node_line, node_id)
+        for raw in raws
+    ]
+
+
+def _qualified(ref: str, module_path: str) -> str:
+    return f"{module_path}.{ref}" if module_path else ref
+
+
+def _lambda_permission_statement(node: NodeRecord, ctx: IamContext) -> list[Statement]:
+    if "principal" not in node.attrs:
+        return []
+    action = node.attrs.get("action")
+    source_arns = _as_list(node.attrs.get("source_arn"))
+    resources = source_arns if source_arns else ["*"]
+    return [
+        Statement(
+            effect="Allow",
+            actions=[str(action)] if action is not None else ["lambda:InvokeFunction"],
+            not_actions=[],
+            resources=resources,
+            principals=_normalize_principals(node.attrs.get("principal", "*")),
+            conditions={},
+            file=node.file,
+            line=node.start_line,
+            source_node=node.id,
+            resolved_nodes=[r for r in extract_refs(resources) if r in ctx.node_ids],
+        )
+    ]
+
+
+def _referenced_doc_statements(
+    node: NodeRecord,
+    value: Any,
+    ctx: IamContext,
+    nodes_by_id: dict[str, NodeRecord],
+) -> list[Statement] | None:
+    out: list[Statement] = []
+    resolved_any = False
+    for ref in _policy_doc_refs(value):
+        target = nodes_by_id.get(_qualified(ref, node.module_path))
+        if target is None:
+            continue
+        resolved_any = True
+        out.extend(
+            _statement_from_raw(raw, ctx, target.file, target.start_line, target.id)
+            for raw in _policy_document_raws(target.attrs)
+        )
+    return out if resolved_any else None
+
+
+def statements_for_node(
+    node: NodeRecord, ctx: IamContext, nodes_by_id: dict[str, NodeRecord]
+) -> list[Statement]:
+    """Collect statements attached to any policy-bearing attribute of a node."""
+    if node.kind == "data" and node.type == "aws_iam_policy_document":
+        return [
+            _statement_from_raw(raw, ctx, node.file, node.start_line, node.id)
+            for raw in _policy_document_raws(node.attrs)
+        ]
+    out: list[Statement] = []
+    for attr in POLICY_ATTRS.get(node.type, ()):
+        if attr not in node.attrs:
+            continue
+        value = node.attrs[attr]
+        referenced = _referenced_doc_statements(node, value, ctx, nodes_by_id)
+        out.extend(referenced if referenced is not None else parse_policy(value, node))
+    if node.type == "aws_lambda_permission":
+        out.extend(_lambda_permission_statement(node, ctx))
+    return out
+
+
+def all_account_ids(nodes: list[NodeRecord]) -> set[str]:
+    ids: set[str] = set()
+    for node in nodes:
+        for match in ACCOUNT_RE.finditer(json.dumps(node.attrs, default=str)):
+            ids.add(match.group(0))
+    return ids

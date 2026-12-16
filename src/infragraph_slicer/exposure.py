@@ -1,0 +1,1185 @@
+"""Exposure and hardening checks over the indexed infrastructure graph."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from importlib import resources
+from pathlib import Path
+from typing import Any, Mapping
+
+from infragraph_slicer import iam, store
+from infragraph_slicer.refs import extract_refs
+from infragraph_slicer.slicer import _Node
+from infragraph_slicer.store import DiagnosticRecord, NodeRecord
+
+SEVERITIES = ("low", "medium", "high")
+SEVERITY_RANK = {name: index for index, name in enumerate(SEVERITIES)}
+PUBLIC_CIDRS = frozenset({"0.0.0.0/0", "::/0"})
+SINK_TYPES = frozenset(
+    {
+        "aws_db_instance",
+        "aws_rds_cluster",
+        "aws_instance",
+        "aws_eks_cluster",
+        "aws_lb",
+    }
+)
+SINK_PREFIXES = ("aws_elasticache_",)
+RDS_TYPES = frozenset({"aws_db_instance", "aws_rds_cluster"})
+PUBLIC_ACCESS_FLAGS = (
+    "block_public_acls",
+    "block_public_policy",
+    "ignore_public_acls",
+    "restrict_public_buckets",
+)
+SENSITIVE_POLICY_TYPES = frozenset(
+    {
+        "aws_s3_bucket_policy",
+        "aws_kms_key",
+        "aws_sqs_queue_policy",
+        "aws_sns_topic_policy",
+        "aws_secretsmanager_secret_policy",
+    }
+)
+POLICY_TARGET_ATTRS = (
+    "bucket",
+    "key_id",
+    "queue_url",
+    "topic_arn",
+    "resource_arn",
+    "secret_arn",
+    "queue_arn",
+)
+WILDCARD_SERVICES = frozenset({"iam", "kms", "s3", "secretsmanager"})
+TLS_POLICY_ALLOWLIST = (
+    "ELBSecurityPolicy-TLS13-",
+    "ELBSecurityPolicy-TLS-1-2-",
+    "ELBSecurityPolicy-FS-1-2-",
+)
+CLOUDFRONT_TLS_ALLOWLIST = ("TLSv1.2",)
+COMPUTE_TYPES = frozenset(
+    {
+        "aws_instance",
+        "aws_launch_template",
+        "aws_launch_configuration",
+        "aws_lambda_function",
+    }
+)
+ROLE_POLICY_TYPES = frozenset({"aws_iam_role_policy"})
+ROLE_ATTACHMENT_TYPES = frozenset(
+    {"aws_iam_role_policy_attachment", "aws_iam_policy_attachment"}
+)
+SG_TYPES = frozenset({"aws_security_group", "aws_default_security_group"})
+CLOUDFRONT_TYPES = frozenset(
+    {"aws_cloudfront_distribution", "aws_cloudfront_distribution_config"}
+)
+ACCOUNT_RE = iam.ACCOUNT_RE
+ARN_ACCOUNT_RE = re.compile(r"arn:[^:]+:iam::(\d{12}):")
+INT_RE = re.compile(r"^-?\d+$")
+
+
+@dataclass(frozen=True)
+class RuleMeta:
+    id: str
+    severity: str
+    title: str
+    remediation: str
+    enabled: bool = True
+
+    @classmethod
+    def from_mapping(
+        cls, mapping: Mapping[str, Any], fallback_id: str = ""
+    ) -> RuleMeta | None:
+        raw_id = mapping.get("id", fallback_id)
+        if not isinstance(raw_id, str) or not raw_id:
+            return None
+        severity = str(mapping.get("severity", "medium"))
+        return cls(
+            id=raw_id,
+            severity=severity if severity in SEVERITY_RANK else "medium",
+            title=str(mapping.get("title", raw_id)),
+            remediation=str(mapping.get("remediation", "")),
+            enabled=bool(mapping.get("enabled", True)),
+        )
+
+
+@dataclass(frozen=True)
+class Hop:
+    node: str
+    file: str
+    line: int
+    why: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"node": self.node, "file": self.file, "line": self.line, "why": self.why}
+
+
+@dataclass
+class Finding:
+    rule_id: str
+    severity: str
+    title: str
+    anchor: str
+    path: list[Hop]
+    remediation: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "severity": self.severity,
+            "title": self.title,
+            "anchor": self.anchor,
+            "path": [hop.to_dict() for hop in self.path],
+            "remediation": self.remediation,
+        }
+
+
+@dataclass
+class ExposureResult:
+    findings: list[Finding] = field(default_factory=list)
+    unknown_values: list[dict[str, Any]] = field(default_factory=list)
+    policy_diagnostics: list[DiagnosticRecord] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        coverage: dict[str, Any] = {}
+        if self.unknown_values:
+            coverage["unknown_values"] = self.unknown_values
+        if self.policy_diagnostics:
+            coverage["policy_unparsed"] = [
+                {
+                    "file": d.file,
+                    "line": d.line,
+                    "code": d.code,
+                    "message": d.message,
+                }
+                for d in self.policy_diagnostics
+            ]
+        return {
+            "findings": [finding.to_dict() for finding in self.findings],
+            "coverage": coverage,
+        }
+
+
+def _merge_entries(rules: dict[str, RuleMeta], data: Any) -> None:
+    entries: Any = data.get("rules", data) if isinstance(data, dict) else data
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict):
+                meta = RuleMeta.from_mapping(entry)
+                if meta is not None:
+                    rules[meta.id] = meta
+        return
+    if isinstance(entries, dict):
+        for rule_id, entry in entries.items():
+            if isinstance(entry, dict):
+                meta = RuleMeta.from_mapping(entry, str(rule_id))
+                if meta is not None:
+                    rules[meta.id] = meta
+
+
+def load_default_spec() -> dict[str, RuleMeta]:
+    text = resources.files("infragraph_slicer.rules").joinpath("default.json").read_text(
+        encoding="utf-8"
+    )
+    rules: dict[str, RuleMeta] = {}
+    _merge_entries(rules, json.loads(text))
+    return rules
+
+
+def load_spec(path: str | Path | None = None) -> dict[str, RuleMeta]:
+    rules = load_default_spec()
+    if path is not None:
+        _merge_entries(rules, json.loads(Path(path).read_text(encoding="utf-8")))
+    return rules
+
+
+def _to_record(node: _Node) -> NodeRecord:
+    return NodeRecord(
+        node.id,
+        node.kind,
+        node.type,
+        node.name,
+        node.module_path,
+        node.file,
+        node.start_line,
+        node.end_line,
+        node.attrs,
+    )
+
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    return [value]
+
+
+def _as_dicts(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        out: list[dict[str, Any]] = []
+        for item in value:
+            out.extend(_as_dicts(item))
+        return out
+    return []
+
+
+def _qualify(ref: str, module_path: str) -> str:
+    return f"{module_path}.{ref}" if module_path else ref
+
+
+def _unique_nodes(nodes: list[NodeRecord]) -> list[NodeRecord]:
+    seen: set[str] = set()
+    out: list[NodeRecord] = []
+    for node in nodes:
+        if node.id not in seen:
+            seen.add(node.id)
+            out.append(node)
+    return out
+
+
+class _Graph:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.nodes: list[NodeRecord] = [
+            _to_record(_Node.from_row(row)) for row in store.load_nodes(conn)
+        ]
+        self.by_id: dict[str, NodeRecord] = {node.id: node for node in self.nodes}
+        self.unknowns: list[dict[str, Any]] = []
+        self.policy_diagnostics: list[DiagnosticRecord] = []
+        self.ctx = iam.make_context(set(self.by_id), self.policy_diagnostics)
+        self._statements: dict[str, list[iam.Statement]] | None = None
+        self.accounts = self._stack_accounts()
+
+    def _stack_accounts(self) -> set[str]:
+        accounts: set[str] = set()
+        for node in self.nodes:
+            if node.type in ("aws_iam_role", "aws_iam_policy_document"):
+                continue
+            accounts |= set(ACCOUNT_RE.findall(json.dumps(node.attrs, default=str)))
+        return accounts
+
+    def note_unknown(self, node: NodeRecord, why: str, line: int | None = None) -> None:
+        entry = {
+            "node": node.id,
+            "file": node.file,
+            "line": line if line is not None else node.start_line,
+            "why": why,
+        }
+        if entry not in self.unknowns:
+            self.unknowns.append(entry)
+
+    def check_unresolved(self, node: NodeRecord, value: Any, attr: str) -> None:
+        for ref in extract_refs(value):
+            if _qualify(ref, node.module_path) not in self.by_id:
+                self.note_unknown(node, f"{attr} references unresolved {ref}")
+
+    def resolved_refs(self, node: NodeRecord, value: Any) -> list[NodeRecord]:
+        out: list[NodeRecord] = []
+        for ref in extract_refs(value):
+            target = self.by_id.get(_qualify(ref, node.module_path))
+            if target is not None and all(t.id != target.id for t in out):
+                out.append(target)
+        return out
+
+    def resolved_targets(
+        self, node: NodeRecord, attrs: tuple[str, ...]
+    ) -> list[NodeRecord]:
+        targets: list[NodeRecord] = []
+        for attr in attrs:
+            if attr not in node.attrs:
+                continue
+            value = node.attrs[attr]
+            for target in self.resolved_refs(node, value):
+                if all(t.id != target.id for t in targets):
+                    targets.append(target)
+            self.check_unresolved(node, value, attr)
+        return targets
+
+    def resources(self, node_type: str) -> list[NodeRecord]:
+        return [
+            n for n in self.nodes if n.kind == "resource" and n.type == node_type
+        ]
+
+    def statements(self, node_id: str) -> list[iam.Statement]:
+        if self._statements is None:
+            self._statements = {
+                node.id: iam.statements_for_node(node, self.ctx, self.by_id)
+                for node in self.nodes
+            }
+        return self._statements.get(node_id, [])
+
+    def profiles_for_role(self, role: NodeRecord) -> list[NodeRecord]:
+        out: list[NodeRecord] = []
+        for profile in self.resources("aws_iam_instance_profile"):
+            targets = self.resolved_targets(profile, ("role",))
+            if role.id in {t.id for t in targets}:
+                out.append(profile)
+        return out
+
+    def compute_for_role(self, role: NodeRecord) -> list[NodeRecord]:
+        carriers = {role.id} | {p.id for p in self.profiles_for_role(role)}
+        found: list[NodeRecord] = []
+        for candidate in self.nodes:
+            if candidate.kind != "resource" or candidate.type not in COMPUTE_TYPES:
+                continue
+            targets = self.resolved_targets(
+                candidate, ("iam_instance_profile", "role")
+            )
+            if any(t.id in carriers for t in targets):
+                found.append(candidate)
+        return found
+
+    def direct_roles(self, source: NodeRecord) -> list[NodeRecord]:
+        if source.type not in ROLE_POLICY_TYPES | ROLE_ATTACHMENT_TYPES:
+            return []
+        targets = self.resolved_targets(source, ("role", "roles"))
+        roles = [t for t in targets if t.type == "aws_iam_role"]
+        if roles:
+            return roles
+        raw_role = source.attrs.get("role")
+        if raw_role is None:
+            return []
+        return [
+            r
+            for r in self.resources("aws_iam_role")
+            if r.module_path == source.module_path and raw_role in (r.name, r.id)
+        ]
+
+    def attached_policy_roles(self, source: NodeRecord) -> list[NodeRecord]:
+        if source.type != "aws_iam_policy":
+            return []
+        roles: list[NodeRecord] = []
+        for attachment in self.nodes:
+            if attachment.kind != "resource":
+                continue
+            if attachment.type not in ROLE_ATTACHMENT_TYPES:
+                continue
+            policies = self.resolved_targets(attachment, ("policy_arn",))
+            if source.id not in {p.id for p in policies}:
+                continue
+            targets = self.resolved_targets(attachment, ("role", "roles"))
+            roles.extend(t for t in targets if t.type == "aws_iam_role")
+        return roles
+
+    def roles_for_policy_node(self, source: NodeRecord) -> list[NodeRecord]:
+        roles = self.direct_roles(source) + self.attached_policy_roles(source)
+        return _unique_nodes(roles)
+
+    def role_policy_nodes(self, role: NodeRecord) -> list[NodeRecord]:
+        out: list[NodeRecord] = []
+        for node in self.nodes:
+            if node.kind != "resource":
+                continue
+            if node.type == "aws_iam_role_policy":
+                targets = self.resolved_targets(node, ("role",))
+                if role.id in {t.id for t in targets}:
+                    out.append(node)
+            elif node.type in ROLE_ATTACHMENT_TYPES:
+                targets = self.resolved_targets(node, ("role", "roles"))
+                if role.id in {t.id for t in targets}:
+                    out.extend(self.resolved_targets(node, ("policy_arn",)))
+        return _unique_nodes(out)
+
+    def line_for_attr(self, node: NodeRecord, attr: str) -> int:
+        try:
+            with open(node.file, encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+        except OSError:
+            return node.start_line
+        pattern = re.compile(rf"^\s*{re.escape(attr)}\s*[=:]")
+        start = max(0, node.start_line - 1)
+        end = min(len(lines), node.end_line)
+        for index in range(start, end):
+            if pattern.match(lines[index]):
+                return index + 1
+        return node.start_line
+
+
+def _hop(node: NodeRecord, why: str, line: int | None = None) -> Hop:
+    return Hop(
+        node=node.id,
+        file=node.file,
+        line=line if line is not None else node.start_line,
+        why=why,
+    )
+
+
+def _finding(
+    meta: RuleMeta, anchor: str, path: list[Hop], severity: str | None = None
+) -> Finding:
+    return Finding(
+        rule_id=meta.id,
+        severity=severity if severity is not None else meta.severity,
+        title=meta.title,
+        anchor=anchor,
+        path=path,
+        remediation=meta.remediation,
+    )
+
+
+# --- path rules -----------------------------------------------------------
+
+
+def _ingress_is_open(rule: Mapping[str, Any]) -> bool:
+    cidrs = [str(c) for c in _as_list(rule.get("cidr_blocks"))]
+    cidrs += [str(c) for c in _as_list(rule.get("ipv6_cidr_blocks"))]
+    return any(cidr in PUBLIC_CIDRS for cidr in cidrs)
+
+
+def _open_ingress_rules(sg: NodeRecord) -> list[int]:
+    lines: list[int] = []
+    for rule in _as_dicts(sg.attrs.get("ingress")):
+        if _ingress_is_open(rule):
+            lines.append(sg.start_line)
+    for block in _as_dicts(sg.attrs.get("inline_rules")):
+        for rule in _as_dicts(block.get("ingress")):
+            if _ingress_is_open(rule):
+                lines.append(sg.start_line)
+    return lines
+
+
+def _separate_ingress_rules(graph: _Graph) -> dict[str, list[int]]:
+    out: dict[str, list[int]] = {}
+    for rule_node in graph.resources("aws_security_group_rule"):
+        if rule_node.attrs.get("type") != "ingress":
+            continue
+        if not _ingress_is_open(rule_node.attrs):
+            continue
+        for sg in graph.resolved_targets(rule_node, ("security_group_id",)):
+            out.setdefault(sg.id, []).append(rule_node.start_line)
+    return out
+
+
+def _sink_security_groups(graph: _Graph, sink: NodeRecord) -> list[NodeRecord]:
+    attached = graph.resolved_targets(
+        sink, ("vpc_security_group_ids", "security_groups")
+    )
+    for block in _as_dicts(sink.attrs.get("network_interface")):
+        for sg in graph.resolved_refs(sink, block.get("security_groups")):
+            if all(existing.id != sg.id for existing in attached):
+                attached.append(sg)
+    return [sg for sg in attached if sg.type in SG_TYPES]
+
+
+def _is_sink(node: NodeRecord) -> bool:
+    return node.type in SINK_TYPES or node.type.startswith(SINK_PREFIXES)
+
+
+def _listener_port_is_443(listener: NodeRecord) -> bool:
+    raw_port = listener.attrs.get("port")
+    if isinstance(raw_port, int):
+        return raw_port == 443
+    if isinstance(raw_port, str) and INT_RE.match(raw_port):
+        return int(raw_port) == 443
+    return False
+
+
+def _sink_port_443_only(graph: _Graph, sink: NodeRecord) -> bool:
+    if sink.type != "aws_lb":
+        return False
+    listeners: list[NodeRecord] = []
+    for node in graph.nodes:
+        if node.kind != "resource":
+            continue
+        if node.type not in ("aws_lb_listener", "aws_lb_listener_rule"):
+            continue
+        targets = graph.resolved_targets(node, ("load_balancer_arn",))
+        if sink.id in {t.id for t in targets}:
+            listeners.append(node)
+    if not listeners:
+        return False
+    return all(_listener_port_is_443(listener) for listener in listeners)
+
+
+def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    extra_ingress = _separate_ingress_rules(graph)
+    for sink in graph.nodes:
+        if sink.kind != "resource" or not _is_sink(sink):
+            continue
+        for sg in _sink_security_groups(graph, sink):
+            lines = _open_ingress_rules(sg) + extra_ingress.get(sg.id, [])
+            if not lines:
+                continue
+            severity = (
+                "medium" if _sink_port_443_only(graph, sink) else meta.severity
+            )
+            path = [
+                _hop(sg, "security group ingress allows 0.0.0.0/0 or ::/0", min(lines)),
+                _hop(sink, f"{sink.type} attaches security group {sg.id}"),
+            ]
+            out.append(_finding(meta, sink.id, path, severity))
+
+
+def _principal_allows_public(principals: list[tuple[str, str]]) -> bool:
+    return any(
+        ptype in ("*", "AWS") and pid == "*" for ptype, pid in principals
+    )
+
+
+def _rule_targets(graph: _Graph, statement: iam.Statement) -> list[NodeRecord]:
+    targets = [
+        graph.by_id[nid]
+        for nid in statement.resolved_nodes
+        if nid in graph.by_id
+    ]
+    if targets:
+        return targets
+    source = graph.by_id.get(statement.source_node)
+    if source is None:
+        return []
+    return graph.resolved_targets(source, POLICY_TARGET_ATTRS)
+
+
+def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in graph.nodes:
+        if node.type not in SENSITIVE_POLICY_TYPES:
+            continue
+        for statement in graph.statements(node.id):
+            if statement.effect != "Allow" or statement.conditions:
+                continue
+            if not _principal_allows_public(statement.principals):
+                continue
+            targets = _rule_targets(graph, statement)
+            path = [
+                Hop(
+                    node.id,
+                    statement.file,
+                    statement.line,
+                    "Allow with public Principal and no Condition",
+                )
+            ]
+            path.extend(
+                _hop(target, f"resource policy targets {target.type}")
+                for target in targets
+            )
+            anchor = targets[0].id if targets else node.id
+            out.append(_finding(meta, anchor, path))
+
+
+def _trust_condition_safe(conditions: Mapping[str, Any]) -> bool:
+    return any(
+        variable.lower() in ("sts:externalid", "aws:principalorgid")
+        for variable in conditions
+    )
+
+
+def _foreign_principals(
+    graph: _Graph, principals: list[tuple[str, str]]
+) -> list[str]:
+    foreign: list[str] = []
+    for ptype, pid in principals:
+        if ptype not in ("AWS", "*"):
+            continue
+        match = ARN_ACCOUNT_RE.search(pid)
+        if match is None:
+            continue
+        if not graph.accounts or match.group(1) not in graph.accounts:
+            foreign.append(pid)
+    return foreign
+
+
+def _trust_allows_assume(statement: iam.Statement) -> bool:
+    if statement.effect != "Allow":
+        return False
+    return any(
+        action.lower() == "sts:assumerole" or action == "*"
+        for action in statement.actions
+    )
+
+
+def _role_permission_hops(graph: _Graph, role: NodeRecord) -> list[Hop]:
+    hops: list[Hop] = []
+    for policy_node in graph.role_policy_nodes(role):
+        for perm in graph.statements(policy_node.id):
+            actions = ",".join(perm.actions)
+            resources = ",".join(perm.resources)
+            hops.append(
+                Hop(
+                    perm.source_node or policy_node.id,
+                    perm.file,
+                    perm.line,
+                    f"permission actions={actions} resources={resources}",
+                )
+            )
+    return hops
+
+
+def _rule_exp003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for role in graph.resources("aws_iam_role"):
+        for statement in graph.statements(role.id):
+            if not _trust_allows_assume(statement):
+                continue
+            if _trust_condition_safe(statement.conditions):
+                continue
+            foreign = _foreign_principals(graph, statement.principals)
+            if not foreign:
+                continue
+            path = [
+                Hop(
+                    role.id,
+                    statement.file,
+                    statement.line,
+                    f"trust policy allows AssumeRole from {', '.join(foreign)}",
+                ),
+                _hop(role, f"role {role.name} trusts a foreign account"),
+            ]
+            path.extend(_role_permission_hops(graph, role))
+            out.append(_finding(meta, role.id, path))
+
+
+def _is_wildcard_action(action: str) -> bool:
+    if action == "*":
+        return True
+    if ":" not in action:
+        return False
+    service, verb = action.split(":", 1)
+    return service.lower() in WILDCARD_SERVICES and verb == "*"
+
+
+def _is_wildcard_resource(resources: list[str]) -> bool:
+    return any(resource == "*" for resource in resources)
+
+
+def _exp004_statement_matches(statement: iam.Statement) -> bool:
+    if statement.effect != "Allow":
+        return False
+    if not any(_is_wildcard_action(action) for action in statement.actions):
+        return False
+    return _is_wildcard_resource(statement.resources)
+
+
+def _exp004_path_statement(
+    statement: iam.Statement, source_node: str
+) -> Hop:
+    return Hop(
+        source_node,
+        statement.file,
+        statement.line,
+        "Allow with wildcard Action on Resource '*'",
+    )
+
+
+def _rule_exp004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in graph.nodes:
+        if node.kind != "resource":
+            continue
+        if node.type not in (
+            ROLE_POLICY_TYPES
+            | ROLE_ATTACHMENT_TYPES
+            | {"aws_iam_policy", "aws_iam_role"}
+        ):
+            continue
+        roles = graph.roles_for_policy_node(node)
+        for statement in graph.statements(node.id):
+            if not _exp004_statement_matches(statement):
+                continue
+            first = _exp004_path_statement(statement, node.id)
+            if not roles:
+                out.append(_finding(meta, node.id, [first]))
+                continue
+            for role in roles:
+                path = [first, _hop(role, f"policy attached to role {role.name}")]
+                path.extend(
+                    _hop(compute, f"{compute.type} carries role {role.id}")
+                    for compute in graph.compute_for_role(role)
+                )
+                out.append(_finding(meta, role.id, path))
+
+
+def _rule_exp005(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in graph.nodes:
+        if node.kind != "resource":
+            continue
+        for statement in graph.statements(node.id):
+            if statement.effect != "Allow":
+                continue
+            if not any(a.lower() == "iam:passrole" for a in statement.actions):
+                continue
+            if not _is_wildcard_resource(statement.resources):
+                continue
+            hop = Hop(
+                node.id,
+                statement.file,
+                statement.line,
+                "Allow iam:PassRole on Resource '*'",
+            )
+            out.append(_finding(meta, node.id, [hop]))
+
+
+# --- hardening rules ------------------------------------------------------
+
+
+def _bucket_binding_matches(
+    graph: _Graph, child: NodeRecord, bucket: NodeRecord
+) -> bool:
+    raw = child.attrs.get("bucket")
+    refs = extract_refs(raw)
+    qualified = {_qualify(ref, child.module_path) for ref in refs}
+    bucket_ref = _qualify(f"aws_s3_bucket.{bucket.name}", bucket.module_path)
+    accepted = {bucket.name, bucket.id, bucket_ref}
+    return bucket_ref in qualified or str(raw) in accepted
+
+
+def _access_block_protects(
+    graph: _Graph, block: NodeRecord, bucket: NodeRecord
+) -> bool:
+    if not _bucket_binding_matches(graph, block, bucket):
+        return False
+    flags = [block.attrs.get(flag) for flag in PUBLIC_ACCESS_FLAGS]
+    for flag in flags:
+        if isinstance(flag, str) and "${" in flag:
+            graph.note_unknown(block, "public access block flag unresolved")
+    return all(flag is True for flag in flags)
+
+
+def _bucket_rule(
+    graph: _Graph,
+    meta: RuleMeta,
+    out: list[Finding],
+    config_type: str,
+    bound: Callable[[_Graph, NodeRecord, NodeRecord], bool],
+    why: str,
+) -> None:
+    configs = graph.resources(config_type)
+    for bucket in graph.resources("aws_s3_bucket"):
+        if any(bound(graph, config, bucket) for config in configs):
+            continue
+        out.append(_finding(meta, bucket.id, [_hop(bucket, why)]))
+
+
+def _rule_hrd001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    _bucket_rule(
+        graph,
+        meta,
+        out,
+        "aws_s3_bucket_public_access_block",
+        _access_block_protects,
+        "S3 bucket lacks a public access block with all four flags true",
+    )
+
+
+def _rule_hrd002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for rds in graph.nodes:
+        if rds.kind != "resource" or rds.type not in RDS_TYPES:
+            continue
+        value = rds.attrs.get("storage_encrypted")
+        if value is True:
+            continue
+        if value not in (False, None):
+            continue
+        line = rds.start_line
+        if "storage_encrypted" in rds.attrs:
+            line = graph.line_for_attr(rds, "storage_encrypted")
+        out.append(
+            _finding(
+                meta,
+                rds.id,
+                [_hop(rds, "storage_encrypted is false or missing", line)],
+            )
+        )
+
+
+def _rule_hrd003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in graph.nodes:
+        if node.kind != "resource" or node.attrs.get("publicly_accessible") is not True:
+            continue
+        out.append(
+            _finding(
+                meta,
+                node.id,
+                [
+                    _hop(
+                        node,
+                        "publicly_accessible = true",
+                        graph.line_for_attr(node, "publicly_accessible"),
+                    )
+                ],
+            )
+        )
+
+
+def _http_tokens_required(node: NodeRecord, option: Mapping[str, Any]) -> bool:
+    tokens = option.get("http_tokens")
+    if isinstance(tokens, str) and "${" in tokens:
+        return False
+    return tokens == "required"
+
+
+def _rule_hrd004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    instances = graph.resources("aws_instance")
+    templates = graph.resources("aws_launch_template")
+    for node in instances + templates:
+        options = _as_dicts(node.attrs.get("metadata_options"))
+        if options and all(_http_tokens_required(node, o) for o in options):
+            continue
+        if any(
+            isinstance(o.get("http_tokens"), str)
+            and "${" in str(o.get("http_tokens"))
+            for o in options
+        ):
+            graph.note_unknown(node, "metadata_options.http_tokens unresolved")
+        out.append(
+            _finding(
+                meta,
+                node.id,
+                [
+                    _hop(
+                        node,
+                        "metadata_options.http_tokens is not required",
+                        graph.line_for_attr(node, "metadata_options"),
+                    )
+                ],
+            )
+        )
+
+
+def _tls_policy_allowed(policy: str, allowlist: tuple[str, ...]) -> bool:
+    return policy.startswith(allowlist)
+
+
+def _check_lb_listener(
+    graph: _Graph, node: NodeRecord, meta: RuleMeta, out: list[Finding]
+) -> None:
+    policy = node.attrs.get("ssl_policy")
+    if policy is None:
+        if node.attrs.get("protocol") in ("HTTPS", "TLS"):
+            out.append(
+                _finding(
+                    meta,
+                    node.id,
+                    [
+                        _hop(
+                            node,
+                            "HTTPS/TLS listener has no ssl_policy",
+                            graph.line_for_attr(node, "ssl_policy"),
+                        )
+                    ],
+                )
+            )
+        return
+    if isinstance(policy, str) and "${" in policy:
+        graph.note_unknown(node, "ssl_policy unresolved")
+        return
+    if not isinstance(policy, str):
+        return
+    if _tls_policy_allowed(policy, TLS_POLICY_ALLOWLIST):
+        return
+    out.append(
+        _finding(
+            meta,
+            node.id,
+            [
+                _hop(
+                    node,
+                    f"ssl_policy {policy} is outside the TLS 1.2+ allowlist",
+                    graph.line_for_attr(node, "ssl_policy"),
+                )
+            ],
+        )
+    )
+
+
+def _cloudfront_policy(node: NodeRecord) -> str | None:
+    for block_name in (
+        "viewer_certificate",
+        "default_cache_behavior",
+        "ordered_cache_behavior",
+        "origin",
+        "origin_group",
+        "cache_behavior",
+    ):
+        for block in _as_dicts(node.attrs.get(block_name)):
+            candidate = block.get("minimum_protocol_version")
+            if isinstance(candidate, str):
+                return candidate
+    return None
+
+
+def _check_cloudfront(
+    graph: _Graph, node: NodeRecord, meta: RuleMeta, out: list[Finding]
+) -> None:
+    policy = _cloudfront_policy(node)
+    if policy is None:
+        return
+    if "${" in policy:
+        graph.note_unknown(node, "ssl policy unresolved")
+        return
+    if _tls_policy_allowed(policy, CLOUDFRONT_TLS_ALLOWLIST):
+        return
+    out.append(
+        _finding(
+            meta,
+            node.id,
+            [
+                _hop(
+                    node,
+                    f"CloudFront minimum_protocol_version {policy} is below TLS 1.2",
+                    graph.line_for_attr(node, "viewer_certificate"),
+                )
+            ],
+        )
+    )
+
+
+def _rule_hrd005(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in graph.nodes:
+        if node.kind != "resource":
+            continue
+        if node.type == "aws_lb_listener":
+            _check_lb_listener(graph, node, meta, out)
+        elif node.type in CLOUDFRONT_TYPES:
+            _check_cloudfront(graph, node, meta, out)
+
+
+def _rule_hrd006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    _bucket_rule(
+        graph,
+        meta,
+        out,
+        "aws_s3_bucket_server_side_encryption_configuration",
+        _bucket_binding_matches,
+        "S3 bucket has no server-side encryption configuration",
+    )
+
+
+def _root_node(graph: _Graph) -> NodeRecord | None:
+    roots = [n for n in graph.nodes if n.module_path == ""] or graph.nodes
+    for kind in ("resource", "data", "module", "variable", "output"):
+        candidates = sorted(
+            (n for n in roots if n.kind == kind),
+            key=lambda n: (n.file, n.start_line, n.id),
+        )
+        if candidates:
+            return candidates[0]
+    return roots[0] if roots else None
+
+
+def _rule_hrd007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    if graph.resources("aws_cloudtrail"):
+        return
+    root = _root_node(graph)
+    if root is None:
+        return
+    out.append(
+        _finding(meta, root.id, [_hop(root, "no aws_cloudtrail in the root module")])
+    )
+
+
+def _rule_hrd008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for key in graph.resources("aws_kms_key"):
+        for statement in graph.statements(key.id):
+            if statement.effect != "Allow":
+                continue
+            if not any(a.lower() == "kms:*" for a in statement.actions):
+                continue
+            if not _principal_allows_public(statement.principals):
+                continue
+            out.append(
+                _finding(
+                    meta,
+                    key.id,
+                    [
+                        Hop(
+                            key.id,
+                            statement.file,
+                            statement.line,
+                            "KMS key policy grants kms:* to principal *",
+                        )
+                    ],
+                )
+            )
+
+
+_RULES = {
+    "EXP001": _rule_exp001,
+    "EXP002": _rule_exp002,
+    "EXP003": _rule_exp003,
+    "EXP004": _rule_exp004,
+    "EXP005": _rule_exp005,
+    "HRD001": _rule_hrd001,
+    "HRD002": _rule_hrd002,
+    "HRD003": _rule_hrd003,
+    "HRD004": _rule_hrd004,
+    "HRD005": _rule_hrd005,
+    "HRD006": _rule_hrd006,
+    "HRD007": _rule_hrd007,
+    "HRD008": _rule_hrd008,
+}
+
+
+def evaluate(
+    conn: sqlite3.Connection,
+    spec_path: str | Path | None = None,
+    min_severity: str | None = None,
+) -> ExposureResult:
+    spec = load_spec(spec_path)
+    graph = _Graph(conn)
+    findings: list[Finding] = []
+    for rule_id, rule in _RULES.items():
+        meta = spec.get(rule_id)
+        if meta is None or not meta.enabled:
+            continue
+        rule(graph, meta, findings)
+    if min_severity is not None:
+        threshold = SEVERITY_RANK[min_severity]
+        findings = [
+            f for f in findings if SEVERITY_RANK[f.severity] >= threshold
+        ]
+    findings.sort(
+        key=lambda f: (
+            f.anchor,
+            f.rule_id,
+            f.path[0].file if f.path else "",
+            f.path[0].line if f.path else 0,
+        )
+    )
+    return ExposureResult(
+        findings=findings,
+        unknown_values=graph.unknowns,
+        policy_diagnostics=graph.policy_diagnostics,
+    )
+
+
+def render_markdown(result: ExposureResult) -> str:
+    lines = ["# Exposure", ""]
+    if not result.findings:
+        lines.extend(["No findings.", ""])
+    for finding in result.findings:
+        lines.extend(
+            [
+                f"## {finding.rule_id} [{finding.severity}] {finding.title}",
+                "",
+                f"- anchor: `{finding.anchor}`",
+                f"- remediation: {finding.remediation}",
+                "- path:",
+            ]
+        )
+        for hop in finding.path:
+            lines.append(f"  - `{hop.node}` {hop.file}:{hop.line} — {hop.why}")
+        lines.append("")
+    if result.unknown_values:
+        lines.extend(["## Coverage", ""])
+        for unknown in result.unknown_values:
+            lines.append(
+                f"- unknown: `{unknown['node']}` "
+                f"{unknown['file']}:{unknown['line']} — {unknown['why']}"
+            )
+        lines.append("")
+    if result.policy_diagnostics:
+        lines.extend(["## Policy diagnostics", ""])
+        for diag in result.policy_diagnostics:
+            lines.append(
+                f"- {diag.code} {diag.file}:{diag.line} — {diag.message}"
+            )
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_json(result: ExposureResult) -> str:
+    return json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n"
+
+
+def _sarif_level(severity: str) -> str:
+    if severity == "high":
+        return "error"
+    if severity == "medium":
+        return "warning"
+    return "note"
+
+
+def _sarif_location(hop: Hop) -> dict[str, Any]:
+    return {
+        "physicalLocation": {
+            "artifactLocation": {"uri": hop.file},
+            "region": {"startLine": max(1, hop.line)},
+        },
+        "message": {"text": hop.why},
+    }
+
+
+def _sarif_rule(finding: Finding) -> dict[str, Any]:
+    return {
+        "id": finding.rule_id,
+        "name": finding.rule_id,
+        "shortDescription": {"text": finding.title},
+        "fullDescription": {"text": finding.title},
+        "help": {"text": finding.remediation},
+        "defaultConfiguration": {"level": _sarif_level(finding.severity)},
+    }
+
+
+def _sarif_result(finding: Finding) -> dict[str, Any] | None:
+    if not finding.path:
+        return None
+    first = finding.path[0]
+    related = [
+        {
+            "id": index + 1,
+            "physicalLocation": {
+                "artifactLocation": {"uri": hop.file},
+                "region": {"startLine": max(1, hop.line)},
+            },
+            "message": {"text": f"{hop.node}: {hop.why}"},
+        }
+        for index, hop in enumerate(finding.path[1:])
+    ]
+    return {
+        "ruleId": finding.rule_id,
+        "level": _sarif_level(finding.severity),
+        "message": {"text": finding.title},
+        "locations": [_sarif_location(first)],
+        "relatedLocations": related,
+        "properties": {"anchor": finding.anchor, "severity": finding.severity},
+    }
+
+
+def render_sarif(result: ExposureResult) -> str:
+    rules: dict[str, dict[str, Any]] = {}
+    for finding in result.findings:
+        rules.setdefault(finding.rule_id, _sarif_rule(finding))
+    results = [
+        item
+        for finding in result.findings
+        if (item := _sarif_result(finding)) is not None
+    ]
+    payload = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "infragraph-slicer",
+                        "rules": list(rules.values()),
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+    return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
+def render_exposure(result: ExposureResult, fmt: str = "markdown") -> str:
+    if fmt == "markdown":
+        return render_markdown(result)
+    if fmt == "json":
+        return render_json(result)
+    if fmt == "sarif":
+        return render_sarif(result)
+    raise ValueError(f"unsupported exposure format: {fmt}")
+
+
+def has_finding_at_or_above(result: ExposureResult, fail_on: str) -> bool:
+    if fail_on == "none" or fail_on not in SEVERITY_RANK:
+        return False
+    threshold = SEVERITY_RANK[fail_on]
+    return any(
+        SEVERITY_RANK[finding.severity] >= threshold for finding in result.findings
+    )

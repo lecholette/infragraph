@@ -29,6 +29,7 @@ NON_INPUT_ATTRS = frozenset(
 )
 SKIP_DIRS = frozenset({".terraform", ".infragraph", "__pycache__"})
 SENSITIVE_KEY_RE = re.compile(r"(password|secret|token|private_key)", re.IGNORECASE)
+NON_SECRET_KEYS = frozenset({"http_tokens"})
 REDACTED = "<redacted>"
 SERIALIZATION_OPTIONS = hcl2.utils.SerializationOptions(
     with_meta=True, strip_string_quotes=True
@@ -61,7 +62,11 @@ def _clean_dict(body: dict[str, Any]) -> dict[str, Any]:
     for key, value in body.items():
         if key in META_KEYS:
             continue
-        if isinstance(key, str) and SENSITIVE_KEY_RE.search(key):
+        if (
+            isinstance(key, str)
+            and key not in NON_SECRET_KEYS
+            and SENSITIVE_KEY_RE.search(key)
+        ):
             out[unquote_label(key)] = REDACTED
         else:
             out[str(key)] = _clean_value(value)
