@@ -68,6 +68,7 @@ class DeltaReport:
     findings_escalated: tuple[_Escalated, ...] = ()
     widening: bool = False
     unknown_cidrs: tuple[str, ...] = ()
+    unresolved_sg_rules: tuple[IngressRule, ...] = ()
     omitted: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -84,6 +85,9 @@ class DeltaReport:
             ],
             "widening": self.widening,
             "unknown_cidrs": list(self.unknown_cidrs),
+            "unresolved_sg_rules": [
+                rule.to_dict() for rule in self.unresolved_sg_rules
+            ],
             "omitted": dict(self.omitted),
         }
 
@@ -99,6 +103,7 @@ class DeltaReport:
             "findings_new": self.findings_new,
             "findings_resolved": self.findings_resolved,
             "findings_escalated": self.findings_escalated,
+            "unresolved_sg_rules": self.unresolved_sg_rules,
         }
         omitted: dict[str, int] = {}
         trimmed: dict[str, tuple[Any, ...]] = {}
@@ -119,6 +124,7 @@ class DeltaReport:
             findings_escalated=trimmed["findings_escalated"],
             widening=self.widening,
             unknown_cidrs=self.unknown_cidrs,
+            unresolved_sg_rules=trimmed["unresolved_sg_rules"],
             omitted=omitted,
         )
 
@@ -251,7 +257,7 @@ def _rule_is_public(rule: IngressRule) -> bool:
 
 def _ingress_widening(
     base_conn: sqlite3.Connection, head_conn: sqlite3.Connection
-) -> tuple[bool, tuple[str, ...]]:
+) -> tuple[bool, tuple[str, ...], tuple[IngressRule, ...]]:
     base_rules = netcheck.ingress_rules(_Graph(base_conn))
     head_rules = netcheck.ingress_rules(_Graph(head_conn))
     base_classes = _port_classes(base_rules)
@@ -275,7 +281,8 @@ def _ingress_widening(
         for cidr in rule.cidrs
         if netcheck.classify_cidr(cidr) == "unknown"
     }
-    return widening, tuple(sorted(unknowns))
+    unresolved = tuple(rule for rule in head_rules if not rule.sg_resolved)
+    return widening, tuple(sorted(unknowns)), unresolved
 
 
 def _at_least_medium(findings: list[Finding]) -> bool:
@@ -305,7 +312,9 @@ def compute_delta(
     findings_widening = _at_least_medium(findings_new) or _at_least_medium(
         escalated_after
     )
-    cidr_widening, unknown_cidrs = _ingress_widening(base_conn, head_conn)
+    cidr_widening, unknown_cidrs, unresolved_sg_rules = _ingress_widening(
+        base_conn, head_conn
+    )
     report = DeltaReport(
         nodes_added=tuple(sorted(set(head_nodes) - set(base_nodes))),
         nodes_removed=tuple(sorted(set(base_nodes) - set(head_nodes))),
@@ -317,6 +326,7 @@ def compute_delta(
         findings_escalated=tuple(findings_escalated),
         widening=findings_widening or cidr_widening,
         unknown_cidrs=unknown_cidrs,
+        unresolved_sg_rules=unresolved_sg_rules,
     )
     return report.bounded(full)
 
@@ -363,6 +373,13 @@ def _escalated_line(item: _Escalated) -> str:
     return (
         f"- {item.after.rule_id} [{item.before.severity} -> {item.after.severity}] "
         f"`{item.after.anchor}` — {item.after.title}"
+    )
+
+
+def _unresolved_rule_line(rule: IngressRule) -> str:
+    return (
+        f"- `{rule.sg}` {rule.source} {rule.file}:{rule.line} "
+        f"({rule.cls}) {', '.join(rule.cidrs)}"
     )
 
 
@@ -416,6 +433,11 @@ def render_report_markdown(report: DeltaReport) -> str:
         "Findings escalated",
         [_escalated_line(item) for item in report.findings_escalated],
         omitted.get("findings_escalated"),
+    )
+    lines += _section(
+        "Unresolved SG rules",
+        [_unresolved_rule_line(rule) for rule in report.unresolved_sg_rules],
+        omitted.get("unresolved_sg_rules"),
     )
     return "\n".join(lines).rstrip() + "\n"
 

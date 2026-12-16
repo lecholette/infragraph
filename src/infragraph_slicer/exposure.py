@@ -855,6 +855,18 @@ def _rule_exp006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             out.append(_finding(meta, role.id, path))
 
 
+def _rule_exp007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for rule in netcheck.ingress_rules(graph):
+        if rule.sg_resolved or rule.cls != "internet":
+            continue
+        why = (
+            f"security group {rule.sg} allows internet ingress "
+            f"from {', '.join(rule.cidrs)}"
+        )
+        hop = Hop(rule.source, rule.file, rule.line, why)
+        out.append(_finding(meta, rule.source, [hop]))
+
+
 def _is_wildcard_action(action: str) -> bool:
     if action == "*":
         return True
@@ -1415,6 +1427,7 @@ _RULES = {
     "EXP004": _rule_exp004,
     "EXP005": _rule_exp005,
     "EXP006": _rule_exp006,
+    "EXP007": _rule_exp007,
     "HRD001": _rule_hrd001,
     "HRD002": _rule_hrd002,
     "HRD003": _rule_hrd003,

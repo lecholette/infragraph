@@ -16,8 +16,21 @@ CLASS_ORDER: dict[str, int] = {
     "internet": 3,
 }
 SG_TYPES = frozenset({"aws_security_group", "aws_default_security_group"})
-PRIVATE_V4_SUPERNET = ipaddress.IPv4Network("100.64.0.0/10")
-PRIVATE_V6_SUPERNET = ipaddress.IPv6Network("fc00::/7")
+PRIVATE_V4_NETWORKS = tuple(
+    ipaddress.IPv4Network(value)
+    for value in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+    )
+)
+PRIVATE_V6_NETWORKS = tuple(
+    ipaddress.IPv6Network(value)
+    for value in ("fc00::/7", "fe80::/10", "::1/128")
+)
 INLINE_CIDR_ATTRS = ("cidr_blocks", "ipv6_cidr_blocks")
 RULE_CIDR_ATTRS = ("cidr_ipv4", "cidr_ipv6")
 
@@ -45,6 +58,22 @@ class IngressRule:
     cidrs: tuple[str, ...]
     cls: CidrClass
     value_source: str = ""
+    sg_resolved: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sg": self.sg,
+            "sg_resolved": self.sg_resolved,
+            "source": self.source,
+            "file": self.file,
+            "line": self.line,
+            "from_port": self.from_port,
+            "to_port": self.to_port,
+            "protocol": self.protocol,
+            "cidrs": list(self.cidrs),
+            "cls": self.cls,
+            "value_source": self.value_source,
+        }
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -90,12 +119,12 @@ def _parse_network(
         return None
 
 
-def _in_private_supernet(
+def _in_private_space(
     network: ipaddress.IPv4Network | ipaddress.IPv6Network,
 ) -> bool:
     if isinstance(network, ipaddress.IPv4Network):
-        return network.subnet_of(PRIVATE_V4_SUPERNET)
-    return network.subnet_of(PRIVATE_V6_SUPERNET)
+        return any(network.subnet_of(net) for net in PRIVATE_V4_NETWORKS)
+    return any(network.subnet_of(net) for net in PRIVATE_V6_NETWORKS)
 
 
 def classify_cidr(value: Any) -> CidrClass:
@@ -104,9 +133,7 @@ def classify_cidr(value: Any) -> CidrClass:
         return "unknown"
     if network.prefixlen <= 1:
         return "internet"
-    if network.is_private or network.is_loopback or network.is_link_local:
-        return "private"
-    if _in_private_supernet(network):
+    if _in_private_space(network):
         return "private"
     return "public"
 
@@ -157,6 +184,7 @@ def _make_rule(
     from_port: Any,
     to_port: Any,
     protocol: Any,
+    sg_resolved: bool = True,
 ) -> IngressRule | None:
     entries = _cidr_entries(container, cidr_attrs)
     if not entries:
@@ -176,6 +204,7 @@ def _make_rule(
         cidrs=cidrs,
         cls=_rule_class(cidrs),
         value_source=_value_source(graph, node, cidr_attrs),
+        sg_resolved=sg_resolved,
     )
 
 
@@ -209,11 +238,29 @@ def _standalone_rules(
     protocol = next(
         (node.attrs[a] for a in protocol_attrs if a in node.attrs), None
     )
+    targets = graph.resolved_targets(node, ("security_group_id",))
+    keys: list[tuple[str, bool]] = [
+        (target.id, True)
+        for target in targets
+        if target.kind == "resource" and target.type in SG_TYPES
+    ]
+    keys.extend(
+        (f"data:{target.id}", False)
+        for target in targets
+        if target.kind == "data"
+    )
+    if not keys:
+        raw = node.attrs.get("security_group_id")
+        if isinstance(raw, str) and raw and "${" not in raw:
+            keys = [(f"external:{raw}", False)]
+        else:
+            keys = [(f"unresolved:{node.id}", False)]
     rules: list[IngressRule] = []
-    for sg in graph.resolved_targets(node, ("security_group_id",)):
+    for sg_id, sg_resolved in keys:
         rule = _make_rule(
             graph,
-            sg_id=sg.id,
+            sg_id=sg_id,
+            sg_resolved=sg_resolved,
             node=node,
             container=node.attrs,
             cidr_attrs=cidr_attrs,

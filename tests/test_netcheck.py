@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,21 @@ def _exp001(result: ExposureResult) -> list[Any]:
     ],
 )
 def test_classify_cidr(value: str, expected: str) -> None:
+    assert classify_cidr(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("192.0.0.0/2", "public"),
+        ("0.0.0.0/2", "public"),
+        ("10.0.0.0/7", "public"),
+        ("2000::/3", "public"),
+        ("172.16.5.0/24", "private"),
+        ("fd00::/8", "private"),
+    ],
+)
+def test_classify_cidr_explicit_containment(value: str, expected: str) -> None:
     assert classify_cidr(value) == expected
 
 
@@ -160,6 +176,54 @@ def test_delta_private_to_private_is_not_widening(
     base = _db_for(REGRESSIONS / "private_rule", tmp_path / "base.db")
     head = _db_for(REGRESSIONS / "private_rule", tmp_path / "head.db")
     assert _delta_cli(base, head) == 0
+    capsys.readouterr()
+
+
+def test_delta_external_sg_rule_is_widening(
+    tmp_path: Path, capsys: Any
+) -> None:
+    base = _db_for(REGRESSIONS / "external_sg_base", tmp_path / "base.db")
+    head = _db_for(REGRESSIONS / "external_sg_rule", tmp_path / "head.db")
+    assert _delta_cli(base, head) == 1
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "delta",
+                "--base-db",
+                str(base),
+                "--head-db",
+                str(head),
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["widening"] is True
+    assert payload["unresolved_sg_rules"]
+    assert payload["unresolved_sg_rules"][0]["sg"] == (
+        "external:sg-0123456789abcdef0"
+    )
+
+
+def test_data_sg_rule_exp007_and_widening(
+    tmp_path: Path, capsys: Any
+) -> None:
+    result = _evaluate_fixture("data_sg_rule", tmp_path)
+    findings = [f for f in result.findings if f.rule_id == "EXP007"]
+    assert len(findings) == 1
+    assert findings[0].severity == "medium"
+    assert (
+        findings[0].title
+        == "Internet ingress rule on a security group outside this stack"
+    )
+    assert len(findings[0].path) == 1
+    assert findings[0].path[0].node == "aws_vpc_security_group_ingress_rule.pg"
+    base = _db_for(REGRESSIONS / "data_sg_base", tmp_path / "base.db")
+    head = _db_for(REGRESSIONS / "data_sg_rule", tmp_path / "head.db")
+    assert _delta_cli(base, head) == 1
     capsys.readouterr()
 
 

@@ -43,6 +43,13 @@
       "enabled": true
     },
     {
+      "id": "EXP007",
+      "severity": "medium",
+      "title": "Internet ingress rule on a security group outside this stack",
+      "remediation": "Confirm what the referenced security group protects and whether public internet ingress is intended; restrict the CIDR range or bring the group into this stack.",
+      "enabled": true
+    },
+    {
       "id": "HRD001",
       "severity": "high",
       "title": "S3 bucket lacks a complete public access block",
