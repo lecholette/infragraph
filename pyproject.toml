@@ -28,7 +28,7 @@ packages = ["src/infragraph_slicer"]
 testpaths = ["tests"]
 
 [tool.pyright]
-include = ["src"]
+include = ["src", "tests"]
 venvPath = "."
 venv = ".venv"
 extraPaths = ["src"]
