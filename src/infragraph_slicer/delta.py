@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from infragraph_slicer import store
@@ -179,9 +181,15 @@ def _edge_diff(
     return added, removed
 
 
-def _finding_map(conn: sqlite3.Connection) -> dict[tuple[str, str], Finding]:
+def _finding_map(
+    conn: sqlite3.Connection,
+    owned_accounts: Iterable[str] | None = None,
+    spec_path: str | Path | None = None,
+) -> dict[tuple[str, str], Finding]:
     out: dict[tuple[str, str], Finding] = {}
-    for finding in evaluate(conn).findings:
+    for finding in evaluate(
+        conn, spec_path, None, owned_accounts
+    ).findings:
         out.setdefault((finding.rule_id, finding.anchor), finding)
     return out
 
@@ -273,14 +281,16 @@ def compute_delta(
     base_conn: sqlite3.Connection,
     head_conn: sqlite3.Connection,
     full: bool = False,
+    owned_accounts: Iterable[str] | None = None,
+    spec_path: str | Path | None = None,
 ) -> DeltaReport:
     """Diff two snapshots for graph changes and security posture shifts."""
     base_nodes = _node_map(base_conn)
     head_nodes = _node_map(head_conn)
     base_edges = _edge_map(base_conn)
     head_edges = _edge_map(head_conn)
-    base_findings = _finding_map(base_conn)
-    head_findings = _finding_map(head_conn)
+    base_findings = _finding_map(base_conn, owned_accounts, spec_path)
+    head_findings = _finding_map(head_conn, owned_accounts, spec_path)
 
     edges_added, edges_removed = _edge_diff(base_edges, head_edges)
     findings_new, findings_resolved, findings_escalated = _findings_diff(
@@ -308,9 +318,17 @@ def delta(
     base_conn: sqlite3.Connection,
     head_conn: sqlite3.Connection,
     full: bool = False,
+    owned_accounts: Iterable[str] | None = None,
+    spec_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Return the delta payload as a JSON-serializable dict."""
-    return compute_delta(base_conn, head_conn, full=full).to_dict()
+    return compute_delta(
+        base_conn,
+        head_conn,
+        full=full,
+        owned_accounts=owned_accounts,
+        spec_path=spec_path,
+    ).to_dict()
 
 
 def _node_change_line(change: _NodeChange) -> str:

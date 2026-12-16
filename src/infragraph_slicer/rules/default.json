@@ -36,6 +36,13 @@
       "enabled": true
     },
     {
+      "id": "EXP006",
+      "severity": "high",
+      "title": "Role assumable by any AWS principal",
+      "remediation": "Replace Principal \"*\" with specific account or role ARNs, or add a restrictive Condition such as aws:PrincipalOrgID.",
+      "enabled": true
+    },
+    {
       "id": "HRD001",
       "severity": "high",
       "title": "S3 bucket lacks a complete public access block",

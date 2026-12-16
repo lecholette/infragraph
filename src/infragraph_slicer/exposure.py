@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from typing import Any, Mapping
 
 from infragraph_slicer import iam, store
+from infragraph_slicer.iam import restricting_conditions
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.slicer import _Node
 from infragraph_slicer.store import DiagnosticRecord, NodeRecord
@@ -55,12 +56,16 @@ POLICY_TARGET_ATTRS = (
     "queue_arn",
 )
 WILDCARD_SERVICES = frozenset({"iam", "kms", "s3", "secretsmanager"})
-TLS_POLICY_ALLOWLIST = (
-    "ELBSecurityPolicy-TLS13-",
-    "ELBSecurityPolicy-TLS-1-2-",
-    "ELBSecurityPolicy-FS-1-2-",
+EXP004_REQUIRED_SERVICES = frozenset(
+    {"iam", "kms", "s3", "secretsmanager", "sts", "organizations"}
 )
-CLOUDFRONT_TLS_ALLOWLIST = ("TLSv1.2",)
+TLS_POLICY_PATTERNS = (
+    re.compile(r"^ELBSecurityPolicy-TLS13-1-[23]-"),
+    re.compile(r"^ELBSecurityPolicy-TLS-1-2-"),
+    re.compile(r"^ELBSecurityPolicy-FS-1-2-"),
+    re.compile(r"^ELBSecurityPolicy-TLS13-1-2-"),
+)
+CLOUDFRONT_TLS_PATTERNS = (re.compile(r"^TLSv1\.2"),)
 COMPUTE_TYPES = frozenset(
     {
         "aws_instance",
@@ -77,8 +82,8 @@ SG_TYPES = frozenset({"aws_security_group", "aws_default_security_group"})
 CLOUDFRONT_TYPES = frozenset(
     {"aws_cloudfront_distribution", "aws_cloudfront_distribution_config"}
 )
-ACCOUNT_RE = iam.ACCOUNT_RE
 ARN_ACCOUNT_RE = re.compile(r"arn:[^:]+:iam::(\d{12}):")
+ACCOUNT_ID_RE = re.compile(r"^\d{12}$")
 INT_RE = re.compile(r"^-?\d+$")
 
 
@@ -190,10 +195,28 @@ def load_default_spec() -> dict[str, RuleMeta]:
     return rules
 
 
+def _read_spec_payload(path: str | Path | None) -> Any:
+    if path is None:
+        return None
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _spec_owned_accounts(payload: Any) -> set[str]:
+    if not isinstance(payload, dict):
+        return set()
+    raw = payload.get("owned_accounts")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return set()
+    return {str(item).strip() for item in raw if str(item).strip()}
+
+
 def load_spec(path: str | Path | None = None) -> dict[str, RuleMeta]:
     rules = load_default_spec()
-    if path is not None:
-        _merge_entries(rules, json.loads(Path(path).read_text(encoding="utf-8")))
+    payload = _read_spec_payload(path)
+    if payload is not None:
+        _merge_entries(rules, payload)
     return rules
 
 
@@ -245,7 +268,9 @@ def _unique_nodes(nodes: list[NodeRecord]) -> list[NodeRecord]:
 
 
 class _Graph:
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(
+        self, conn: sqlite3.Connection, accounts: Iterable[str] | None = None
+    ) -> None:
         self.nodes: list[NodeRecord] = [
             _to_record(_Node.from_row(row)) for row in store.load_nodes(conn)
         ]
@@ -254,15 +279,9 @@ class _Graph:
         self.policy_diagnostics: list[DiagnosticRecord] = []
         self.ctx = iam.make_context(set(self.by_id), self.policy_diagnostics)
         self._statements: dict[str, list[iam.Statement]] | None = None
-        self.accounts = self._stack_accounts()
-
-    def _stack_accounts(self) -> set[str]:
-        accounts: set[str] = set()
-        for node in self.nodes:
-            if node.type in ("aws_iam_role", "aws_iam_policy_document"):
-                continue
-            accounts |= set(ACCOUNT_RE.findall(json.dumps(node.attrs, default=str)))
-        return accounts
+        self.accounts: set[str] = {
+            str(account).strip() for account in (accounts or ()) if str(account).strip()
+        }
 
     def note_unknown(self, node: NodeRecord, why: str, line: int | None = None) -> None:
         entry = {
@@ -541,7 +560,9 @@ def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         if node.type not in SENSITIVE_POLICY_TYPES:
             continue
         for statement in graph.statements(node.id):
-            if statement.effect != "Allow" or statement.conditions:
+            if statement.effect != "Allow":
+                continue
+            if iam.restricting_conditions(statement):
                 continue
             if not _principal_allows_public(statement.principals):
                 continue
@@ -562,11 +583,25 @@ def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             out.append(_finding(meta, anchor, path))
 
 
-def _trust_condition_safe(conditions: Mapping[str, Any]) -> bool:
-    return any(
-        variable.lower() in ("sts:externalid", "aws:principalorgid")
-        for variable in conditions
-    )
+def _trust_condition_safe(statement: iam.Statement) -> bool:
+    for variable, operator, values in iam.normalized_conditions(statement):
+        if variable not in ("sts:externalid", "aws:principalorgid"):
+            continue
+        if operator.lower() != "stringequals":
+            continue
+        if iam.non_wildcard_values(values):
+            return True
+    return False
+
+
+def _principal_account(principal_id: str) -> str | None:
+    match = ARN_ACCOUNT_RE.search(principal_id)
+    if match is not None:
+        return match.group(1)
+    stripped = principal_id.strip()
+    if ACCOUNT_ID_RE.match(stripped):
+        return stripped
+    return None
 
 
 def _foreign_principals(
@@ -576,10 +611,10 @@ def _foreign_principals(
     for ptype, pid in principals:
         if ptype not in ("AWS", "*"):
             continue
-        match = ARN_ACCOUNT_RE.search(pid)
-        if match is None:
+        account = _principal_account(pid)
+        if account is None:
             continue
-        if not graph.accounts or match.group(1) not in graph.accounts:
+        if not graph.accounts or account not in graph.accounts:
             foreign.append(pid)
     return foreign
 
@@ -615,7 +650,7 @@ def _rule_exp003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         for statement in graph.statements(role.id):
             if not _trust_allows_assume(statement):
                 continue
-            if _trust_condition_safe(statement.conditions):
+            if _trust_condition_safe(statement):
                 continue
             foreign = _foreign_principals(graph, statement.principals)
             if not foreign:
@@ -633,6 +668,27 @@ def _rule_exp003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             out.append(_finding(meta, role.id, path))
 
 
+def _rule_exp006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for role in graph.resources("aws_iam_role"):
+        for statement in graph.statements(role.id):
+            if not _trust_allows_assume(statement):
+                continue
+            if not _principal_allows_public(statement.principals):
+                continue
+            if iam.restricting_conditions(statement):
+                continue
+            path = [
+                Hop(
+                    role.id,
+                    statement.file,
+                    statement.line,
+                    "trust policy allows AssumeRole from any AWS principal",
+                ),
+                _hop(role, f"role {role.name} is assumable by any AWS principal"),
+            ]
+            out.append(_finding(meta, role.id, path))
+
+
 def _is_wildcard_action(action: str) -> bool:
     if action == "*":
         return True
@@ -646,23 +702,56 @@ def _is_wildcard_resource(resources: list[str]) -> bool:
     return any(resource == "*" for resource in resources)
 
 
+def _not_action_covers_service(not_action: str, service: str) -> bool:
+    action = not_action.strip().lower()
+    if action == "*":
+        return True
+    if ":" not in action:
+        return action == service
+    svc, verb = action.split(":", 1)
+    return svc == service and verb == "*"
+
+
+def _not_actions_cover_all(not_actions: list[str]) -> bool:
+    return all(
+        any(
+            _not_action_covers_service(not_action, service)
+            for not_action in not_actions
+        )
+        for service in EXP004_REQUIRED_SERVICES
+    )
+
+
+def _exp004_action_matches(statement: iam.Statement) -> bool:
+    if any(_is_wildcard_action(action) for action in statement.actions):
+        return True
+    return bool(statement.not_actions) and not _not_actions_cover_all(
+        statement.not_actions
+    )
+
+
+def _exp004_resource_matches(statement: iam.Statement) -> bool:
+    return bool(statement.not_resources) or _is_wildcard_resource(
+        statement.resources
+    )
+
+
 def _exp004_statement_matches(statement: iam.Statement) -> bool:
     if statement.effect != "Allow":
         return False
-    if not any(_is_wildcard_action(action) for action in statement.actions):
-        return False
-    return _is_wildcard_resource(statement.resources)
+    return _exp004_action_matches(statement) and _exp004_resource_matches(statement)
 
 
 def _exp004_path_statement(
     statement: iam.Statement, source_node: str
 ) -> Hop:
-    return Hop(
-        source_node,
-        statement.file,
-        statement.line,
-        "Allow with wildcard Action on Resource '*'",
-    )
+    if statement.not_actions and not any(
+        _is_wildcard_action(action) for action in statement.actions
+    ):
+        why = "Allow with NotAction on Resource '*'"
+    else:
+        why = "Allow with wildcard Action on Resource '*'"
+    return Hop(source_node, statement.file, statement.line, why)
 
 
 def _rule_exp004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -839,8 +928,10 @@ def _rule_hrd004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         )
 
 
-def _tls_policy_allowed(policy: str, allowlist: tuple[str, ...]) -> bool:
-    return policy.startswith(allowlist)
+def _tls_policy_allowed(
+    policy: str, patterns: tuple[re.Pattern[str], ...]
+) -> bool:
+    return any(pattern.match(policy) for pattern in patterns)
 
 
 def _check_lb_listener(
@@ -868,7 +959,7 @@ def _check_lb_listener(
         return
     if not isinstance(policy, str):
         return
-    if _tls_policy_allowed(policy, TLS_POLICY_ALLOWLIST):
+    if _tls_policy_allowed(policy, TLS_POLICY_PATTERNS):
         return
     out.append(
         _finding(
@@ -910,7 +1001,7 @@ def _check_cloudfront(
     if "${" in policy:
         graph.note_unknown(node, "ssl policy unresolved")
         return
-    if _tls_policy_allowed(policy, CLOUDFRONT_TLS_ALLOWLIST):
+    if _tls_policy_allowed(policy, CLOUDFRONT_TLS_PATTERNS):
         return
     out.append(
         _finding(
@@ -1002,6 +1093,7 @@ _RULES = {
     "EXP003": _rule_exp003,
     "EXP004": _rule_exp004,
     "EXP005": _rule_exp005,
+    "EXP006": _rule_exp006,
     "HRD001": _rule_hrd001,
     "HRD002": _rule_hrd002,
     "HRD003": _rule_hrd003,
@@ -1017,9 +1109,20 @@ def evaluate(
     conn: sqlite3.Connection,
     spec_path: str | Path | None = None,
     min_severity: str | None = None,
+    owned_accounts: Iterable[str] | None = None,
 ) -> ExposureResult:
-    spec = load_spec(spec_path)
-    graph = _Graph(conn)
+    payload = _read_spec_payload(spec_path)
+    spec = load_default_spec()
+    if payload is not None:
+        _merge_entries(spec, payload)
+    accounts = _spec_owned_accounts(payload)
+    if owned_accounts is not None:
+        accounts |= {
+            str(account).strip()
+            for account in owned_accounts
+            if str(account).strip()
+        }
+    graph = _Graph(conn, accounts)
     findings: list[Finding] = []
     for rule_id, rule in _RULES.items():
         meta = spec.get(rule_id)

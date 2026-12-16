@@ -15,6 +15,59 @@ from infragraph_slicer.store import DiagnosticRecord, NodeRecord
 
 SERIALIZATION_OPTIONS = hcl2.utils.SerializationOptions(strip_string_quotes=True)
 ACCOUNT_RE = re.compile(r"\b\d{12}\b")
+RESTRICTING_CONDITION_KEYS = frozenset(
+    {
+        "aws:sourceaccount",
+        "aws:sourcearn",
+        "aws:sourceowner",
+        "aws:principalorgid",
+        "aws:principalorgpaths",
+        "aws:principalaccount",
+        "aws:principalarn",
+        "aws:sourcevpc",
+        "aws:sourcevpce",
+        "aws:sourceip",
+        "aws:userid",
+        "aws:username",
+    }
+)
+RESTRICTING_CONDITION_OPERATORS = frozenset(
+    {"stringequals", "stringlike", "arnequals", "arnlike", "ipaddress"}
+)
+KNOWN_CONDITION_OPERATORS = frozenset(
+    {
+        "stringequals",
+        "stringnotequals",
+        "stringequalsignorecase",
+        "stringnotequalsignorecase",
+        "stringlike",
+        "stringnotlike",
+        "numericequals",
+        "numericnotequals",
+        "numericlessthan",
+        "numericlessthanequals",
+        "numericgreaterthan",
+        "numericgreaterthanequals",
+        "dateequals",
+        "datenotequals",
+        "datelessthan",
+        "datelessthanequals",
+        "dategreaterthan",
+        "dategreaterthanequals",
+        "boolequals",
+        "bool",
+        "binaryequals",
+        "null",
+        "ipaddress",
+        "notipaddress",
+        "arnequals",
+        "arnnotequals",
+        "arnlike",
+        "arnnotlike",
+    }
+)
+PUBLIC_CIDRS = frozenset({"0.0.0.0/0", "::/0"})
+WILDCARD_CHARS = frozenset({"*", "?"})
 JSONENCODE_PREFIX = "${jsonencode("
 JSONENCODE_SUFFIX = ")}"
 PARSE_ERRORS = (
@@ -138,6 +191,80 @@ def _conditions(value: Any) -> dict[str, Any]:
     return {"condition": value}
 
 
+def _base_operator(operator: str) -> str:
+    op = operator.strip().lower()
+    for prefix in ("foranyvalue:", "forallvalues:"):
+        if op.startswith(prefix):
+            op = op[len(prefix) :]
+    if op.endswith("ifexists"):
+        op = op[: -len("ifexists")]
+    return op
+
+
+def _condition_values(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(item) for item in value if item is not None]
+    return [str(value)]
+
+
+def normalized_conditions(statement: Statement) -> list[tuple[str, str, list[str]]]:
+    """Return (variable, operator, values) for both stored condition forms."""
+    out: list[tuple[str, str, list[str]]] = []
+    for outer, inner in statement.conditions.items():
+        if not isinstance(inner, dict):
+            continue
+        outer_str = str(outer)
+        if _base_operator(outer_str) in KNOWN_CONDITION_OPERATORS:
+            for variable, value in inner.items():
+                out.append(
+                    (str(variable).lower(), outer_str, _condition_values(value))
+                )
+        else:
+            for operator, value in inner.items():
+                out.append(
+                    (outer_str.lower(), str(operator), _condition_values(value))
+                )
+    return out
+
+
+def _condition_value_is_wildcard(value: str) -> bool:
+    stripped = value.strip()
+    return not stripped or all(ch in WILDCARD_CHARS for ch in stripped)
+
+
+def non_wildcard_values(values: list[str]) -> bool:
+    return bool(values) and all(
+        not _condition_value_is_wildcard(value) for value in values
+    )
+
+
+def _condition_values_restrict(variable: str, values: list[str]) -> bool:
+    if not non_wildcard_values(values):
+        return False
+    if variable == "aws:sourceip" and any(
+        value.strip() in PUBLIC_CIDRS for value in values
+    ):
+        return False
+    return True
+
+
+def restricting_conditions(
+    statement: Statement,
+) -> list[tuple[str, str, list[str]]]:
+    out: list[tuple[str, str, list[str]]] = []
+    for variable, operator, values in normalized_conditions(statement):
+        if variable not in RESTRICTING_CONDITION_KEYS:
+            continue
+        if _base_operator(operator) not in RESTRICTING_CONDITION_OPERATORS:
+            continue
+        if not _condition_values_restrict(variable, values):
+            continue
+        out.append((variable, operator, values))
+    return out
+
+
 def _document_principals(block: dict[str, Any]) -> tuple[tuple[str, str], ...]:
     out: list[tuple[str, str]] = []
     for principal in _as_dicts(block.get("principals")):
@@ -161,7 +288,7 @@ def _document_conditions(block: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
 def _policy_document_raws(attrs: dict[str, Any]) -> list[_RawStatement]:
     return [
         _RawStatement(
-            effect=str(block.get("effect", "") or ""),
+            effect=str(block.get("effect") or "Allow"),
             actions=tuple(_as_list(block.get("actions"))),
             not_actions=tuple(_as_list(block.get("not_actions"))),
             resources=tuple(_as_list(block.get("resources"))),

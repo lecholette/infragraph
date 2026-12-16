@@ -68,6 +68,10 @@ def _add_impact_parser(subparsers: argparse._SubParsersAction) -> None:
     impact_parser = subparsers.add_parser("impact")
     impact_parser.add_argument("--db", required=True)
     impact_parser.add_argument("anchor")
+    impact_parser.add_argument("--spec", default=None)
+    impact_parser.add_argument(
+        "--account-id", dest="account_id", action="append", default=None
+    )
     impact_parser.add_argument("--max-depth", dest="max_depth", type=int, default=3)
     impact_parser.add_argument("--max-nodes", dest="max_nodes", type=int, default=200)
     impact_parser.add_argument(
@@ -81,6 +85,10 @@ def _add_delta_parser(subparsers: argparse._SubParsersAction) -> None:
     delta_parser.add_argument("--head-db", dest="head_db", default=None)
     delta_parser.add_argument("--root", default=None)
     delta_parser.add_argument("--git-base", dest="git_base", default=None)
+    delta_parser.add_argument("--spec", default=None)
+    delta_parser.add_argument(
+        "--account-id", dest="account_id", action="append", default=None
+    )
     delta_parser.add_argument(
         "--fail-on", dest="fail_on", choices=("widening", "none"), default="none"
     )
@@ -94,6 +102,9 @@ def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
     exposure_parser = subparsers.add_parser("exposure")
     exposure_parser.add_argument("--db", required=True)
     exposure_parser.add_argument("--spec", default=None)
+    exposure_parser.add_argument(
+        "--account-id", dest="account_id", action="append", default=None
+    )
     exposure_parser.add_argument(
         "--min-severity", dest="min_severity", choices=SEVERITIES, default=None
     )
@@ -266,7 +277,9 @@ def _cmd_exposure(args: argparse.Namespace) -> int:
         return 2
     try:
         try:
-            result = evaluate(conn, args.spec, args.min_severity)
+            result = evaluate(
+                conn, args.spec, args.min_severity, args.account_id
+            )
         except (OSError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -287,6 +300,8 @@ def _cmd_impact(args: argparse.Namespace) -> int:
                 args.anchor,
                 max_depth=args.max_depth,
                 max_nodes=args.max_nodes,
+                owned_accounts=args.account_id,
+                spec_path=args.spec,
             )
         except AnchorError as exc:
             _print_anchor_error(exc)
@@ -319,7 +334,13 @@ def _git_archive(root: str, rev: str, dest: Path) -> None:
         raise RuntimeError(f"tar extract failed: {message}")
 
 
-def _delta_git(root: str, git_base: str, full: bool) -> DeltaReport:
+def _delta_git(
+    root: str,
+    git_base: str,
+    full: bool,
+    owned_accounts: list[str] | None = None,
+    spec_path: str | None = None,
+) -> DeltaReport:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         base_tree = tmp_path / "base"
@@ -332,7 +353,13 @@ def _delta_git(root: str, git_base: str, full: bool) -> DeltaReport:
         base_conn = store.connect(base_db)
         head_conn = store.connect(head_db)
         try:
-            return compute_delta(base_conn, head_conn, full=full)
+            return compute_delta(
+                base_conn,
+                head_conn,
+                full=full,
+                owned_accounts=owned_accounts,
+                spec_path=spec_path,
+            )
         finally:
             base_conn.close()
             head_conn.close()
@@ -352,7 +379,13 @@ def _delta_gateway_error(args: argparse.Namespace) -> str | None:
     return None
 
 
-def _delta_from_dbs(base_db: str, head_db: str, full: bool) -> DeltaReport | None:
+def _delta_from_dbs(
+    base_db: str,
+    head_db: str,
+    full: bool,
+    owned_accounts: list[str] | None = None,
+    spec_path: str | None = None,
+) -> DeltaReport | None:
     base_conn, _base_root = _load_db(base_db)
     if base_conn is None:
         return None
@@ -361,7 +394,13 @@ def _delta_from_dbs(base_db: str, head_db: str, full: bool) -> DeltaReport | Non
         base_conn.close()
         return None
     try:
-        return compute_delta(base_conn, head_conn, full=full)
+        return compute_delta(
+            base_conn,
+            head_conn,
+            full=full,
+            owned_accounts=owned_accounts,
+            spec_path=spec_path,
+        )
     finally:
         base_conn.close()
         head_conn.close()
@@ -369,11 +408,19 @@ def _delta_from_dbs(base_db: str, head_db: str, full: bool) -> DeltaReport | Non
 
 def _build_delta_report(args: argparse.Namespace) -> DeltaReport | None:
     if args.base_db is not None and args.head_db is not None:
-        return _delta_from_dbs(args.base_db, args.head_db, args.full)
+        return _delta_from_dbs(
+            args.base_db,
+            args.head_db,
+            args.full,
+            args.account_id,
+            args.spec,
+        )
     if args.root is None or args.git_base is None:
         return None
     try:
-        return _delta_git(args.root, args.git_base, args.full)
+        return _delta_git(
+            args.root, args.git_base, args.full, args.account_id, args.spec
+        )
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return None

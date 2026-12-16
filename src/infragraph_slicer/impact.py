@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 from importlib import resources
+from pathlib import Path
 from typing import Any
 
 from infragraph_slicer import store
@@ -138,9 +140,12 @@ def _neighbors(
 
 
 def _security_findings(
-    conn: sqlite3.Connection, involved: set[str]
+    conn: sqlite3.Connection,
+    involved: set[str],
+    owned_accounts: Iterable[str] | None = None,
+    spec_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    result = evaluate(conn)
+    result = evaluate(conn, spec_path, None, owned_accounts)
     out: list[dict[str, Any]] = []
     for finding in result.findings:
         path_ids = {hop.node for hop in finding.path}
@@ -154,6 +159,8 @@ def impact(
     anchor: str,
     max_depth: int = 3,
     max_nodes: int = 200,
+    owned_accounts: Iterable[str] | None = None,
+    spec_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Find nodes that depend on anchor via backwards dependency traversal."""
     anchor_id = resolve_anchor(conn, anchor)[0]
@@ -212,7 +219,9 @@ def impact(
             "max_depth": max_depth,
         },
         "replacement_risk": replacement_risk(anchor_type).to_dict(),
-        "security_findings": _security_findings(conn, involved),
+        "security_findings": _security_findings(
+            conn, involved, owned_accounts, spec_path
+        ),
     }
 
 
