@@ -9,23 +9,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from infragraph_slicer import store
+from infragraph_slicer import netcheck, store
 from infragraph_slicer.exposure import (
-    PUBLIC_CIDRS,
     SEVERITY_RANK,
     Finding,
+    _Graph,
     evaluate,
 )
+from infragraph_slicer.netcheck import CLASS_ORDER, IngressRule
 from infragraph_slicer.slicer import _Edge, _Node
 
 SUMMARY_LIMIT = 8
-SG_CIDR_TYPES = frozenset(
-    {
-        "aws_security_group",
-        "aws_security_group_rule",
-        "aws_vpc_security_group_ingress_rule",
-    }
-)
 MEDIUM_RANK = SEVERITY_RANK["medium"]
 
 
@@ -73,6 +67,7 @@ class DeltaReport:
     findings_resolved: tuple[Finding, ...] = ()
     findings_escalated: tuple[_Escalated, ...] = ()
     widening: bool = False
+    unknown_cidrs: tuple[str, ...] = ()
     omitted: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -88,6 +83,7 @@ class DeltaReport:
                 item.to_dict() for item in self.findings_escalated
             ],
             "widening": self.widening,
+            "unknown_cidrs": list(self.unknown_cidrs),
             "omitted": dict(self.omitted),
         }
 
@@ -122,6 +118,7 @@ class DeltaReport:
             findings_resolved=trimmed["findings_resolved"],
             findings_escalated=trimmed["findings_escalated"],
             widening=self.widening,
+            unknown_cidrs=self.unknown_cidrs,
             omitted=omitted,
         )
 
@@ -211,66 +208,74 @@ def _findings_diff(
     return new, resolved, escalated
 
 
-def _as_dicts(value: Any) -> list[dict[str, Any]]:
-    if isinstance(value, dict):
-        return [value]
-    if isinstance(value, list):
-        out: list[dict[str, Any]] = []
-        for item in value:
-            out.extend(_as_dicts(item))
-        return out
-    return []
+def _port_key(
+    rule: IngressRule,
+) -> tuple[str, int | None, int | None]:
+    return (rule.sg, rule.from_port, rule.to_port)
 
 
-def _cidr_strings(value: Any) -> set[str]:
-    if isinstance(value, str):
-        return {value}
-    if isinstance(value, list):
-        out: set[str] = set()
-        for item in value:
-            out |= _cidr_strings(item)
-        return out
-    return set()
-
-
-def _scan_rule_cidrs(container: dict[str, Any]) -> set[str]:
-    cidrs: set[str] = set()
-    for key in ("cidr_blocks", "ipv6_cidr_blocks"):
-        if key in container:
-            cidrs |= _cidr_strings(container[key])
-    return cidrs
-
-
-def _node_cidrs(node: _Node) -> set[str]:
-    if node.type == "aws_security_group_rule":
-        rule_type = node.attrs.get("type")
-        if rule_type is not None and str(rule_type) != "ingress":
-            return set()
-    cidrs = _scan_rule_cidrs(node.attrs)
-    for block in _as_dicts(node.attrs.get("ingress")):
-        cidrs |= _scan_rule_cidrs(block)
-    return cidrs
-
-
-def _sg_cidrs(conn: sqlite3.Connection) -> dict[str, set[str]]:
-    out: dict[str, set[str]] = {}
-    for node in _node_map(conn).values():
-        if node.kind != "resource" or node.type not in SG_CIDR_TYPES:
+def _port_classes(
+    rules: list[IngressRule],
+) -> dict[tuple[str, int | None, int | None], str]:
+    groups: dict[tuple[str, int | None, int | None], list[str]] = {}
+    for rule in rules:
+        groups.setdefault(_port_key(rule), []).extend(rule.cidrs)
+    out: dict[tuple[str, int | None, int | None], str] = {}
+    for key, cidrs in groups.items():
+        if netcheck.union_is_internet(cidrs):
+            out[key] = "internet"
             continue
-        out[node.id] = _node_cidrs(node)
+        classes = [netcheck.classify_cidr(cidr) for cidr in cidrs]
+        if classes:
+            out[key] = max(classes, key=lambda item: CLASS_ORDER[item])
     return out
 
 
-def _cidr_widening(
+def _rule_identity(
+    rule: IngressRule,
+) -> tuple[str, int | None, int | None, str, tuple[str, ...]]:
+    return (
+        rule.sg,
+        rule.from_port,
+        rule.to_port,
+        rule.protocol,
+        tuple(sorted(rule.cidrs)),
+    )
+
+
+def _rule_is_public(rule: IngressRule) -> bool:
+    if rule.cls in ("public", "internet"):
+        return True
+    return netcheck.union_is_internet(rule.cidrs)
+
+
+def _ingress_widening(
     base_conn: sqlite3.Connection, head_conn: sqlite3.Connection
-) -> bool:
-    base_cidrs = _sg_cidrs(base_conn)
-    head_cidrs = _sg_cidrs(head_conn)
-    for node_id, cidrs in head_cidrs.items():
-        new_cidrs = cidrs - base_cidrs.get(node_id, set())
-        if new_cidrs & PUBLIC_CIDRS:
-            return True
-    return False
+) -> tuple[bool, tuple[str, ...]]:
+    base_rules = netcheck.ingress_rules(_Graph(base_conn))
+    head_rules = netcheck.ingress_rules(_Graph(head_conn))
+    base_classes = _port_classes(base_rules)
+    head_classes = _port_classes(head_rules)
+    widening = False
+    for key, head_class in head_classes.items():
+        if head_class == "unknown":
+            continue
+        base_class = base_classes.get(key, "unknown")
+        if CLASS_ORDER[head_class] > CLASS_ORDER[base_class]:
+            widening = True
+    base_ids = {_rule_identity(rule) for rule in base_rules}
+    for rule in head_rules:
+        if _rule_identity(rule) in base_ids:
+            continue
+        if _rule_is_public(rule):
+            widening = True
+    unknowns = {
+        cidr
+        for rule in head_rules
+        for cidr in rule.cidrs
+        if netcheck.classify_cidr(cidr) == "unknown"
+    }
+    return widening, tuple(sorted(unknowns))
 
 
 def _at_least_medium(findings: list[Finding]) -> bool:
@@ -300,6 +305,7 @@ def compute_delta(
     findings_widening = _at_least_medium(findings_new) or _at_least_medium(
         escalated_after
     )
+    cidr_widening, unknown_cidrs = _ingress_widening(base_conn, head_conn)
     report = DeltaReport(
         nodes_added=tuple(sorted(set(head_nodes) - set(base_nodes))),
         nodes_removed=tuple(sorted(set(base_nodes) - set(head_nodes))),
@@ -309,7 +315,8 @@ def compute_delta(
         findings_new=tuple(findings_new),
         findings_resolved=tuple(findings_resolved),
         findings_escalated=tuple(findings_escalated),
-        widening=findings_widening or _cidr_widening(base_conn, head_conn),
+        widening=findings_widening or cidr_widening,
+        unknown_cidrs=unknown_cidrs,
     )
     return report.bounded(full)
 

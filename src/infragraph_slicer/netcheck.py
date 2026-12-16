@@ -1,0 +1,271 @@
+"""CIDR classification and normalized ingress-rule extraction."""
+
+from __future__ import annotations
+
+import ipaddress
+from dataclasses import dataclass
+from typing import Any, Iterable, Literal, Protocol
+
+from infragraph_slicer.store import NodeRecord
+
+CidrClass = Literal["internet", "public", "private", "unknown"]
+CLASS_ORDER: dict[str, int] = {
+    "unknown": 0,
+    "private": 1,
+    "public": 2,
+    "internet": 3,
+}
+SG_TYPES = frozenset({"aws_security_group", "aws_default_security_group"})
+PRIVATE_V4_SUPERNET = ipaddress.IPv4Network("100.64.0.0/10")
+PRIVATE_V6_SUPERNET = ipaddress.IPv6Network("fc00::/7")
+INLINE_CIDR_ATTRS = ("cidr_blocks", "ipv6_cidr_blocks")
+RULE_CIDR_ATTRS = ("cidr_ipv4", "cidr_ipv6")
+
+
+class GraphLike(Protocol):
+    nodes: list[NodeRecord]
+    by_id: dict[str, NodeRecord]
+
+    def resolved_targets(
+        self, node: NodeRecord, attrs: tuple[str, ...]
+    ) -> list[NodeRecord]: ...
+
+    def line_for_attr(self, node: NodeRecord, attr: str) -> int: ...
+
+
+@dataclass(frozen=True)
+class IngressRule:
+    sg: str
+    source: str
+    file: str
+    line: int
+    from_port: int | None
+    to_port: int | None
+    protocol: str
+    cidrs: tuple[str, ...]
+    cls: CidrClass
+
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    return [value]
+
+
+def _as_dicts(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        out: list[dict[str, Any]] = []
+        for item in value:
+            out.extend(_as_dicts(item))
+        return out
+    return []
+
+
+def _port(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return None
+
+
+def _parse_network(
+    value: Any,
+) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or "${" in text:
+        return None
+    try:
+        return ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        return None
+
+
+def _in_private_supernet(
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network,
+) -> bool:
+    if isinstance(network, ipaddress.IPv4Network):
+        return network.subnet_of(PRIVATE_V4_SUPERNET)
+    return network.subnet_of(PRIVATE_V6_SUPERNET)
+
+
+def classify_cidr(value: Any) -> CidrClass:
+    network = _parse_network(value)
+    if network is None:
+        return "unknown"
+    if network.prefixlen <= 1:
+        return "internet"
+    if network.is_private or network.is_loopback or network.is_link_local:
+        return "private"
+    if _in_private_supernet(network):
+        return "private"
+    return "public"
+
+
+def _rule_class(cidrs: tuple[str, ...]) -> CidrClass:
+    if not cidrs:
+        return "unknown"
+    classes: list[CidrClass] = [classify_cidr(cidr) for cidr in cidrs]
+    return max(classes, key=lambda item: CLASS_ORDER[item])
+
+
+def is_broad_public(value: Any, max_prefix: int = 16) -> bool:
+    if classify_cidr(value) != "public":
+        return False
+    network = _parse_network(value)
+    return network is not None and network.prefixlen <= max_prefix
+
+
+def _cidr_entries(
+    container: dict[str, Any], attrs: tuple[str, ...]
+) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for attr in attrs:
+        if attr not in container:
+            continue
+        for value in _as_list(container[attr]):
+            if value is not None:
+                entries.append((attr, str(value)))
+    return entries
+
+
+def _make_rule(
+    graph: GraphLike,
+    *,
+    sg_id: str,
+    node: NodeRecord,
+    container: dict[str, Any],
+    cidr_attrs: tuple[str, ...],
+    from_port: Any,
+    to_port: Any,
+    protocol: Any,
+) -> IngressRule | None:
+    entries = _cidr_entries(container, cidr_attrs)
+    if not entries:
+        return None
+    best_attr = max(
+        entries, key=lambda entry: CLASS_ORDER[classify_cidr(entry[1])]
+    )[0]
+    cidrs = tuple(value for _attr, value in entries)
+    return IngressRule(
+        sg=sg_id,
+        source=node.id,
+        file=node.file,
+        line=graph.line_for_attr(node, best_attr),
+        from_port=_port(from_port),
+        to_port=_port(to_port),
+        protocol=str(protocol) if protocol is not None else "",
+        cidrs=cidrs,
+        cls=_rule_class(cidrs),
+    )
+
+
+def _inline_rules(graph: GraphLike, node: NodeRecord) -> list[IngressRule]:
+    containers = _as_dicts(node.attrs.get("ingress"))
+    for block in _as_dicts(node.attrs.get("inline_rules")):
+        containers += _as_dicts(block.get("ingress"))
+    rules: list[IngressRule] = []
+    for container in containers:
+        rule = _make_rule(
+            graph,
+            sg_id=node.id,
+            node=node,
+            container=container,
+            cidr_attrs=INLINE_CIDR_ATTRS,
+            from_port=container.get("from_port"),
+            to_port=container.get("to_port"),
+            protocol=container.get("protocol", container.get("ip_protocol")),
+        )
+        if rule is not None:
+            rules.append(rule)
+    return rules
+
+
+def _standalone_rules(
+    graph: GraphLike,
+    node: NodeRecord,
+    cidr_attrs: tuple[str, ...],
+    protocol_attrs: tuple[str, ...],
+) -> list[IngressRule]:
+    protocol = next(
+        (node.attrs[a] for a in protocol_attrs if a in node.attrs), None
+    )
+    rules: list[IngressRule] = []
+    for sg in graph.resolved_targets(node, ("security_group_id",)):
+        rule = _make_rule(
+            graph,
+            sg_id=sg.id,
+            node=node,
+            container=node.attrs,
+            cidr_attrs=cidr_attrs,
+            from_port=node.attrs.get("from_port"),
+            to_port=node.attrs.get("to_port"),
+            protocol=protocol,
+        )
+        if rule is not None:
+            rules.append(rule)
+    return rules
+
+
+def _is_ingress_rule_resource(node: NodeRecord) -> bool:
+    if node.type == "aws_vpc_security_group_ingress_rule":
+        return True
+    return (
+        node.type == "aws_security_group_rule"
+        and str(node.attrs.get("type", "")) == "ingress"
+    )
+
+
+def ingress_rules(graph: GraphLike) -> list[IngressRule]:
+    rules: list[IngressRule] = []
+    for node in graph.nodes:
+        if node.kind != "resource":
+            continue
+        if node.type in SG_TYPES:
+            rules.extend(_inline_rules(graph, node))
+        elif _is_ingress_rule_resource(node):
+            cidr_attrs = (
+                RULE_CIDR_ATTRS
+                if node.type == "aws_vpc_security_group_ingress_rule"
+                else INLINE_CIDR_ATTRS
+            )
+            rules.extend(
+                _standalone_rules(
+                    graph, node, cidr_attrs, ("ip_protocol", "protocol")
+                )
+            )
+    return rules
+
+
+def _family_networks(
+    cidrs: Iterable[Any], version: int
+) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for value in cidrs:
+        network = _parse_network(value)
+        if network is not None and network.version == version:
+            networks.append(network)
+    return networks
+
+
+def _collapse_covers_all(networks: list[Any]) -> bool:
+    if not networks:
+        return False
+    collapsed = list(ipaddress.collapse_addresses(networks))
+    return len(collapsed) == 1 and collapsed[0].prefixlen == 0
+
+
+def union_is_internet(cidrs: Iterable[Any]) -> bool:
+    values = list(cidrs)
+    for version in (4, 6):
+        if _collapse_covers_all(_family_networks(values, version)):
+            return True
+    return False

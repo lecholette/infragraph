@@ -11,15 +11,15 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Mapping
 
-from infragraph_slicer import iam, store
+from infragraph_slicer import iam, netcheck, store
 from infragraph_slicer.iam import restricting_conditions
+from infragraph_slicer.netcheck import IngressRule
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.slicer import _Node
 from infragraph_slicer.store import DiagnosticRecord, NodeRecord
 
 SEVERITIES = ("low", "medium", "high")
 SEVERITY_RANK = {name: index for index, name in enumerate(SEVERITIES)}
-PUBLIC_CIDRS = frozenset({"0.0.0.0/0", "::/0"})
 SINK_TYPES = frozenset(
     {
         "aws_db_instance",
@@ -277,6 +277,7 @@ class _Graph:
         self.by_id: dict[str, NodeRecord] = {node.id: node for node in self.nodes}
         self.unknowns: list[dict[str, Any]] = []
         self.policy_diagnostics: list[DiagnosticRecord] = []
+        self.root = store.get_meta(conn, "root")
         self.ctx = iam.make_context(set(self.by_id), self.policy_diagnostics)
         self._statements: dict[str, list[iam.Statement]] | None = None
         self.accounts: set[str] = {
@@ -406,8 +407,11 @@ class _Graph:
         return _unique_nodes(out)
 
     def line_for_attr(self, node: NodeRecord, attr: str) -> int:
+        path = Path(node.file)
+        if self.root and not path.is_absolute():
+            path = Path(self.root) / path
         try:
-            with open(node.file, encoding="utf-8") as handle:
+            with open(path, encoding="utf-8") as handle:
                 lines = handle.read().splitlines()
         except OSError:
             return node.start_line
@@ -445,34 +449,70 @@ def _finding(
 # --- path rules -----------------------------------------------------------
 
 
-def _ingress_is_open(rule: Mapping[str, Any]) -> bool:
-    cidrs = [str(c) for c in _as_list(rule.get("cidr_blocks"))]
-    cidrs += [str(c) for c in _as_list(rule.get("ipv6_cidr_blocks"))]
-    return any(cidr in PUBLIC_CIDRS for cidr in cidrs)
+def _port_unions(
+    rules: list[IngressRule],
+) -> dict[tuple[str, int | None, int | None], bool]:
+    groups: dict[tuple[str, int | None, int | None], list[str]] = {}
+    for rule in rules:
+        key = (rule.sg, rule.from_port, rule.to_port)
+        groups.setdefault(key, []).extend(rule.cidrs)
+    return {
+        key: netcheck.union_is_internet(cidrs) for key, cidrs in groups.items()
+    }
 
 
-def _open_ingress_rules(sg: NodeRecord) -> list[int]:
-    lines: list[int] = []
-    for rule in _as_dicts(sg.attrs.get("ingress")):
-        if _ingress_is_open(rule):
-            lines.append(sg.start_line)
-    for block in _as_dicts(sg.attrs.get("inline_rules")):
-        for rule in _as_dicts(block.get("ingress")):
-            if _ingress_is_open(rule):
-                lines.append(sg.start_line)
-    return lines
+def _rule_is_internet(
+    rule: IngressRule,
+    unions: dict[tuple[str, int | None, int | None], bool],
+) -> bool:
+    if rule.cls == "internet":
+        return True
+    if netcheck.union_is_internet(rule.cidrs):
+        return True
+    return unions.get((rule.sg, rule.from_port, rule.to_port), False)
 
 
-def _separate_ingress_rules(graph: _Graph) -> dict[str, list[int]]:
-    out: dict[str, list[int]] = {}
-    for rule_node in graph.resources("aws_security_group_rule"):
-        if rule_node.attrs.get("type") != "ingress":
-            continue
-        if not _ingress_is_open(rule_node.attrs):
-            continue
-        for sg in graph.resolved_targets(rule_node, ("security_group_id",)):
-            out.setdefault(sg.id, []).append(rule_node.start_line)
-    return out
+def _rule_is_broad_public(rule: IngressRule) -> bool:
+    if rule.cls != "public":
+        return False
+    return any(netcheck.is_broad_public(cidr) for cidr in rule.cidrs)
+
+
+def _rule_rank(
+    rule: IngressRule,
+    unions: dict[tuple[str, int | None, int | None], bool],
+) -> int:
+    if _rule_is_internet(rule, unions):
+        return 2
+    if _rule_is_broad_public(rule):
+        return 1
+    return 0
+
+
+def _select_ingress_rule(
+    rules: list[IngressRule],
+    unions: dict[tuple[str, int | None, int | None], bool],
+) -> tuple[IngressRule | None, str]:
+    ranked = [
+        (_rule_rank(rule, unions), rule.line, rule) for rule in rules
+    ]
+    candidates = [item for item in ranked if item[0] > 0]
+    if not candidates:
+        return None, ""
+    rank, _line, rule = min(candidates, key=lambda item: (-item[0], item[1]))
+    return rule, "internet" if rank == 2 else "public"
+
+
+def _ingress_hop(
+    graph: _Graph, source_id: str, rule: IngressRule, why: str
+) -> Hop:
+    source = graph.by_id.get(source_id)
+    return Hop(
+        source.id if source is not None else source_id,
+        rule.file,
+        rule.line,
+        why,
+    )
 
 
 def _sink_security_groups(graph: _Graph, sink: NodeRecord) -> list[NodeRecord]:
@@ -517,22 +557,38 @@ def _sink_port_443_only(graph: _Graph, sink: NodeRecord) -> bool:
 
 
 def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
-    extra_ingress = _separate_ingress_rules(graph)
+    rules = netcheck.ingress_rules(graph)
+    unions = _port_unions(rules)
+    by_sg: dict[str, list[IngressRule]] = {}
+    for rule in rules:
+        by_sg.setdefault(rule.sg, []).append(rule)
     for sink in graph.nodes:
         if sink.kind != "resource" or not _is_sink(sink):
             continue
         for sg in _sink_security_groups(graph, sink):
-            lines = _open_ingress_rules(sg) + extra_ingress.get(sg.id, [])
-            if not lines:
+            rule, kind = _select_ingress_rule(by_sg.get(sg.id, []), unions)
+            if rule is None:
                 continue
-            severity = (
-                "medium" if _sink_port_443_only(graph, sink) else meta.severity
+            severity = _exp001_severity(graph, sink, kind, meta)
+            cidrs = ", ".join(rule.cidrs)
+            why = f"security group ingress allows {cidrs}"
+            path = [_ingress_hop(graph, rule.source, rule, why)]
+            if rule.source != sg.id:
+                path.append(
+                    _hop(sg, f"security group {sg.name} allows ingress")
+                )
+            path.append(
+                _hop(sink, f"{sink.type} attaches security group {sg.id}")
             )
-            path = [
-                _hop(sg, "security group ingress allows 0.0.0.0/0 or ::/0", min(lines)),
-                _hop(sink, f"{sink.type} attaches security group {sg.id}"),
-            ]
             out.append(_finding(meta, sink.id, path, severity))
+
+
+def _exp001_severity(
+    graph: _Graph, sink: NodeRecord, kind: str, meta: RuleMeta
+) -> str:
+    if kind != "internet":
+        return "medium"
+    return "medium" if _sink_port_443_only(graph, sink) else meta.severity
 
 
 def _principal_allows_public(principals: list[tuple[str, str]]) -> bool:

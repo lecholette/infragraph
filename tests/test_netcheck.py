@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from infragraph_slicer import store
+from infragraph_slicer.cli import main
+from infragraph_slicer.exposure import ExposureResult, evaluate
+from infragraph_slicer.netcheck import classify_cidr, union_is_internet
+from infragraph_slicer.tf_extractor import sync_root
+
+FIXTURES = Path(__file__).parent / "fixtures"
+REGRESSIONS = FIXTURES / "sec_regressions"
+
+
+def _evaluate_path(root: Path, db: Path) -> ExposureResult:
+    sync_root(root, db)
+    conn = store.connect(db)
+    try:
+        return evaluate(conn)
+    finally:
+        conn.close()
+
+
+def _evaluate_fixture(name: str, tmp_path: Path) -> ExposureResult:
+    return _evaluate_path(REGRESSIONS / name, tmp_path / f"{name}.db")
+
+
+def _rule_ids(result: ExposureResult) -> set[str]:
+    return {finding.rule_id for finding in result.findings}
+
+
+def _exp001(result: ExposureResult) -> list[Any]:
+    return [finding for finding in result.findings if finding.rule_id == "EXP001"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("0.0.0.0/0", "internet"),
+        ("0.0.0.0/1", "internet"),
+        ("128.0.0.0/1", "internet"),
+        ("0.0.0.0/00", "internet"),
+        ("::/0", "internet"),
+        ("::/1", "internet"),
+        ("8.0.0.0/8", "public"),
+        ("10.1.0.0/16", "private"),
+        ("100.64.0.0/10", "private"),
+        ("172.16.0.0/12", "private"),
+        ("192.168.0.0/16", "private"),
+        ("127.0.0.0/8", "private"),
+        ("169.254.0.0/16", "private"),
+        ("fc00::/7", "private"),
+        ("${var.x}", "unknown"),
+        ("garbage", "unknown"),
+    ],
+)
+def test_classify_cidr(value: str, expected: str) -> None:
+    assert classify_cidr(value) == expected
+
+
+def test_union_is_internet_halves() -> None:
+    assert union_is_internet(["0.0.0.0/1", "128.0.0.0/1"])
+    assert union_is_internet(["::/1", "8000::/1"])
+    assert not union_is_internet(["0.0.0.0/1"])
+    assert not union_is_internet(["10.0.0.0/8"])
+
+
+def test_ingress_rule_resource_exp001_high_with_cidr_line(
+    tmp_path: Path,
+) -> None:
+    result = _evaluate_fixture("ingress_rule_resource", tmp_path)
+    findings = _exp001(result)
+    assert len(findings) == 1
+    assert findings[0].severity == "high"
+    nodes = [hop.node for hop in findings[0].path]
+    assert nodes == [
+        "aws_vpc_security_group_ingress_rule.pg",
+        "aws_security_group.db",
+        "aws_db_instance.main",
+    ]
+    text = (REGRESSIONS / "ingress_rule_resource" / "main.tf").read_text(
+        encoding="utf-8"
+    ).splitlines()
+    cidr_line = next(
+        index
+        for index, line in enumerate(text, start=1)
+        if "cidr_ipv4" in line
+    )
+    assert findings[0].path[0].line == cidr_line
+
+
+def test_sg_rule_resource_exp001(tmp_path: Path) -> None:
+    result = _evaluate_fixture("sg_rule_resource", tmp_path)
+    assert "EXP001" in _rule_ids(result)
+    assert _exp001(result)[0].severity == "high"
+
+
+def test_split_internet_exp001_high(tmp_path: Path) -> None:
+    result = _evaluate_fixture("split_internet", tmp_path)
+    findings = _exp001(result)
+    assert findings
+    assert findings[0].severity == "high"
+
+
+def test_split_across_rules_exp001_high(tmp_path: Path) -> None:
+    result = _evaluate_fixture("split_across_rules", tmp_path)
+    findings = _exp001(result)
+    assert findings
+    assert findings[0].severity == "high"
+
+
+def test_private_rule_no_exp001(tmp_path: Path) -> None:
+    result = _evaluate_fixture("private_rule", tmp_path)
+    assert "EXP001" not in _rule_ids(result)
+
+
+def _delta_cli(base_db: Path, head_db: Path) -> int:
+    return main(
+        [
+            "delta",
+            "--base-db",
+            str(base_db),
+            "--head-db",
+            str(head_db),
+            "--fail-on",
+            "widening",
+        ]
+    )
+
+
+def _db_for(root: Path, db: Path) -> Path:
+    sync_root(root, db)
+    return db
+
+
+def test_delta_closed_to_ingress_rule_is_widening(
+    tmp_path: Path, capsys: Any
+) -> None:
+    base = _db_for(REGRESSIONS / "closed_sg", tmp_path / "base.db")
+    head = _db_for(REGRESSIONS / "ingress_rule_resource", tmp_path / "head.db")
+    assert _delta_cli(base, head) == 1
+    capsys.readouterr()
+
+
+def test_delta_private_to_split_internet_is_widening(
+    tmp_path: Path, capsys: Any
+) -> None:
+    base = _db_for(REGRESSIONS / "private_rule", tmp_path / "base.db")
+    head = _db_for(REGRESSIONS / "split_internet", tmp_path / "head.db")
+    assert _delta_cli(base, head) == 1
+    capsys.readouterr()
+
+
+def test_delta_private_to_private_is_not_widening(
+    tmp_path: Path, capsys: Any
+) -> None:
+    base = _db_for(REGRESSIONS / "private_rule", tmp_path / "base.db")
+    head = _db_for(REGRESSIONS / "private_rule", tmp_path / "head.db")
+    assert _delta_cli(base, head) == 0
+    capsys.readouterr()
+
+
+EXPECTED_FIXTURE_RULES = {
+    "public_s3": {"EXP002", "HRD001", "HRD006", "HRD007"},
+    "public_s3_hardened": {"HRD007"},
+    "open_sg_rds": {"EXP001", "HRD002", "HRD003", "HRD007"},
+    "open_sg_rds_hardened": {"HRD007"},
+    "wildcard_iam": {"EXP004", "HRD004", "HRD007"},
+    "wildcard_iam_hardened": {"HRD007"},
+    "cross_account_trust": {"EXP003", "EXP005", "HRD007"},
+    "cross_account_trust_hardened": {"HRD007"},
+    "module_chain": {"HRD005", "HRD007"},
+    "module_chain_hardened": {"HRD007"},
+    "cli_script": {"HRD001", "HRD006", "HRD007"},
+}
+
+
+def test_existing_fixtures_keep_exact_findings(tmp_path: Path) -> None:
+    names = {
+        path.name
+        for path in FIXTURES.iterdir()
+        if path.is_dir() and path.name != "sec_regressions"
+    }
+    assert names == set(EXPECTED_FIXTURE_RULES)
+    for name in sorted(names):
+        result = _evaluate_path(FIXTURES / name, tmp_path / f"{name}.db")
+        assert _rule_ids(result) == EXPECTED_FIXTURE_RULES[name], name
