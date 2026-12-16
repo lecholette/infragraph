@@ -13,7 +13,7 @@ from typing import Any, Iterator
 import hcl2
 
 from infragraph_slicer import __version__
-from infragraph_slicer import store
+from infragraph_slicer import cli_extractor, plan_ingest, store
 from infragraph_slicer.refs import extract_refs_with_meta
 from infragraph_slicer.store import (
     DiagnosticRecord,
@@ -34,7 +34,12 @@ REDACTED = "<redacted>"
 SERIALIZATION_OPTIONS = hcl2.utils.SerializationOptions(
     with_meta=True, strip_string_quotes=True
 )
-DERIVED_CODES = ("UNRESOLVED_REF", "DYNAMIC_REF")
+DERIVED_CODES = (
+    "UNRESOLVED_REF",
+    "DYNAMIC_REF",
+    "CLI_DYNAMIC_ARG",
+    "CLI_UNRESOLVED_TARGET",
+)
 
 
 def unquote_label(value: str) -> str:
@@ -483,6 +488,8 @@ def resolve_graph(
     for node in nodes:
         if node.kind == "module":
             e, d = _resolve_module_node(node, node_ids, line_for)
+        elif node.kind == "cli_call":
+            e, d = cli_extractor.resolve_cli_edges(node, nodes)
         elif node.kind == "provider":
             e, d = [], []
         else:
@@ -518,7 +525,10 @@ def _recompute_graph(
             )
         )
     edges, diags = resolve_graph(nodes, root_path)
-    conn.execute("DELETE FROM diagnostics WHERE code IN (?, ?)", DERIVED_CODES)
+    placeholders = ", ".join("?" for _ in DERIVED_CODES)
+    conn.execute(
+        f"DELETE FROM diagnostics WHERE code IN ({placeholders})", DERIVED_CODES
+    )
     store.replace_edges(conn, edges)
     conn.executemany(
         "INSERT INTO diagnostics(file, line, code, message) VALUES(?, ?, ?, ?)",
@@ -646,21 +656,38 @@ def _reset_if_outdated(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM nodes")
     conn.execute("DELETE FROM edges")
     conn.execute("DELETE FROM diagnostics")
+    conn.execute("DELETE FROM plan_data")
     conn.commit()
 
 
-def sync_root(root: str | Path, db_path: str | Path) -> dict[str, int]:
+def sync_root(
+    root: str | Path,
+    db_path: str | Path,
+    plan_path: str | Path | None = None,
+    state_path: str | Path | None = None,
+) -> dict[str, int]:
     """Index a Terraform root into SQLite, incrementally."""
     root_path = Path(root).resolve()
     conn = store.connect(db_path)
     try:
         _reset_if_outdated(conn)
         seen, parsed, skipped = _discover_and_parse(conn, root_path)
+        script_seen, script_parsed, script_skipped = cli_extractor.sync_scripts(
+            conn, root_path, store.get_files(conn)
+        )
+        seen |= script_seen
+        parsed += script_parsed
+        skipped += script_skipped
         stored = store.get_files(conn)
         stale = [rel for rel in stored if rel not in seen]
         if stale:
             store.delete_stale_files(conn, stale)
         _recompute_graph(conn, root_path)
+        plan_ingest.reset_ingest(conn)
+        if plan_path is not None:
+            plan_ingest.ingest_plan(conn, plan_path)
+        if state_path is not None:
+            plan_ingest.ingest_state(conn, state_path)
         store.set_meta(conn, "schema_version", str(store.SCHEMA_VERSION))
         store.set_meta(conn, "root", str(root_path))
         store.set_meta(

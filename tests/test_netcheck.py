@@ -174,7 +174,17 @@ EXPECTED_FIXTURE_RULES = {
     "cross_account_trust_hardened": {"HRD007"},
     "module_chain": {"HRD005", "HRD007"},
     "module_chain_hardened": {"HRD007"},
-    "cli_script": {"HRD001", "HRD006", "HRD007"},
+    "cli_script": {"CLI006", "HRD001", "HRD006", "HRD007"},
+    "cli_risky": {
+        "CLI001",
+        "CLI002",
+        "CLI003",
+        "CLI006",
+        "HRD001",
+        "HRD006",
+        "HRD007",
+    },
+    "plan_ingest": {"HRD007"},
 }
 
 

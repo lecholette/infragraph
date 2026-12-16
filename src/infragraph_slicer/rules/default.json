@@ -97,6 +97,48 @@
       "title": "KMS key policy grants kms:* to all principals",
       "remediation": "Restrict kms:* to specific principals and actions in the key policy.",
       "enabled": true
+    },
+    {
+      "id": "CLI001",
+      "severity": "high",
+      "title": "aws ec2 authorize-security-group-ingress opens a security group to the internet",
+      "remediation": "Remove the 0.0.0.0/0 or ::/0 CIDR and restrict ingress to trusted ranges in Terraform.",
+      "enabled": true
+    },
+    {
+      "id": "CLI002",
+      "severity": "high",
+      "title": "aws CLI exposes S3 bucket access publicly",
+      "remediation": "Apply bucket policies and ACLs through reviewed Terraform instead of put-bucket-policy, put-bucket-acl or public-read ACLs.",
+      "enabled": true
+    },
+    {
+      "id": "CLI003",
+      "severity": "high",
+      "title": "aws CLI grants broad IAM permissions out of band",
+      "remediation": "Attach scoped policies through Terraform instead of AdministratorAccess or inline put-*-policy calls.",
+      "enabled": true
+    },
+    {
+      "id": "CLI004",
+      "severity": "medium",
+      "title": "aws iam create-access-key creates long-lived credentials",
+      "remediation": "Prefer short-lived role credentials and manage access keys outside CI scripts.",
+      "enabled": true
+    },
+    {
+      "id": "CLI005",
+      "severity": "medium",
+      "title": "aws CLI disables KMS or S3 public access protection",
+      "remediation": "Avoid disabling keys or deleting public access blocks from scripts; manage protection in Terraform.",
+      "enabled": true
+    },
+    {
+      "id": "CLI006",
+      "severity": "low",
+      "title": "aws CLI mutates a Terraform-managed resource out of band",
+      "remediation": "Move the change into Terraform to prevent configuration drift.",
+      "enabled": true
     }
   ]
 }

@@ -1,0 +1,54 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.13.0",
+  "resource_changes": [
+    {
+      "address": "aws_security_group.web",
+      "mode": "managed",
+      "type": "aws_security_group",
+      "name": "web",
+      "change": {
+        "actions": ["update"],
+        "after": {
+          "name": "web-sg",
+          "ingress": [
+            {
+              "from_port": 5432,
+              "to_port": 5432,
+              "protocol": "tcp",
+              "cidr_blocks": ["0.0.0.0/0"],
+              "description": ""
+            }
+          ]
+        },
+        "after_unknown": {},
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "aws_db_instance.main",
+      "mode": "managed",
+      "type": "aws_db_instance",
+      "name": "main",
+      "change": {
+        "actions": ["delete", "create"],
+        "after": {
+          "identifier": "main-db",
+          "engine": "postgres",
+          "storage_encrypted": true,
+          "publicly_accessible": false,
+          "password": "pl4n-secret",
+          "arn": null,
+          "endpoint": null
+        },
+        "after_unknown": {
+          "arn": true,
+          "endpoint": true
+        },
+        "after_sensitive": {
+          "password": true
+        }
+      }
+    }
+  ]
+}

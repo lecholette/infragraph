@@ -11,7 +11,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from infragraph_slicer import store
+from infragraph_slicer import plan_ingest, store
 from infragraph_slicer.exposure import evaluate
 from infragraph_slicer.slicer import _Edge, _Node, resolve_anchor
 
@@ -139,6 +139,19 @@ def _neighbors(
     return found
 
 
+def _plan_replace(conn: sqlite3.Connection, anchor_id: str) -> bool:
+    entry = store.load_plan_data(conn).get(anchor_id)
+    if entry is None:
+        return False
+    return plan_ingest.is_replace_actions(entry["plan_actions"])
+
+
+def _with_plan_replace(payload: dict[str, Any], replace: bool) -> dict[str, Any]:
+    if replace:
+        payload["plan_replace"] = True
+    return payload
+
+
 def _security_findings(
     conn: sqlite3.Connection,
     involved: set[str],
@@ -207,7 +220,7 @@ def impact(
     ordered = sorted(
         reached.values(), key=lambda item: (item.depth, item.node.id)
     )
-    return {
+    payload: dict[str, Any] = {
         "anchor": anchor_id,
         "anchor_type": anchor_type,
         "nodes": [item.to_dict() for item in ordered],
@@ -223,6 +236,7 @@ def impact(
             conn, involved, owned_accounts, spec_path
         ),
     }
+    return _with_plan_replace(payload, _plan_replace(conn, anchor_id))
 
 
 def render_hybrid(payload: dict[str, Any]) -> str:

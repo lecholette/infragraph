@@ -9,7 +9,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+SCRIPT_SUFFIXES = frozenset({".sh", ".bash", ".mk", ".yml", ".yaml"})
+
+
+def is_script_name(name: str) -> bool:
+    return (
+        name in ("Makefile", "Dockerfile")
+        or name.startswith("Dockerfile.")
+        or Path(name).suffix in SCRIPT_SUFFIXES
+    )
 
 
 class StaleSnapshotError(Exception):
@@ -62,6 +71,15 @@ CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src);
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);
 CREATE INDEX IF NOT EXISTS idx_edges_file ON edges(file);
 CREATE INDEX IF NOT EXISTS idx_diag_file ON diagnostics(file);
+CREATE TABLE IF NOT EXISTS plan_data (
+    node_id TEXT NOT NULL,
+    instance TEXT NOT NULL DEFAULT '',
+    address TEXT NOT NULL DEFAULT '',
+    plan_actions_json TEXT NOT NULL DEFAULT '[]',
+    planned_json TEXT NOT NULL DEFAULT 'null',
+    state_values_json TEXT NOT NULL DEFAULT 'null',
+    PRIMARY KEY (node_id, instance)
+);
 """
 
 
@@ -225,7 +243,7 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
             and d not in (".terraform", ".infragraph", "__pycache__")
         ]
         for name in filenames:
-            if not name.endswith(".tf"):
+            if not (name.endswith(".tf") or is_script_name(name)):
                 continue
             full = Path(dirpath) / name
             rel = full.relative_to(root_path).as_posix()
@@ -272,3 +290,46 @@ def count_diagnostics(conn: sqlite3.Connection) -> int:
 def node_exists(conn: sqlite3.Connection, node_id: str) -> bool:
     row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone()
     return row is not None
+
+
+def _json_value(raw: Any, fallback: Any) -> Any:
+    try:
+        return json.loads(str(raw))
+    except (ValueError, TypeError):
+        return fallback
+
+
+def load_plan_data(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    """Return ingested plan/state data keyed by node id, merged across instances."""
+    rows = conn.execute(
+        "SELECT node_id, instance, address, plan_actions_json, planned_json, "
+        "state_values_json FROM plan_data ORDER BY node_id, instance"
+    ).fetchall()
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        node_id = str(row["node_id"])
+        raw_actions = _json_value(row["plan_actions_json"], [])
+        actions = (
+            [str(item) for item in raw_actions]
+            if isinstance(raw_actions, list)
+            else []
+        )
+        entry: dict[str, Any] = {
+            "instance": str(row["instance"]),
+            "address": str(row["address"]),
+            "plan_actions": actions,
+            "planned": _json_value(row["planned_json"], None),
+            "state_values": _json_value(row["state_values_json"], None),
+        }
+        current = out.get(node_id)
+        if current is None:
+            out[node_id] = entry
+            continue
+        if current["planned"] is None and entry["planned"] is not None:
+            current["planned"] = entry["planned"]
+        if current["state_values"] is None and entry["state_values"] is not None:
+            current["state_values"] = entry["state_values"]
+        for action in actions:
+            if action not in current["plan_actions"]:
+                current["plan_actions"].append(action)
+    return out

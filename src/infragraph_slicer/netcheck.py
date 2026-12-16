@@ -44,6 +44,7 @@ class IngressRule:
     protocol: str
     cidrs: tuple[str, ...]
     cls: CidrClass
+    value_source: str = ""
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -137,6 +138,15 @@ def _cidr_entries(
     return entries
 
 
+def _value_source(
+    graph: GraphLike, node: NodeRecord, attrs: tuple[str, ...]
+) -> str:
+    resolver = getattr(graph, "value_source_for", None)
+    if not callable(resolver):
+        return ""
+    return str(resolver(node, attrs))
+
+
 def _make_rule(
     graph: GraphLike,
     *,
@@ -165,6 +175,7 @@ def _make_rule(
         protocol=str(protocol) if protocol is not None else "",
         cidrs=cidrs,
         cls=_rule_class(cidrs),
+        value_source=_value_source(graph, node, cidr_attrs),
     )
 
 

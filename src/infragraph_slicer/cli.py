@@ -46,6 +46,8 @@ def build_parser() -> argparse.ArgumentParser:
     sync = subparsers.add_parser("sync")
     sync.add_argument("root")
     sync.add_argument("--db", required=True)
+    sync.add_argument("--plan", default=None)
+    sync.add_argument("--state", default=None)
     map_parser = subparsers.add_parser("map")
     map_parser.add_argument("--db", required=True)
     map_parser.add_argument("--recommend-workflow", action="store_true")
@@ -144,7 +146,12 @@ def _add_route_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def _cmd_sync(args: argparse.Namespace) -> int:
     try:
-        summary = sync_root(args.root, args.db)
+        summary = sync_root(
+            args.root,
+            args.db,
+            plan_path=args.plan,
+            state_path=args.state,
+        )
     except Exception as exc:  # noqa: BLE001 - CLI boundary
         print(f"sync failed: {exc}", file=sys.stderr)
         return 2

@@ -11,7 +11,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Mapping
 
-from infragraph_slicer import iam, netcheck, store
+from infragraph_slicer import iam, netcheck, plan_ingest, store
 from infragraph_slicer.iam import restricting_conditions
 from infragraph_slicer.netcheck import IngressRule
 from infragraph_slicer.refs import extract_refs
@@ -85,6 +85,19 @@ CLOUDFRONT_TYPES = frozenset(
 ARN_ACCOUNT_RE = re.compile(r"arn:[^:]+:iam::(\d{12}):")
 ACCOUNT_ID_RE = re.compile(r"^\d{12}$")
 INT_RE = re.compile(r"^-?\d+$")
+CLI_MUTATING_PREFIXES = (
+    "put-",
+    "create-",
+    "delete-",
+    "update-",
+    "attach-",
+    "authorize-",
+    "modify-",
+)
+CLI_OPEN_CIDR_RE = re.compile(
+    r"(?<![0-9A-Fa-f:./])(?:0\.0\.0\.0/0|::/0)(?![0-9A-Fa-f:./])"
+)
+PUBLIC_ACLS = frozenset({"public-read", "public-read-write"})
 
 
 @dataclass(frozen=True)
@@ -234,6 +247,41 @@ def _to_record(node: _Node) -> NodeRecord:
     )
 
 
+def _overlay_node(
+    node: NodeRecord, entry: dict[str, Any]
+) -> tuple[NodeRecord, dict[str, str]]:
+    attrs, sources = plan_ingest.overlay_values(
+        node.attrs, entry.get("planned"), entry.get("state_values")
+    )
+    if not sources:
+        return node, {}
+    return (
+        NodeRecord(
+            node.id,
+            node.kind,
+            node.type,
+            node.name,
+            node.module_path,
+            node.file,
+            node.start_line,
+            node.end_line,
+            attrs,
+        ),
+        sources,
+    )
+
+
+def _invokes_map(conn: sqlite3.Connection) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for row in store.load_edges(conn):
+        if str(row.get("kind")) != "INVOKES":
+            continue
+        src = str(row.get("src", ""))
+        dst = str(row.get("dst", ""))
+        out.setdefault(src, []).append(dst)
+    return out
+
+
 def _as_list(value: Any) -> list[Any]:
     if value is None:
         return []
@@ -283,6 +331,48 @@ class _Graph:
         self.accounts: set[str] = {
             str(account).strip() for account in (accounts or ()) if str(account).strip()
         }
+        self.value_sources: dict[str, dict[str, str]] = {}
+        self.plan_actions: dict[str, list[str]] = {}
+        self.invokes = _invokes_map(conn)
+        self._apply_plan_data(conn)
+
+    def _apply_plan_data(self, conn: sqlite3.Connection) -> None:
+        plan_data = store.load_plan_data(conn)
+        if not plan_data:
+            return
+        overlaid: list[NodeRecord] = []
+        for node in self.nodes:
+            entry = plan_data.get(node.id)
+            if entry is None:
+                overlaid.append(node)
+                continue
+            actions = entry.get("plan_actions", [])
+            self.plan_actions[node.id] = [str(a) for a in actions]
+            resolved, sources = _overlay_node(node, entry)
+            if sources:
+                self.value_sources[node.id] = sources
+            overlaid.append(resolved)
+        self.nodes = overlaid
+        self.by_id = {node.id: node for node in self.nodes}
+
+    def value_source_for(
+        self, node: NodeRecord, attrs: tuple[str, ...]
+    ) -> str:
+        sources = self.value_sources.get(node.id, {})
+        for key in attrs:
+            if key in sources:
+                return sources[key]
+        for container in ("ingress", "inline_rules"):
+            if container in sources:
+                return sources[container]
+        return ""
+
+    def source_note(self, node_id: str) -> str:
+        sources = self.value_sources.get(node_id)
+        if not sources:
+            return ""
+        kinds = sorted(set(sources.values()))
+        return "resolved from " + " and ".join(kinds)
 
     def note_unknown(self, node: NodeRecord, why: str, line: int | None = None) -> None:
         entry = {
@@ -556,8 +646,28 @@ def _sink_port_443_only(graph: _Graph, sink: NodeRecord) -> bool:
     return all(_listener_port_is_443(listener) for listener in listeners)
 
 
+def _note_unresolved_cidrs(
+    graph: _Graph, rules: list[IngressRule]
+) -> None:
+    for rule in rules:
+        source = graph.by_id.get(rule.source)
+        if source is None:
+            continue
+        for cidr in rule.cidrs:
+            if "${" not in cidr:
+                continue
+            refs = extract_refs(cidr) or [cidr]
+            for ref in refs:
+                graph.note_unknown(
+                    source,
+                    f"ingress cidr_blocks references unresolved {ref}",
+                    rule.line,
+                )
+
+
 def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     rules = netcheck.ingress_rules(graph)
+    _note_unresolved_cidrs(graph, rules)
     unions = _port_unions(rules)
     by_sg: dict[str, list[IngressRule]] = {}
     for rule in rules:
@@ -1143,6 +1253,161 @@ def _rule_hrd008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             )
 
 
+# --- risky aws CLI rules ------------------------------------------------
+
+
+def _cli_calls(graph: _Graph) -> list[NodeRecord]:
+    return [node for node in graph.nodes if node.kind == "cli_call"]
+
+
+def _cli_args(node: NodeRecord) -> list[str]:
+    raw = node.attrs.get("args", [])
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw]
+
+
+def _cli_service_op(node: NodeRecord) -> tuple[str, str]:
+    return str(node.attrs.get("service", "")), str(
+        node.attrs.get("operation", "")
+    )
+
+
+def _open_cidrs(args: list[str]) -> list[str]:
+    found: list[str] = []
+    for arg in args:
+        for match in CLI_OPEN_CIDR_RE.finditer(arg):
+            value = match.group(0)
+            if value not in found:
+                found.append(value)
+    return found
+
+
+def _rule_cli001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in _cli_calls(graph):
+        service, operation = _cli_service_op(node)
+        if (service, operation) != ("ec2", "authorize-security-group-ingress"):
+            continue
+        cidrs = _open_cidrs(_cli_args(node))
+        if not cidrs:
+            continue
+        why = f"authorize-security-group-ingress allows {', '.join(cidrs)}"
+        out.append(_finding(meta, node.id, [_hop(node, why)]))
+
+
+def _cli_acl(args: list[str]) -> str | None:
+    for index, arg in enumerate(args):
+        if arg == "--acl" and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith("--acl="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def _cli002_reason(service: str, operation: str, args: list[str]) -> str:
+    if service == "s3api" and operation in ("put-bucket-policy", "put-bucket-acl"):
+        return f"{operation} exposes bucket access policy"
+    if service == "s3" and operation in ("cp", "sync"):
+        acl = _cli_acl(args)
+        if acl in PUBLIC_ACLS:
+            return f"s3 {operation} grants --acl {acl}"
+    return ""
+
+
+def _rule_cli002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in _cli_calls(graph):
+        service, operation = _cli_service_op(node)
+        reason = _cli002_reason(service, operation, _cli_args(node))
+        if not reason:
+            continue
+        out.append(_finding(meta, node.id, [_hop(node, reason)]))
+
+
+def _cli003_reason(operation: str, args: list[str]) -> str:
+    if operation in ("attach-role-policy", "attach-user-policy"):
+        if any("AdministratorAccess" in arg for arg in args):
+            return f"{operation} attaches AdministratorAccess"
+        return ""
+    if operation in ("put-role-policy", "put-user-policy"):
+        return f"{operation} writes an inline policy out of band"
+    return ""
+
+
+def _rule_cli003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in _cli_calls(graph):
+        service, operation = _cli_service_op(node)
+        if service != "iam":
+            continue
+        reason = _cli003_reason(operation, _cli_args(node))
+        if not reason:
+            continue
+        out.append(_finding(meta, node.id, [_hop(node, reason)]))
+
+
+def _rule_cli004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in _cli_calls(graph):
+        if _cli_service_op(node) != ("iam", "create-access-key"):
+            continue
+        out.append(
+            _finding(
+                meta,
+                node.id,
+                [_hop(node, "create-access-key creates long-lived credentials")],
+            )
+        )
+
+
+def _rule_cli005(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    dangerous = {
+        ("kms", "disable-key"),
+        ("kms", "schedule-key-deletion"),
+        ("s3api", "delete-public-access-block"),
+    }
+    for node in _cli_calls(graph):
+        service, operation = _cli_service_op(node)
+        if (service, operation) not in dangerous:
+            continue
+        out.append(
+            _finding(
+                meta,
+                node.id,
+                [_hop(node, f"{service} {operation} weakens protection")],
+            )
+        )
+
+
+def _invoked_resources(graph: _Graph, node: NodeRecord) -> list[NodeRecord]:
+    out: list[NodeRecord] = []
+    for dst in graph.invokes.get(node.id, []):
+        target = graph.by_id.get(dst)
+        if target is None or target.kind != "resource":
+            continue
+        if all(existing.id != target.id for existing in out):
+            out.append(target)
+    return out
+
+
+def _rule_cli006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in _cli_calls(graph):
+        service, operation = _cli_service_op(node)
+        if not operation.startswith(CLI_MUTATING_PREFIXES):
+            continue
+        targets = _invoked_resources(graph, node)
+        if not targets:
+            continue
+        path = [
+            _hop(
+                node,
+                f"{service} {operation} mutates a Terraform-managed resource",
+            )
+        ]
+        path.extend(
+            _hop(target, f"managed by Terraform as {target.type}")
+            for target in targets
+        )
+        out.append(_finding(meta, node.id, path))
+
+
 _RULES = {
     "EXP001": _rule_exp001,
     "EXP002": _rule_exp002,
@@ -1158,7 +1423,25 @@ _RULES = {
     "HRD006": _rule_hrd006,
     "HRD007": _rule_hrd007,
     "HRD008": _rule_hrd008,
+    "CLI001": _rule_cli001,
+    "CLI002": _rule_cli002,
+    "CLI003": _rule_cli003,
+    "CLI004": _rule_cli004,
+    "CLI005": _rule_cli005,
+    "CLI006": _rule_cli006,
 }
+
+
+def _annotate_sources(graph: _Graph, findings: list[Finding]) -> list[Finding]:
+    for finding in findings:
+        annotated: list[Hop] = []
+        for hop in finding.path:
+            note = graph.source_note(hop.node)
+            if note and "(resolved from" not in hop.why:
+                hop = Hop(hop.node, hop.file, hop.line, f"{hop.why} ({note})")
+            annotated.append(hop)
+        finding.path = annotated
+    return findings
 
 
 def evaluate(
@@ -1190,6 +1473,7 @@ def evaluate(
         findings = [
             f for f in findings if SEVERITY_RANK[f.severity] >= threshold
         ]
+    findings = _annotate_sources(graph, findings)
     findings.sort(
         key=lambda f: (
             f.anchor,
