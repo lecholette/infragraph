@@ -7,6 +7,7 @@ import sqlite3
 from typing import Any
 
 from infragraph_slicer import store
+from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
@@ -225,8 +226,8 @@ def render_route_markdown(payload: dict[str, Any]) -> str:
     lines = [
         "# Route",
         "",
-        f"- recommended_command: {payload['recommended_command']}",
-        f"- reason: {payload['reason']}",
+        f"- recommended_command: {safe_inline(payload['recommended_command'])}",
+        f"- reason: {safe_inline(payload['reason'])}",
         "",
         "## Anchors",
         "",
@@ -236,7 +237,11 @@ def render_route_markdown(payload: dict[str, Any]) -> str:
         lines.append("- none")
     for anchor in anchors:
         lines.append(
-            f"- {anchor['id']} (score {anchor['score']}) "
-            f"{anchor['file']}:{anchor['line']}"
+            f"- {safe_inline(anchor['id'])} (score {anchor['score']}) "
+            f"{safe_inline(anchor['file'])}:{anchor['line']}"
         )
     return "\n".join(lines) + "\n"
+
+
+def render_route_json(payload: dict[str, Any]) -> str:
+    return safe_json_dumps(payload, indent=2, sort_keys=True) + "\n"

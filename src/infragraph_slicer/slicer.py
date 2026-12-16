@@ -13,6 +13,12 @@ from xml.sax.saxutils import escape as xml_escape
 
 from infragraph_slicer import iam, store
 from infragraph_slicer.refs import extract_refs
+from infragraph_slicer.safe_text import (
+    fenced_source,
+    safe_inline,
+    safe_json_dumps,
+    strip_invisible,
+)
 from infragraph_slicer.tf_extractor import REDACTED, SENSITIVE_KEY_RE
 
 UNRESOLVED_CODES = ("UNRESOLVED_REF", "DYNAMIC_REF")
@@ -755,13 +761,13 @@ def slice_payload(result: SliceResult) -> dict[str, Any]:
 
 
 def _xml_attr(value: Any) -> str:
-    return xml_escape(str(value), {'"': "&quot;"})
+    return xml_escape(_xml_safe(str(value)), {'"': "&quot;"})
 
 
 def _xml_safe(text: str) -> str:
     return "".join(
         ch
-        for ch in text
+        for ch in strip_invisible(text)
         if ch in "\t\n\r"
         or 0x20 <= ord(ch) <= 0xD7FF
         or 0xE000 <= ord(ch) <= 0xFFFD
@@ -901,23 +907,28 @@ def _md_ref_lines(refs: list[SliceRef], title: str) -> list[str]:
         return [*lines, "- none"]
     for ref in refs:
         lines.append(
-            f"- `{ref.id}` ({ref.edge_kind} {ref.attr}) "
-            f"{ref.file}:{ref.line} included={str(ref.included).lower()}"
+            f"- `{safe_inline(ref.id)}` "
+            f"({safe_inline(ref.edge_kind)} {safe_inline(ref.attr)}) "
+            f"{safe_inline(ref.file)}:{ref.line} "
+            f"included={str(ref.included).lower()}"
         )
         if ref.source is not None:
-            lines.extend(["", "```hcl", ref.source, "```", ""])
+            fence, source = fenced_source(ref.source)
+            lines.extend(["", f"{fence}hcl", source, fence, ""])
     return lines
 
 
 def _md_target_lines(target: TargetSlice) -> list[str]:
     node = target.node
+    fence, source = fenced_source(node.source)
     lines = [
         "",
-        f"## Target `{node.id}` ({node.file}:{node.start_line}-{node.end_line})",
+        f"## Target `{safe_inline(node.id)}` "
+        f"({safe_inline(node.file)}:{node.start_line}-{node.end_line})",
         "",
-        "```hcl",
-        node.source,
-        "```",
+        f"{fence}hcl",
+        source,
+        fence,
     ]
     lines.extend(_md_ref_lines(target.uses, "Uses"))
     lines.extend(_md_ref_lines(target.used_by, "Used by"))
@@ -927,20 +938,30 @@ def _md_target_lines(target: TargetSlice) -> list[str]:
 def _md_coverage_lines(coverage: Coverage) -> list[str]:
     lines = ["", "## Coverage", ""]
     if coverage.frontier:
-        lines.append("- frontier: " + ", ".join(coverage.frontier))
+        lines.append(
+            "- frontier: "
+            + ", ".join(safe_inline(item) for item in coverage.frontier)
+        )
     for label, diags in (
         ("unresolved", coverage.unresolved),
         ("remote_module", coverage.remote_modules),
     ):
         for diag in diags:
             lines.append(
-                f"- {label}: {diag.code} {diag.file}:{diag.line} "
-                f"({diag.id}) {diag.message}"
+                f"- {label}: {safe_inline(diag.code)} "
+                f"{safe_inline(diag.file)}:{diag.line} "
+                f"({safe_inline(diag.id)}) {safe_inline(diag.message)}"
             )
     if coverage.dropped:
-        lines.append("- budget dropped: " + ", ".join(coverage.dropped))
+        lines.append(
+            "- budget dropped: "
+            + ", ".join(safe_inline(item) for item in coverage.dropped)
+        )
     if coverage.next_anchors:
-        lines.append("- next: " + ", ".join(coverage.next_anchors))
+        lines.append(
+            "- next: "
+            + ", ".join(safe_inline(item) for item in coverage.next_anchors)
+        )
     return lines
 
 
@@ -948,7 +969,7 @@ def render_markdown(result: SliceResult) -> str:
     lines = [
         "# Slice",
         "",
-        f"- anchors: {', '.join(result.anchors)}",
+        f"- anchors: {', '.join(safe_inline(item) for item in result.anchors)}",
         f"- depth: {result.depth}",
         f"- max_tokens: {result.max_tokens}",
     ]
@@ -958,10 +979,12 @@ def render_markdown(result: SliceResult) -> str:
         lines.extend(["", "## IAM statements", ""])
         for statement in result.iam_statements:
             lines.append(
-                f"- `{statement['node']}` {statement['file']}:{statement['line']} "
-                f"{statement['effect']} actions={statement['actions']} "
-                f"resources={statement['resources']} "
-                f"principals={statement['principals']}"
+                f"- `{safe_inline(statement['node'])}` "
+                f"{safe_inline(statement['file'])}:{statement['line']} "
+                f"{safe_inline(statement['effect'])} "
+                f"actions={safe_inline(statement['actions'])} "
+                f"resources={safe_inline(statement['resources'])} "
+                f"principals={safe_inline(statement['principals'])}"
             )
     if not result.coverage.is_empty():
         lines.extend(_md_coverage_lines(result.coverage))
@@ -969,7 +992,7 @@ def render_markdown(result: SliceResult) -> str:
 
 
 def render_json(result: SliceResult) -> str:
-    return json.dumps(slice_payload(result), indent=2, sort_keys=True) + "\n"
+    return safe_json_dumps(slice_payload(result), indent=2, sort_keys=True) + "\n"
 
 
 def render_slice(result: SliceResult, fmt: str = "xml") -> str:

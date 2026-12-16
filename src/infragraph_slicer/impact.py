@@ -13,6 +13,7 @@ from typing import Any
 
 from infragraph_slicer import plan_ingest, store
 from infragraph_slicer.exposure import evaluate
+from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 from infragraph_slicer.slicer import _Edge, _Node, resolve_anchor
 
 BACKWARD_KINDS = frozenset({"REFERENCES", "DEPENDS_ON", "MODULE_OUTPUT"})
@@ -245,8 +246,9 @@ def render_hybrid(payload: dict[str, Any]) -> str:
         path = node["witness_path"]
         last = path[-1] if path else {"attr": "", "file": "", "line": 0}
         lines.append(
-            f"{node['depth']}\t{node['id']}\tvia {last['attr']}\t"
-            f"{last['file']}:{last['line']}"
+            f"{node['depth']}\t{safe_inline(node['id'])}\t"
+            f"via {safe_inline(last['attr'])}\t"
+            f"{safe_inline(last['file'])}:{last['line']}"
         )
     return "\n".join(lines) + ("\n" if lines else "")
 
@@ -255,7 +257,7 @@ def render_markdown(payload: dict[str, Any]) -> str:
     lines = [
         "# Impact",
         "",
-        f"- anchor: `{payload['anchor']}`",
+        f"- anchor: `{safe_inline(payload['anchor'])}`",
         f"- nodes: {payload['counts']['nodes']}",
         f"- truncated: {str(payload['truncated']).lower()}",
         "",
@@ -266,24 +268,30 @@ def render_markdown(payload: dict[str, Any]) -> str:
         lines.append("- none")
     for node in payload["nodes"]:
         lines.append(
-            f"- `{node['id']}` depth {node['depth']} "
-            f"({node['file']}:{node['start_line']})"
+            f"- `{safe_inline(node['id'])}` depth {node['depth']} "
+            f"({safe_inline(node['file'])}:{node['start_line']})"
         )
         for edge in node["witness_path"]:
             lines.append(
-                f"  - {edge['src']} -> {edge['dst']} "
-                f"({edge['attr']}) {edge['file']}:{edge['line']}"
+                f"  - {safe_inline(edge['src'])} -> "
+                f"{safe_inline(edge['dst'])} "
+                f"({safe_inline(edge['attr'])}) "
+                f"{safe_inline(edge['file'])}:{edge['line']}"
             )
     risk = payload["replacement_risk"]
+    attributes = (
+        ", ".join(safe_inline(item) for item in risk["attributes"])
+        if risk["attributes"]
+        else "none"
+    )
     lines.extend(
         [
             "",
             "## Replacement risk",
             "",
-            f"- source: {risk['source']}",
-            f"- resource_type: `{risk['resource_type']}`",
-            "- attributes: "
-            + (", ".join(risk["attributes"]) if risk["attributes"] else "none"),
+            f"- source: {safe_inline(risk['source'])}",
+            f"- resource_type: `{safe_inline(risk['resource_type'])}`",
+            f"- attributes: {attributes}",
             "",
             "## Security findings",
             "",
@@ -293,15 +301,17 @@ def render_markdown(payload: dict[str, Any]) -> str:
         lines.append("- none")
     for finding in payload["security_findings"]:
         lines.append(
-            f"- {finding['rule_id']} [{finding['severity']}] "
-            f"`{finding['anchor']}` — {finding['title']}"
+            f"- {safe_inline(finding['rule_id'])} "
+            f"[{safe_inline(finding['severity'])}] "
+            f"`{safe_inline(finding['anchor'])}` — "
+            f"{safe_inline(finding['title'])}"
         )
     return "\n".join(lines).rstrip() + "\n"
 
 
 def render_impact(payload: dict[str, Any], fmt: str = "markdown") -> str:
     if fmt == "json":
-        return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        return safe_json_dumps(payload, indent=2, sort_keys=True) + "\n"
     if fmt == "markdown":
         return render_markdown(payload)
     if fmt == "hybrid":

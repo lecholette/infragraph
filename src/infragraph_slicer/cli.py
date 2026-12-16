@@ -17,7 +17,12 @@ from infragraph_slicer.exposure import (
 )
 from infragraph_slicer.impact import impact, render_impact
 from infragraph_slicer.mapper import render_map
-from infragraph_slicer.router import render_route_markdown, route
+from infragraph_slicer.router import (
+    render_route_json,
+    render_route_markdown,
+    route,
+)
+from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 from infragraph_slicer.slicer import (
     AnchorError,
     BudgetOverflow,
@@ -153,16 +158,19 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             state_path=args.state,
         )
     except Exception as exc:  # noqa: BLE001 - CLI boundary
-        print(f"sync failed: {exc}", file=sys.stderr)
+        print(f"sync failed: {safe_inline(exc)}", file=sys.stderr)
         return 2
-    print(json.dumps(summary))
+    print(safe_json_dumps(summary))
     return 0
 
 
 def _cmd_map(args: argparse.Namespace) -> int:
     db_path = Path(args.db)
     if not db_path.exists():
-        print(f"error: database not found: {args.db}", file=sys.stderr)
+        print(
+            f"error: database not found: {safe_inline(args.db)}",
+            file=sys.stderr,
+        )
         return 2
     conn = store.connect(db_path)
     try:
@@ -175,9 +183,10 @@ def _cmd_map(args: argparse.Namespace) -> int:
             if changed:
                 raise store.StaleSnapshotError(changed, root)
         except store.StaleSnapshotError as exc:
-            print(f"StaleSnapshotError: {exc}", file=sys.stderr)
+            print(f"StaleSnapshotError: {safe_inline(exc)}", file=sys.stderr)
             print(
-                f"hint: rerun infragraph-slicer sync {root} --db {args.db}",
+                f"hint: rerun infragraph-slicer sync {safe_inline(root)} "
+                f"--db {safe_inline(args.db)}",
                 file=sys.stderr,
             )
             return 2
@@ -192,7 +201,10 @@ def _load_db(
 ) -> tuple[sqlite3.Connection | None, str | None]:
     db_path = Path(db_path_str)
     if not db_path.exists():
-        print(f"error: database not found: {db_path_str}", file=sys.stderr)
+        print(
+            f"error: database not found: {safe_inline(db_path_str)}",
+            file=sys.stderr,
+        )
         return None, None
     conn = store.connect(db_path)
     root = store.get_meta(conn, "root")
@@ -203,11 +215,13 @@ def _load_db(
     changed = store.is_stale(conn, root)
     if changed:
         print(
-            f"StaleSnapshotError: {store.StaleSnapshotError(changed, root)}",
+            "StaleSnapshotError: "
+            f"{safe_inline(store.StaleSnapshotError(changed, root))}",
             file=sys.stderr,
         )
         print(
-            f"hint: rerun infragraph-slicer sync {root} --db {db_path_str}",
+            f"hint: rerun infragraph-slicer sync {safe_inline(root)} "
+            f"--db {safe_inline(db_path_str)}",
             file=sys.stderr,
         )
         conn.close()
@@ -222,17 +236,20 @@ def _load_snapshot(
 
 
 def _print_anchor_error(exc: AnchorError) -> None:
-    print(f"error: {exc}", file=sys.stderr)
+    print(f"error: {safe_inline(exc)}", file=sys.stderr)
     for suggestion in exc.suggestions:
-        print(f"hint: did you mean: {suggestion}", file=sys.stderr)
+        print(
+            f"hint: did you mean: {safe_inline(suggestion)}", file=sys.stderr
+        )
 
 
 def _print_budget_overflow(args: argparse.Namespace, exc: BudgetOverflow) -> None:
-    print(f"error: {exc}", file=sys.stderr)
-    anchors = " ".join(args.anchors)
+    print(f"error: {safe_inline(exc)}", file=sys.stderr)
+    anchors = " ".join(safe_inline(anchor) for anchor in args.anchors)
     print(
-        f"rerun: infragraph-slicer slice --db {args.db} {anchors} "
-        f"--depth {args.depth} --format {args.format} --max-tokens {exc.needed}",
+        f"rerun: infragraph-slicer slice --db {safe_inline(args.db)} {anchors} "
+        f"--depth {args.depth} --format {safe_inline(args.format)} "
+        f"--max-tokens {exc.needed}",
         file=sys.stderr,
     )
 
@@ -270,7 +287,7 @@ def _cmd_route(args: argparse.Namespace) -> int:
     try:
         payload = route(conn, args.prompt)
         if args.format == "json":
-            print(json.dumps(payload, indent=2, sort_keys=True))
+            print(render_route_json(payload), end="")
         else:
             print(render_route_markdown(payload), end="")
         return 0
@@ -288,7 +305,7 @@ def _cmd_exposure(args: argparse.Namespace) -> int:
                 conn, args.spec, args.min_severity, args.account_id
             )
         except (OSError, ValueError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
+            print(f"error: {safe_inline(exc)}", file=sys.stderr)
             return 2
         print(render_exposure(result, args.format), end="")
         return 1 if has_finding_at_or_above(result, args.fail_on) else 0
@@ -429,14 +446,14 @@ def _build_delta_report(args: argparse.Namespace) -> DeltaReport | None:
             args.root, args.git_base, args.full, args.account_id, args.spec
         )
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {safe_inline(exc)}", file=sys.stderr)
         return None
 
 
 def _cmd_delta(args: argparse.Namespace) -> int:
     error = _delta_gateway_error(args)
     if error is not None:
-        print(f"error: {error}", file=sys.stderr)
+        print(f"error: {safe_inline(error)}", file=sys.stderr)
         return 2
     report = _build_delta_report(args)
     if report is None:

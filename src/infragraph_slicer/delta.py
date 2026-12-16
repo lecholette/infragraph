@@ -17,6 +17,7 @@ from infragraph_slicer.exposure import (
     evaluate,
 )
 from infragraph_slicer.netcheck import CLASS_ORDER, IngressRule
+from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 from infragraph_slicer.slicer import _Edge, _Node
 
 SUMMARY_LIMIT = 8
@@ -350,36 +351,44 @@ def delta(
 
 def _node_change_line(change: _NodeChange) -> str:
     parts = ", ".join(
-        f"{item.attr}: {item.before!r} -> {item.after!r}" for item in change.changes
+        f"{safe_inline(item.attr)}: {safe_inline(repr(item.before))} -> "
+        f"{safe_inline(repr(item.after))}"
+        for item in change.changes
     )
-    return f"- `{change.id}` {parts}"
+    return f"- `{safe_inline(change.id)}` {parts}"
 
 
 def _edge_line(edge: _Edge) -> str:
     return (
-        f"- `{edge.src}` -> `{edge.dst}` "
-        f"({edge.kind} {edge.attr}) {edge.file}:{edge.line}"
+        f"- `{safe_inline(edge.src)}` -> `{safe_inline(edge.dst)}` "
+        f"({safe_inline(edge.kind)} {safe_inline(edge.attr)}) "
+        f"{safe_inline(edge.file)}:{edge.line}"
     )
 
 
 def _finding_line(finding: Finding) -> str:
     return (
-        f"- {finding.rule_id} [{finding.severity}] "
-        f"`{finding.anchor}` — {finding.title}"
+        f"- {safe_inline(finding.rule_id)} [{safe_inline(finding.severity)}] "
+        f"`{safe_inline(finding.anchor)}` — {safe_inline(finding.title)}"
     )
 
 
 def _escalated_line(item: _Escalated) -> str:
     return (
-        f"- {item.after.rule_id} [{item.before.severity} -> {item.after.severity}] "
-        f"`{item.after.anchor}` — {item.after.title}"
+        f"- {safe_inline(item.after.rule_id)} "
+        f"[{safe_inline(item.before.severity)} -> "
+        f"{safe_inline(item.after.severity)}] "
+        f"`{safe_inline(item.after.anchor)}` — "
+        f"{safe_inline(item.after.title)}"
     )
 
 
 def _unresolved_rule_line(rule: IngressRule) -> str:
+    cidrs = ", ".join(safe_inline(cidr) for cidr in rule.cidrs)
     return (
-        f"- `{rule.sg}` {rule.source} {rule.file}:{rule.line} "
-        f"({rule.cls}) {', '.join(rule.cidrs)}"
+        f"- `{safe_inline(rule.sg)}` {safe_inline(rule.source)} "
+        f"{safe_inline(rule.file)}:{rule.line} "
+        f"({safe_inline(rule.cls)}) {cidrs}"
     )
 
 
@@ -396,12 +405,12 @@ def render_report_markdown(report: DeltaReport) -> str:
     omitted = report.omitted
     lines += _section(
         "Nodes added",
-        [f"- `{node_id}`" for node_id in report.nodes_added],
+        [f"- `{safe_inline(node_id)}`" for node_id in report.nodes_added],
         omitted.get("nodes_added"),
     )
     lines += _section(
         "Nodes removed",
-        [f"- `{node_id}`" for node_id in report.nodes_removed],
+        [f"- `{safe_inline(node_id)}`" for node_id in report.nodes_removed],
         omitted.get("nodes_removed"),
     )
     lines += _section(
@@ -444,7 +453,7 @@ def render_report_markdown(report: DeltaReport) -> str:
 
 def render_delta(report: DeltaReport, fmt: str = "json") -> str:
     if fmt == "json":
-        return json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n"
+        return safe_json_dumps(report.to_dict(), indent=2, sort_keys=True) + "\n"
     if fmt == "markdown":
         return render_report_markdown(report)
     raise ValueError(f"unsupported delta format: {fmt}")

@@ -15,6 +15,7 @@ from infragraph_slicer import iam, netcheck, plan_ingest, store
 from infragraph_slicer.iam import restricting_conditions
 from infragraph_slicer.netcheck import IngressRule
 from infragraph_slicer.refs import extract_refs
+from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 from infragraph_slicer.slicer import _Node
 from infragraph_slicer.store import DiagnosticRecord, NodeRecord
 
@@ -588,60 +589,79 @@ def _finding(
 # --- path rules -----------------------------------------------------------
 
 
-def _port_unions(
-    rules: list[IngressRule],
-) -> dict[tuple[str, str, int | None, int | None], bool]:
-    groups: dict[tuple[str, str, int | None, int | None], list[str]] = {}
+IngressGroupKey = tuple[str, str, int | None, int | None]
+
+
+def _group_cidrs(group: list[IngressRule]) -> tuple[str, ...]:
+    ordered: list[str] = []
+    for rule in group:
+        for cidr in rule.cidrs:
+            if cidr not in ordered:
+                ordered.append(cidr)
+    return tuple(ordered)
+
+
+def _ranked_ingress_groups(
+    rules: list[IngressRule], *, group_by_instance: bool = True
+) -> dict[
+    IngressGroupKey, tuple[IngressRule, str, tuple[str, ...], int]
+]:
+    groups: dict[IngressGroupKey, list[IngressRule]] = {}
     for rule in rules:
-        key = (rule.sg, rule.instance, rule.from_port, rule.to_port)
-        groups.setdefault(key, []).extend(rule.cidrs)
-    return {
-        key: netcheck.union_is_internet(cidrs) for key, cidrs in groups.items()
-    }
-
-
-def _rule_is_internet(
-    rule: IngressRule,
-    unions: dict[tuple[str, str, int | None, int | None], bool],
-) -> bool:
-    if rule.cls == "internet":
-        return True
-    if netcheck.union_is_internet(rule.cidrs):
-        return True
-    return unions.get(
-        (rule.sg, rule.instance, rule.from_port, rule.to_port), False
-    )
-
-
-def _rule_is_broad_public(rule: IngressRule) -> bool:
-    if rule.cls != "public":
-        return False
-    return any(netcheck.is_broad_public(cidr) for cidr in rule.cidrs)
-
-
-def _rule_rank(
-    rule: IngressRule,
-    unions: dict[tuple[str, str, int | None, int | None], bool],
-) -> int:
-    if _rule_is_internet(rule, unions):
-        return 2
-    if _rule_is_broad_public(rule):
-        return 1
-    return 0
+        instance = rule.instance if group_by_instance else ""
+        key: IngressGroupKey = (
+            rule.sg,
+            instance,
+            rule.from_port,
+            rule.to_port,
+        )
+        groups.setdefault(key, []).append(rule)
+    ranked: dict[
+        IngressGroupKey, tuple[IngressRule, str, tuple[str, ...], int]
+    ] = {}
+    for key, group in groups.items():
+        cidrs = _group_cidrs(group)
+        internet = netcheck.union_is_internet(cidrs) or any(
+            rule.cls == "internet" for rule in group
+        )
+        broad_public = any(netcheck.is_broad_public(cidr) for cidr in cidrs)
+        if not internet and not broad_public:
+            continue
+        chosen = min(
+            group, key=lambda rule: (rule.line, rule.source, rule.file)
+        )
+        ranked[key] = (
+            chosen,
+            "internet" if internet else "public",
+            cidrs,
+            len(group),
+        )
+    return ranked
 
 
 def _select_ingress_rule(
     rules: list[IngressRule],
-    unions: dict[tuple[str, str, int | None, int | None], bool],
-) -> tuple[IngressRule | None, str]:
-    ranked = [
-        (_rule_rank(rule, unions), rule.line, rule) for rule in rules
+) -> tuple[IngressRule | None, str, tuple[str, ...]]:
+    ranked = _ranked_ingress_groups(rules)
+    if not ranked:
+        return None, "", ()
+    candidates = [
+        (
+            2 if kind == "internet" else 1,
+            rule.line,
+            rule.source,
+            rule.file,
+            kind,
+            rule,
+            cidrs,
+        )
+        for rule, kind, cidrs, _count in ranked.values()
     ]
-    candidates = [item for item in ranked if item[0] > 0]
-    if not candidates:
-        return None, ""
-    rank, _line, rule = min(candidates, key=lambda item: (-item[0], item[1]))
-    return rule, "internet" if rank == 2 else "public"
+    best = min(
+        candidates,
+        key=lambda item: (-item[0], item[1], item[2], item[3]),
+    )
+    return best[5], best[4], best[6]
 
 
 def _ingress_hop(
@@ -756,7 +776,6 @@ def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     rules = netcheck.ingress_rules(graph)
     _note_unresolved_cidrs(graph, rules)
     _note_instance_disagreements(graph, rules)
-    unions = _port_unions(rules)
     by_sg: dict[str, list[IngressRule]] = {}
     for rule in rules:
         by_sg.setdefault(rule.sg, []).append(rule)
@@ -764,7 +783,7 @@ def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         if sink.kind != "resource" or not _is_sink(sink):
             continue
         for sg in _sink_security_groups(graph, sink):
-            rule, kind = _select_ingress_rule(by_sg.get(sg.id, []), unions)
+            rule, kind, _cidrs = _select_ingress_rule(by_sg.get(sg.id, []))
             if rule is None:
                 continue
             severity = _exp001_severity(graph, sink, kind, meta)
@@ -943,15 +962,26 @@ def _rule_exp006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
 
 
 def _rule_exp007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
-    for rule in netcheck.ingress_rules(graph):
-        if rule.sg_resolved or rule.cls != "internet":
-            continue
+    unresolved = [
+        rule for rule in netcheck.ingress_rules(graph) if not rule.sg_resolved
+    ]
+    ranked = _ranked_ingress_groups(unresolved, group_by_instance=False)
+    for key in sorted(ranked, key=lambda item: (item[0], item[2], item[3])):
+        rule, kind, cidrs, rule_count = ranked[key]
         why = (
-            f"security group {rule.sg} allows internet ingress "
-            f"from {', '.join(rule.cidrs)}"
+            f"security group {rule.sg} allows {kind} ingress "
+            f"from {', '.join(cidrs)}"
+        )
+        legacy_single = (
+            rule_count == 1
+            and rule.cls == "internet"
+            and rule.sg.startswith("data:")
+        )
+        severity = (
+            "high" if kind == "internet" and not legacy_single else "medium"
         )
         hop = Hop(rule.source, rule.file, rule.line, why)
-        out.append(_finding(meta, rule.source, [hop]))
+        out.append(_finding(meta, rule.source, [hop], severity))
 
 
 def _is_wildcard_action(action: str) -> bool:
@@ -1618,36 +1648,42 @@ def render_markdown(result: ExposureResult) -> str:
     for finding in result.findings:
         lines.extend(
             [
-                f"## {finding.rule_id} [{finding.severity}] {finding.title}",
+                f"## {safe_inline(finding.rule_id)} "
+                f"[{safe_inline(finding.severity)}] {safe_inline(finding.title)}",
                 "",
-                f"- anchor: `{finding.anchor}`",
-                f"- remediation: {finding.remediation}",
+                f"- anchor: `{safe_inline(finding.anchor)}`",
+                f"- remediation: {safe_inline(finding.remediation)}",
                 "- path:",
             ]
         )
         for hop in finding.path:
-            lines.append(f"  - `{hop.node}` {hop.file}:{hop.line} — {hop.why}")
+            lines.append(
+                f"  - `{safe_inline(hop.node)}` "
+                f"{safe_inline(hop.file)}:{hop.line} — {safe_inline(hop.why)}"
+            )
         lines.append("")
     if result.unknown_values:
         lines.extend(["## Coverage", ""])
         for unknown in result.unknown_values:
             lines.append(
-                f"- unknown: `{unknown['node']}` "
-                f"{unknown['file']}:{unknown['line']} — {unknown['why']}"
+                f"- unknown: `{safe_inline(unknown['node'])}` "
+                f"{safe_inline(unknown['file'])}:{unknown['line']} — "
+                f"{safe_inline(unknown['why'])}"
             )
         lines.append("")
     if result.policy_diagnostics:
         lines.extend(["## Policy diagnostics", ""])
         for diag in result.policy_diagnostics:
             lines.append(
-                f"- {diag.code} {diag.file}:{diag.line} — {diag.message}"
+                f"- {safe_inline(diag.code)} {safe_inline(diag.file)}:"
+                f"{diag.line} — {safe_inline(diag.message)}"
             )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
 def render_json(result: ExposureResult) -> str:
-    return json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n"
+    return safe_json_dumps(result.to_dict(), indent=2, sort_keys=True) + "\n"
 
 
 def _sarif_level(severity: str) -> str:
@@ -1728,7 +1764,7 @@ def render_sarif(result: ExposureResult) -> str:
             }
         ],
     }
-    return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    return safe_json_dumps(payload, indent=2, sort_keys=True) + "\n"
 
 
 def render_exposure(result: ExposureResult, fmt: str = "markdown") -> str:

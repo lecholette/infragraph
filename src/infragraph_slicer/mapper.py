@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from infragraph_slicer import store
+from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 
 BYPASS_RESOURCE_LIMIT = 40
 BYPASS_FILE_LIMIT = 15
@@ -99,23 +100,27 @@ def render_markdown(payload: dict[str, Any]) -> str:
     rec = payload["recommend_workflow"]
     lines = ["# Infrastructure map", ""]
     lines += _markdown_section(
-        "Resources by type", [f"- {k}: {v}" for k, v in counts.items()]
+        "Resources by type",
+        [f"- {safe_inline(k)}: {v}" for k, v in counts.items()],
     )
     lines += _markdown_section(
-        "Modules", [f"- {k}: {v} resources" for k, v in modules.items()]
+        "Modules",
+        [f"- {safe_inline(k)}: {v} resources" for k, v in modules.items()],
     )
     lines += _markdown_section(
         "Top nodes by in-degree",
-        [f"- {item['id']}: {item['in_degree']}" for item in top],
+        [f"- {safe_inline(item['id'])}: {item['in_degree']}" for item in top],
     )
-    diag_lines = [f"- {k}: {v}" for k, v in diags["by_code"].items()]
+    diag_lines = [
+        f"- {safe_inline(k)}: {v}" for k, v in diags["by_code"].items()
+    ]
     diag_lines.append(f"- total: {diags['total']}")
     lines += _markdown_section("Diagnostics", diag_lines)
     lines += _markdown_section(
         "Workflow recommendation",
         [
             f"- bypass_slicer: {str(rec['bypass_slicer']).lower()}",
-            f"- reason: {rec['reason']}",
+            f"- reason: {safe_inline(rec['reason'])}",
         ],
     )
     return "\n".join(lines).rstrip() + "\n"
@@ -151,7 +156,7 @@ def render_map(
     conn = _as_connection(db)
     payload = build_payload(conn)
     if fmt == "json":
-        rendered = json.dumps(payload, indent=2, sort_keys=True)
+        rendered = safe_json_dumps(payload, indent=2, sort_keys=True)
     elif fmt == "markdown":
         rendered = render_markdown(payload)
     else:
