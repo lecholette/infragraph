@@ -91,7 +91,11 @@ def test_subcommand_names():
 
 @pytest.mark.parametrize(
     "command",
-    [c for c in SUBCOMMANDS if c not in ("sync", "map", "slice", "route", "exposure")],
+    [
+        c
+        for c in SUBCOMMANDS
+        if c not in ("sync", "map", "slice", "route", "exposure", "impact", "delta")
+    ],
 )
 def test_subcommand_not_implemented(command, capsys):
     assert main([command]) == 2

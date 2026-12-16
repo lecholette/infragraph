@@ -1,17 +1,21 @@
 import argparse
 import json
 import sqlite3
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from infragraph_slicer import __version__
 from infragraph_slicer import store
+from infragraph_slicer.delta import DeltaReport, compute_delta, render_delta
 from infragraph_slicer.exposure import (
     SEVERITIES,
     evaluate,
     has_finding_at_or_above,
     render_exposure,
 )
+from infragraph_slicer.impact import impact, render_impact
 from infragraph_slicer.mapper import render_map
 from infragraph_slicer.router import render_route_markdown, route
 from infragraph_slicer.slicer import (
@@ -22,6 +26,8 @@ from infragraph_slicer.slicer import (
     render_slice,
 )
 from infragraph_slicer.tf_extractor import sync_root
+
+IMPLEMENTED = ("sync", "map", "slice", "route", "exposure", "impact", "delta")
 
 SUBCOMMANDS = ("sync", "map", "route", "slice", "impact", "exposure", "delta", "verify")
 
@@ -50,10 +56,38 @@ def build_parser() -> argparse.ArgumentParser:
     _add_slice_parser(subparsers)
     _add_route_parser(subparsers)
     _add_exposure_parser(subparsers)
+    _add_impact_parser(subparsers)
+    _add_delta_parser(subparsers)
     for name in SUBCOMMANDS:
-        if name not in ("sync", "map", "slice", "route", "exposure"):
+        if name not in IMPLEMENTED:
             subparsers.add_parser(name)
     return parser
+
+
+def _add_impact_parser(subparsers: argparse._SubParsersAction) -> None:
+    impact_parser = subparsers.add_parser("impact")
+    impact_parser.add_argument("--db", required=True)
+    impact_parser.add_argument("anchor")
+    impact_parser.add_argument("--max-depth", dest="max_depth", type=int, default=3)
+    impact_parser.add_argument("--max-nodes", dest="max_nodes", type=int, default=200)
+    impact_parser.add_argument(
+        "--format", choices=("markdown", "json", "hybrid"), default="markdown"
+    )
+
+
+def _add_delta_parser(subparsers: argparse._SubParsersAction) -> None:
+    delta_parser = subparsers.add_parser("delta")
+    delta_parser.add_argument("--base-db", dest="base_db", default=None)
+    delta_parser.add_argument("--head-db", dest="head_db", default=None)
+    delta_parser.add_argument("--root", default=None)
+    delta_parser.add_argument("--git-base", dest="git_base", default=None)
+    delta_parser.add_argument(
+        "--fail-on", dest="fail_on", choices=("widening", "none"), default="none"
+    )
+    delta_parser.add_argument("--full", action="store_true")
+    delta_parser.add_argument(
+        "--format", choices=("json", "markdown"), default="json"
+    )
 
 
 def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -135,12 +169,12 @@ def _cmd_map(args: argparse.Namespace) -> int:
         conn.close()
 
 
-def _load_snapshot(
-    args: argparse.Namespace,
+def _load_db(
+    db_path_str: str,
 ) -> tuple[sqlite3.Connection | None, str | None]:
-    db_path = Path(args.db)
+    db_path = Path(db_path_str)
     if not db_path.exists():
-        print(f"error: database not found: {args.db}", file=sys.stderr)
+        print(f"error: database not found: {db_path_str}", file=sys.stderr)
         return None, None
     conn = store.connect(db_path)
     root = store.get_meta(conn, "root")
@@ -155,12 +189,18 @@ def _load_snapshot(
             file=sys.stderr,
         )
         print(
-            f"hint: rerun infragraph-slicer sync {root} --db {args.db}",
+            f"hint: rerun infragraph-slicer sync {root} --db {db_path_str}",
             file=sys.stderr,
         )
         conn.close()
         return None, None
     return conn, root
+
+
+def _load_snapshot(
+    args: argparse.Namespace,
+) -> tuple[sqlite3.Connection | None, str | None]:
+    return _load_db(args.db)
 
 
 def _print_anchor_error(exc: AnchorError) -> None:
@@ -236,6 +276,123 @@ def _cmd_exposure(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _cmd_impact(args: argparse.Namespace) -> int:
+    conn, _root = _load_snapshot(args)
+    if conn is None:
+        return 2
+    try:
+        try:
+            payload = impact(
+                conn,
+                args.anchor,
+                max_depth=args.max_depth,
+                max_nodes=args.max_nodes,
+            )
+        except AnchorError as exc:
+            _print_anchor_error(exc)
+            return 2
+        print(render_impact(payload, args.format), end="")
+        return 0
+    finally:
+        conn.close()
+
+
+def _git_archive(root: str, rev: str, dest: Path) -> None:
+    archive = subprocess.run(
+        ["git", "-C", root, "archive", rev],
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    if archive.returncode != 0:
+        message = archive.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git archive {rev} failed: {message}")
+    extract = subprocess.run(
+        ["tar", "-x", "-C", str(dest)],
+        input=archive.stdout,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    if extract.returncode != 0:
+        message = extract.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"tar extract failed: {message}")
+
+
+def _delta_git(root: str, git_base: str, full: bool) -> DeltaReport:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        base_tree = tmp_path / "base"
+        base_tree.mkdir()
+        _git_archive(root, git_base, base_tree)
+        base_db = tmp_path / "base.db"
+        head_db = tmp_path / "head.db"
+        sync_root(base_tree, base_db)
+        sync_root(root, head_db)
+        base_conn = store.connect(base_db)
+        head_conn = store.connect(head_db)
+        try:
+            return compute_delta(base_conn, head_conn, full=full)
+        finally:
+            base_conn.close()
+            head_conn.close()
+
+
+def _delta_gateway_error(args: argparse.Namespace) -> str | None:
+    has_db = args.base_db is not None or args.head_db is not None
+    has_git = args.root is not None or args.git_base is not None
+    if has_db == has_git:
+        return "delta requires --base-db and --head-db, or --root and --git-base"
+    if has_db:
+        if args.base_db is None or args.head_db is None:
+            return "delta requires both --base-db and --head-db"
+        return None
+    if args.root is None or args.git_base is None:
+        return "delta requires both --root and --git-base"
+    return None
+
+
+def _delta_from_dbs(base_db: str, head_db: str, full: bool) -> DeltaReport | None:
+    base_conn, _base_root = _load_db(base_db)
+    if base_conn is None:
+        return None
+    head_conn, _head_root = _load_db(head_db)
+    if head_conn is None:
+        base_conn.close()
+        return None
+    try:
+        return compute_delta(base_conn, head_conn, full=full)
+    finally:
+        base_conn.close()
+        head_conn.close()
+
+
+def _build_delta_report(args: argparse.Namespace) -> DeltaReport | None:
+    if args.base_db is not None and args.head_db is not None:
+        return _delta_from_dbs(args.base_db, args.head_db, args.full)
+    if args.root is None or args.git_base is None:
+        return None
+    try:
+        return _delta_git(args.root, args.git_base, args.full)
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
+
+
+def _cmd_delta(args: argparse.Namespace) -> int:
+    error = _delta_gateway_error(args)
+    if error is not None:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    report = _build_delta_report(args)
+    if report is None:
+        return 2
+    print(render_delta(report, args.format), end="")
+    if args.fail_on == "widening" and report.widening:
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -252,5 +409,9 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_route(args)
     if args.command == "exposure":
         return _cmd_exposure(args)
+    if args.command == "impact":
+        return _cmd_impact(args)
+    if args.command == "delta":
+        return _cmd_delta(args)
     print("not implemented yet", file=sys.stderr)
     return 2

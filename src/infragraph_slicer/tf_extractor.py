@@ -335,8 +335,43 @@ def _iter_attr_refs(
             yield attr, info.refs, info.dynamic
 
 
+def _attr_line(lines: list[str], node: NodeRecord, attr: str) -> int:
+    if not attr:
+        return node.start_line
+    name = re.escape(attr)
+    assign = re.compile(rf"^\s*{name}\s*=")
+    nested = re.compile(rf"^\s*{name}\s*\{{")
+    start = max(0, node.start_line - 1)
+    end = min(len(lines), node.end_line)
+    for idx in range(start, end):
+        line = lines[idx]
+        if assign.match(line) or nested.match(line):
+            return idx + 1
+    return node.start_line
+
+
+def _line_resolver(
+    root_path: Path | None,
+) -> Any:
+    cache: dict[str, list[str]] = {}
+
+    def resolve(node: NodeRecord, attr: str) -> int:
+        if root_path is None or not attr:
+            return node.start_line
+        if node.file not in cache:
+            try:
+                cache[node.file] = (
+                    Path(root_path) / node.file
+                ).read_text(encoding="utf-8").splitlines()
+            except OSError:
+                cache[node.file] = []
+        return _attr_line(cache[node.file], node, attr)
+
+    return resolve
+
+
 def _resolve_regular_node(
-    node: NodeRecord, node_ids: set[str]
+    node: NodeRecord, node_ids: set[str], line_for: Any
 ) -> tuple[list[EdgeRecord], list[DiagnosticRecord]]:
     edges: list[EdgeRecord] = []
     diags: list[DiagnosticRecord] = []
@@ -362,14 +397,15 @@ def _resolve_regular_node(
             kind = "DEPENDS_ON" if attr == "depends_on" else "REFERENCES"
             if ref.startswith("module.") and kind == "REFERENCES":
                 kind = "MODULE_OUTPUT"
+            edge_line = int(line_for(node, attr))
             edges.append(
-                EdgeRecord(node.id, resolved, kind, attr, node.file, node.start_line)
+                EdgeRecord(node.id, resolved, kind, attr, node.file, edge_line)
             )
     return edges, diags
 
 
 def _resolve_module_node(
-    node: NodeRecord, node_ids: set[str]
+    node: NodeRecord, node_ids: set[str], line_for: Any
 ) -> tuple[list[EdgeRecord], list[DiagnosticRecord]]:
     if node.attrs.get("remote") is True:
         return [], []
@@ -396,15 +432,16 @@ def _resolve_module_node(
                     )
                 )
                 continue
+            edge_line = int(line_for(node, attr))
             edges.append(
                 EdgeRecord(
-                    resolved, input_id, "MODULE_INPUT", attr, node.file, node.start_line
+                    resolved, input_id, "MODULE_INPUT", attr, node.file, edge_line
                 )
             )
             if ref.startswith("module."):
                 edges.append(
                     EdgeRecord(
-                        node.id, resolved, "MODULE_OUTPUT", attr, node.file, node.start_line
+                        node.id, resolved, "MODULE_OUTPUT", attr, node.file, edge_line
                     )
                 )
     return edges, diags
@@ -436,25 +473,29 @@ def _provided_by_edges(node: NodeRecord, node_ids: set[str]) -> list[EdgeRecord]
 
 def resolve_graph(
     nodes: list[NodeRecord],
+    root_path: Path | None = None,
 ) -> tuple[list[EdgeRecord], list[DiagnosticRecord]]:
     """Resolve references across all nodes into edges and diagnostics."""
     node_ids = {n.id for n in nodes}
+    line_for = _line_resolver(root_path)
     edges: list[EdgeRecord] = []
     diags: list[DiagnosticRecord] = []
     for node in nodes:
         if node.kind == "module":
-            e, d = _resolve_module_node(node, node_ids)
+            e, d = _resolve_module_node(node, node_ids, line_for)
         elif node.kind == "provider":
             e, d = [], []
         else:
-            e, d = _resolve_regular_node(node, node_ids)
+            e, d = _resolve_regular_node(node, node_ids, line_for)
         edges.extend(e)
         edges.extend(_provided_by_edges(node, node_ids))
         diags.extend(d)
     return edges, diags
 
 
-def _recompute_graph(conn: sqlite3.Connection) -> None:
+def _recompute_graph(
+    conn: sqlite3.Connection, root_path: Path | None = None
+) -> None:
     rows = conn.execute(
         "SELECT id, kind, type, name, module_path, file, start_line, end_line, "
         "attrs_json FROM nodes ORDER BY id"
@@ -476,7 +517,7 @@ def _recompute_graph(conn: sqlite3.Connection) -> None:
                 parsed if isinstance(parsed, dict) else {},
             )
         )
-    edges, diags = resolve_graph(nodes)
+    edges, diags = resolve_graph(nodes, root_path)
     conn.execute("DELETE FROM diagnostics WHERE code IN (?, ?)", DERIVED_CODES)
     store.replace_edges(conn, edges)
     conn.executemany(
@@ -597,17 +638,29 @@ def _discover_and_parse(
     return seen, parsed, skipped
 
 
+def _reset_if_outdated(conn: sqlite3.Connection) -> None:
+    current = store.get_meta(conn, "schema_version")
+    if current is None or current == str(store.SCHEMA_VERSION):
+        return
+    conn.execute("DELETE FROM files")
+    conn.execute("DELETE FROM nodes")
+    conn.execute("DELETE FROM edges")
+    conn.execute("DELETE FROM diagnostics")
+    conn.commit()
+
+
 def sync_root(root: str | Path, db_path: str | Path) -> dict[str, int]:
     """Index a Terraform root into SQLite, incrementally."""
     root_path = Path(root).resolve()
     conn = store.connect(db_path)
     try:
+        _reset_if_outdated(conn)
         seen, parsed, skipped = _discover_and_parse(conn, root_path)
         stored = store.get_files(conn)
         stale = [rel for rel in stored if rel not in seen]
         if stale:
             store.delete_stale_files(conn, stale)
-        _recompute_graph(conn)
+        _recompute_graph(conn, root_path)
         store.set_meta(conn, "schema_version", str(store.SCHEMA_VERSION))
         store.set_meta(conn, "root", str(root_path))
         store.set_meta(

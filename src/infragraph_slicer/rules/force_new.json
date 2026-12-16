@@ -1,0 +1,45 @@
+{
+  "source": "curated; confirm with a plan",
+  "resources": {
+    "aws_db_instance": [
+      "identifier",
+      "engine",
+      "storage_encrypted",
+      "kms_key_id",
+      "availability_zone",
+      "db_subnet_group_name",
+      "username"
+    ],
+    "aws_rds_cluster": [
+      "cluster_identifier",
+      "engine",
+      "storage_encrypted",
+      "kms_key_id"
+    ],
+    "aws_s3_bucket": ["bucket"],
+    "aws_security_group": [
+      "name",
+      "name_prefix",
+      "vpc_id",
+      "description"
+    ],
+    "aws_instance": [
+      "ami",
+      "subnet_id",
+      "availability_zone",
+      "key_name",
+      "user_data"
+    ],
+    "aws_subnet": [
+      "vpc_id",
+      "cidr_block",
+      "availability_zone"
+    ],
+    "aws_vpc": ["cidr_block"],
+    "aws_iam_role": ["name", "path"],
+    "aws_kms_key": ["customer_master_key_spec", "key_usage"],
+    "aws_lambda_function": ["function_name"],
+    "aws_lb": ["name", "internal", "load_balancer_type"],
+    "aws_dynamodb_table": ["name", "hash_key", "range_key"]
+  }
+}
