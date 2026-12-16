@@ -15,6 +15,12 @@ REDACTED = "<redacted>"
 UNKNOWN_AFTER_APPLY = "<unknown after apply>"
 _INSTANCE_RE = re.compile(r"\[[^\]]*\]")
 _MISSING = object()
+_EXTRA_SENSITIVE_KEY_RE = re.compile(
+    r"(passwd|credential|api_key|apikey|private)", re.IGNORECASE
+)
+_WHOLE_REDACT_KEYS = frozenset(
+    {"user_data", "user_data_base64", "container_definitions"}
+)
 
 
 def strip_instance_keys(address: str) -> tuple[str, str]:
@@ -41,6 +47,77 @@ def _redact(value: Any, sensitive: Any) -> Any:
             _redact(item, sens_list[index] if index < len(sens_list) else None)
             for index, item in enumerate(value)
         ]
+    return value
+
+
+def _sensitive_key(key: str) -> bool:
+    from infragraph_slicer import tf_extractor
+
+    if key in tf_extractor.NON_SECRET_KEYS:
+        return False
+    return bool(
+        tf_extractor.SENSITIVE_KEY_RE.search(key)
+        or _EXTRA_SENSITIVE_KEY_RE.search(key)
+    )
+
+
+def _wholesale_redact(value: Any) -> Any:
+    if value == UNKNOWN_AFTER_APPLY:
+        return value
+    if isinstance(value, dict):
+        return {str(key): _wholesale_redact(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_wholesale_redact(item) for item in value]
+    return REDACTED
+
+
+def _redact_container_definitions(value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (ValueError, TypeError):
+            return REDACTED
+        if not isinstance(parsed, (dict, list)):
+            return REDACTED
+        return _wholesale_redact(parsed)
+    return _wholesale_redact(value)
+
+
+def _redact_environment(value: Any) -> Any:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "variables":
+                out[key] = _wholesale_redact(item)
+            else:
+                out[key] = _redact_sensitive_keys(item)
+        return out
+    if isinstance(value, list):
+        return [_redact_environment(item) for item in value]
+    return _redact_sensitive_keys(value)
+
+
+def _redact_sensitive_keys(value: Any) -> Any:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            key_name = str(key)
+            if key_name in _WHOLE_REDACT_KEYS:
+                if key_name == "container_definitions":
+                    out[key_name] = _redact_container_definitions(item)
+                else:
+                    out[key_name] = _wholesale_redact(item)
+            elif key_name == "environment":
+                out[key_name] = _redact_environment(item)
+            elif isinstance(key, str) and _sensitive_key(key):
+                out[key_name] = (
+                    item if item == UNKNOWN_AFTER_APPLY else REDACTED
+                )
+            else:
+                out[key_name] = _redact_sensitive_keys(item)
+        return out
+    if isinstance(value, list):
+        return [_redact_sensitive_keys(item) for item in value]
     return value
 
 
@@ -193,6 +270,21 @@ def overlay_values(
     return out, sources
 
 
+def overlay_instance_values(
+    attrs: dict[str, Any], instances: list[dict[str, Any]]
+) -> list[tuple[str, dict[str, Any], dict[str, str]]]:
+    """Overlay each plan/state instance separately against the base attrs."""
+    out: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+    for entry in instances:
+        if not isinstance(entry, dict):
+            continue
+        resolved, sources = overlay_values(
+            attrs, entry.get("planned"), entry.get("state_values")
+        )
+        out.append((str(entry.get("instance", "")), resolved, sources))
+    return out
+
+
 def reset_ingest(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM plan_data")
     conn.execute("DELETE FROM diagnostics WHERE code = 'PLAN_UNMATCHED'")
@@ -292,6 +384,7 @@ def ingest_plan(conn: sqlite3.Connection, plan_path: str | Path) -> int:
             change_map.get("after"), change_map.get("after_unknown")
         )
         planned = _redact(raw_planned, change_map.get("after_sensitive"))
+        planned = _redact_sensitive_keys(planned)
         _upsert_plan_row(conn, node_id, instance, address, actions, planned)
         matched += 1
     conn.executemany(
@@ -370,6 +463,7 @@ def ingest_state(conn: sqlite3.Connection, state_path: str | Path) -> int:
         redacted = _redact(
             resource.get("values"), resource.get("sensitive_values")
         )
+        redacted = _redact_sensitive_keys(redacted)
         _upsert_state_row(conn, node_id, instance, address, redacted)
         matched += 1
     conn.executemany(

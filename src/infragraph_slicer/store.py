@@ -300,12 +300,12 @@ def _json_value(raw: Any, fallback: Any) -> Any:
 
 
 def load_plan_data(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
-    """Return ingested plan/state data keyed by node id, merged across instances."""
+    """Return ingested plan/state data keyed by node id, with per-instance rows."""
     rows = conn.execute(
         "SELECT node_id, instance, address, plan_actions_json, planned_json, "
         "state_values_json FROM plan_data ORDER BY node_id, instance"
     ).fetchall()
-    out: dict[str, dict[str, Any]] = {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         node_id = str(row["node_id"])
         raw_actions = _json_value(row["plan_actions_json"], [])
@@ -321,15 +321,29 @@ def load_plan_data(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
             "planned": _json_value(row["planned_json"], None),
             "state_values": _json_value(row["state_values_json"], None),
         }
-        current = out.get(node_id)
-        if current is None:
-            out[node_id] = entry
-            continue
-        if current["planned"] is None and entry["planned"] is not None:
-            current["planned"] = entry["planned"]
-        if current["state_values"] is None and entry["state_values"] is not None:
-            current["state_values"] = entry["state_values"]
-        for action in actions:
-            if action not in current["plan_actions"]:
-                current["plan_actions"].append(action)
+        grouped.setdefault(node_id, []).append(entry)
+    out: dict[str, dict[str, Any]] = {}
+    for node_id, entries in grouped.items():
+        out[node_id] = _merge_plan_entries(entries)
     return out
+
+
+def _merge_plan_entries(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    first = entries[0]
+    merged: dict[str, Any] = {
+        "instance": first["instance"],
+        "address": first["address"],
+        "plan_actions": list(first["plan_actions"]),
+        "planned": first["planned"],
+        "state_values": first["state_values"],
+        "instances": [dict(entry) for entry in entries],
+    }
+    for entry in entries[1:]:
+        if merged["planned"] is None and entry["planned"] is not None:
+            merged["planned"] = entry["planned"]
+        if merged["state_values"] is None and entry["state_values"] is not None:
+            merged["state_values"] = entry["state_values"]
+        for action in entry["plan_actions"]:
+            if action not in merged["plan_actions"]:
+                merged["plan_actions"].append(action)
+    return merged

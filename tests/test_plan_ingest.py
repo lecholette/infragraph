@@ -198,3 +198,92 @@ def test_state_ingest_redacts_sensitive_values(tmp_path: Path) -> None:
     assert module_entry["state_values"]["password"] == "<redacted>"
     assert assert_secret_absent(db) == []
     assert "state-secret" not in json.dumps(data)
+
+
+PLAN_INSTANCES = FIXTURES / "sec_regressions" / "plan_instances"
+PLAN_INSTANCES_PLAN = PLAN_INSTANCES / "plan.json"
+PLAN_LEAK = "PlanLeakLiteral9"
+
+
+def _plan_instances_db(tmp_path: Path, capsys) -> Path:
+    db = tmp_path / "plan_instances.db"
+    assert (
+        main(
+            [
+                "sync",
+                str(PLAN_INSTANCES),
+                "--db",
+                str(db),
+                "--plan",
+                str(PLAN_INSTANCES_PLAN),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    return db
+
+
+def _all_table_text(db: Path) -> str:
+    conn = sqlite3.connect(db)
+    try:
+        chunks: list[str] = []
+        tables = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+        for (table,) in tables:
+            rows = conn.execute(f'SELECT * FROM "{table}"').fetchall()
+            for row in rows:
+                for cell in row:
+                    if cell is not None:
+                        chunks.append(str(cell))
+        return "\n".join(chunks)
+    finally:
+        conn.close()
+
+
+def test_plan_instance_secret_not_persisted_or_emitted(
+    tmp_path: Path, capsys
+) -> None:
+    db = _plan_instances_db(tmp_path, capsys)
+    assert PLAN_LEAK not in _all_table_text(db)
+    for args in (
+        ["exposure", "--db", str(db), "--format", "json"],
+        ["exposure", "--db", str(db), "--format", "markdown"],
+        ["exposure", "--db", str(db), "--format", "sarif"],
+        ["slice", "--db", str(db), "aws_lambda_function.f", "--format", "json"],
+        ["slice", "--db", str(db), "aws_lambda_function.f", "--format", "xml"],
+        [
+            "slice",
+            "--db",
+            str(db),
+            "aws_lambda_function.f",
+            "--format",
+            "markdown",
+        ],
+    ):
+        main(args)
+        out = capsys.readouterr().out
+        assert PLAN_LEAK not in out
+
+
+def test_plan_multi_instance_exp001_uses_openest_instance(
+    tmp_path: Path, capsys
+) -> None:
+    db = _plan_instances_db(tmp_path, capsys)
+    conn = store.connect(db)
+    try:
+        result = evaluate(conn)
+        plan_data = store.load_plan_data(conn)
+    finally:
+        conn.close()
+    entry = plan_data["aws_security_group.db"]
+    assert len(entry["instances"]) == 2
+    exp001 = [f for f in result.findings if f.rule_id == "EXP001"]
+    assert exp001
+    why = " ".join(hop.why for hop in exp001[0].path)
+    assert "instance [1]" in why
+    assert any(
+        "instances disagree" in str(item.get("why", ""))
+        for item in result.unknown_values
+    )

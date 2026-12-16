@@ -253,6 +253,12 @@ def _overlay_node(
     attrs, sources = plan_ingest.overlay_values(
         node.attrs, entry.get("planned"), entry.get("state_values")
     )
+    return _with_attrs(node, attrs, sources)
+
+
+def _with_attrs(
+    node: NodeRecord, attrs: dict[str, Any], sources: dict[str, str]
+) -> tuple[NodeRecord, dict[str, str]]:
     if not sources:
         return node, {}
     return (
@@ -269,6 +275,18 @@ def _overlay_node(
         ),
         sources,
     )
+
+
+def _source_from(
+    sources: dict[str, str], attrs: tuple[str, ...]
+) -> str:
+    for key in attrs:
+        if key in sources:
+            return sources[key]
+    for container in ("ingress", "inline_rules"):
+        if container in sources:
+            return sources[container]
+    return ""
 
 
 def _invokes_map(conn: sqlite3.Connection) -> dict[str, list[str]]:
@@ -332,6 +350,8 @@ class _Graph:
             str(account).strip() for account in (accounts or ()) if str(account).strip()
         }
         self.value_sources: dict[str, dict[str, str]] = {}
+        self.instance_value_sources: dict[tuple[str, str], dict[str, str]] = {}
+        self._instance_nodes: dict[str, list[tuple[str, NodeRecord]]] = {}
         self.plan_actions: dict[str, list[str]] = {}
         self.invokes = _invokes_map(conn)
         self._apply_plan_data(conn)
@@ -348,6 +368,7 @@ class _Graph:
                 continue
             actions = entry.get("plan_actions", [])
             self.plan_actions[node.id] = [str(a) for a in actions]
+            self._record_instances(node, entry)
             resolved, sources = _overlay_node(node, entry)
             if sources:
                 self.value_sources[node.id] = sources
@@ -355,17 +376,45 @@ class _Graph:
         self.nodes = overlaid
         self.by_id = {node.id: node for node in self.nodes}
 
+    def _record_instances(
+        self, node: NodeRecord, entry: dict[str, Any]
+    ) -> None:
+        raw = entry.get("instances")
+        instances: list[dict[str, Any]] = (
+            [item for item in raw if isinstance(item, dict)]
+            if isinstance(raw, list) and raw
+            else [entry]
+        )
+        variants: list[tuple[str, NodeRecord]] = []
+        for label, attrs, sources in plan_ingest.overlay_instance_values(
+            node.attrs, instances
+        ):
+            variant, found_sources = _with_attrs(node, attrs, sources)
+            if found_sources:
+                self.instance_value_sources[(node.id, label)] = found_sources
+            variants.append((label, variant))
+        if variants:
+            self._instance_nodes[node.id] = variants
+
+    def instance_nodes(self, node: NodeRecord) -> list[tuple[str, NodeRecord]]:
+        variants = self._instance_nodes.get(node.id)
+        if variants:
+            return variants
+        return [("", node)]
+
     def value_source_for(
         self, node: NodeRecord, attrs: tuple[str, ...]
     ) -> str:
         sources = self.value_sources.get(node.id, {})
-        for key in attrs:
-            if key in sources:
-                return sources[key]
-        for container in ("ingress", "inline_rules"):
-            if container in sources:
-                return sources[container]
-        return ""
+        return _source_from(sources, attrs)
+
+    def value_source_for_instance(
+        self, node: NodeRecord, attrs: tuple[str, ...], instance: str
+    ) -> str:
+        sources = self.instance_value_sources.get((node.id, instance))
+        if sources:
+            return _source_from(sources, attrs)
+        return self.value_source_for(node, attrs)
 
     def source_note(self, node_id: str) -> str:
         sources = self.value_sources.get(node_id)
@@ -541,10 +590,10 @@ def _finding(
 
 def _port_unions(
     rules: list[IngressRule],
-) -> dict[tuple[str, int | None, int | None], bool]:
-    groups: dict[tuple[str, int | None, int | None], list[str]] = {}
+) -> dict[tuple[str, str, int | None, int | None], bool]:
+    groups: dict[tuple[str, str, int | None, int | None], list[str]] = {}
     for rule in rules:
-        key = (rule.sg, rule.from_port, rule.to_port)
+        key = (rule.sg, rule.instance, rule.from_port, rule.to_port)
         groups.setdefault(key, []).extend(rule.cidrs)
     return {
         key: netcheck.union_is_internet(cidrs) for key, cidrs in groups.items()
@@ -553,13 +602,15 @@ def _port_unions(
 
 def _rule_is_internet(
     rule: IngressRule,
-    unions: dict[tuple[str, int | None, int | None], bool],
+    unions: dict[tuple[str, str, int | None, int | None], bool],
 ) -> bool:
     if rule.cls == "internet":
         return True
     if netcheck.union_is_internet(rule.cidrs):
         return True
-    return unions.get((rule.sg, rule.from_port, rule.to_port), False)
+    return unions.get(
+        (rule.sg, rule.instance, rule.from_port, rule.to_port), False
+    )
 
 
 def _rule_is_broad_public(rule: IngressRule) -> bool:
@@ -570,7 +621,7 @@ def _rule_is_broad_public(rule: IngressRule) -> bool:
 
 def _rule_rank(
     rule: IngressRule,
-    unions: dict[tuple[str, int | None, int | None], bool],
+    unions: dict[tuple[str, str, int | None, int | None], bool],
 ) -> int:
     if _rule_is_internet(rule, unions):
         return 2
@@ -581,7 +632,7 @@ def _rule_rank(
 
 def _select_ingress_rule(
     rules: list[IngressRule],
-    unions: dict[tuple[str, int | None, int | None], bool],
+    unions: dict[tuple[str, str, int | None, int | None], bool],
 ) -> tuple[IngressRule | None, str]:
     ranked = [
         (_rule_rank(rule, unions), rule.line, rule) for rule in rules
@@ -665,9 +716,46 @@ def _note_unresolved_cidrs(
                 )
 
 
+def _note_instance_disagreements(
+    graph: _Graph, rules: list[IngressRule]
+) -> None:
+    groups: dict[tuple[str, str], list[IngressRule]] = {}
+    for rule in rules:
+        if rule.instance:
+            groups.setdefault((rule.sg, rule.source), []).append(rule)
+    for grouped in groups.values():
+        labels = {rule.instance for rule in grouped}
+        signatures = {
+            (rule.cls, tuple(rule.cidrs)) for rule in grouped
+        }
+        if len(labels) < 2 or len(signatures) < 2:
+            continue
+        source = graph.by_id.get(grouped[0].source)
+        if source is None:
+            continue
+        detail = ", ".join(
+            f"instance [{rule.instance}] {', '.join(rule.cidrs)} ({rule.cls})"
+            for rule in grouped
+        )
+        graph.note_unknown(
+            source,
+            f"instances disagree on ingress: {detail}",
+            grouped[0].line,
+        )
+
+
+def _exp001_why(rule: IngressRule) -> str:
+    why = f"security group ingress allows {', '.join(rule.cidrs)}"
+    if not rule.instance:
+        return why
+    source = f", resolved from {rule.value_source}" if rule.value_source else ""
+    return f"{why} (instance [{rule.instance}]{source})"
+
+
 def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     rules = netcheck.ingress_rules(graph)
     _note_unresolved_cidrs(graph, rules)
+    _note_instance_disagreements(graph, rules)
     unions = _port_unions(rules)
     by_sg: dict[str, list[IngressRule]] = {}
     for rule in rules:
@@ -680,8 +768,7 @@ def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             if rule is None:
                 continue
             severity = _exp001_severity(graph, sink, kind, meta)
-            cidrs = ", ".join(rule.cidrs)
-            why = f"security group ingress allows {cidrs}"
+            why = _exp001_why(rule)
             path = [_ingress_hop(graph, rule.source, rule, why)]
             if rule.source != sg.id:
                 path.append(
@@ -1295,12 +1382,34 @@ def _open_cidrs(args: list[str]) -> list[str]:
     return found
 
 
+def _cli_ip_permission_cidrs(node: NodeRecord) -> list[str]:
+    raw = node.attrs.get("ip_permissions")
+    if not isinstance(raw, list):
+        return []
+    found: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        cidrs = entry.get("cidrs")
+        if not isinstance(cidrs, list):
+            continue
+        for cidr in cidrs:
+            for match in CLI_OPEN_CIDR_RE.finditer(str(cidr)):
+                value = match.group(0)
+                if value not in found:
+                    found.append(value)
+    return found
+
+
 def _rule_cli001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for node in _cli_calls(graph):
         service, operation = _cli_service_op(node)
         if (service, operation) != ("ec2", "authorize-security-group-ingress"):
             continue
         cidrs = _open_cidrs(_cli_args(node))
+        for cidr in _cli_ip_permission_cidrs(node):
+            if cidr not in cidrs:
+                cidrs.append(cidr)
         if not cidrs:
             continue
         why = f"authorize-security-group-ingress allows {', '.join(cidrs)}"
@@ -1450,7 +1559,7 @@ def _annotate_sources(graph: _Graph, findings: list[Finding]) -> list[Finding]:
         annotated: list[Hop] = []
         for hop in finding.path:
             note = graph.source_note(hop.node)
-            if note and "(resolved from" not in hop.why:
+            if note and "resolved from" not in hop.why:
                 hop = Hop(hop.node, hop.file, hop.line, f"{hop.why} ({note})")
             annotated.append(hop)
         finding.path = annotated

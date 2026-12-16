@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -143,3 +144,88 @@ def test_script_formats_continuations_and_redaction(tmp_path: Path) -> None:
     assert ("cli.Dockerfile:2", "aws_kms_key.main") in {
         (edge["src"], edge["dst"]) for edge in edges
     }
+
+
+CLI_SECRETS = tuple(f"Hunter2Literal{suffix}" for suffix in "ABCDE")
+
+
+def _all_table_text(db: Path) -> str:
+    conn = sqlite3.connect(db)
+    try:
+        chunks: list[str] = []
+        tables = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+        for (table,) in tables:
+            rows = conn.execute(f'SELECT * FROM "{table}"').fetchall()
+            for row in rows:
+                for cell in row:
+                    if cell is not None:
+                        chunks.append(str(cell))
+        return "\n".join(chunks)
+    finally:
+        conn.close()
+
+
+def test_cli_secrets_not_persisted_or_emitted(
+    tmp_path: Path, capsys
+) -> None:
+    db = _sync("sec_regressions/cli_secrets", tmp_path)
+    table_text = _all_table_text(db)
+    for secret in CLI_SECRETS:
+        assert secret not in table_text
+    for line in range(1, 6):
+        for fmt in ("xml", "json", "markdown"):
+            assert (
+                main(
+                    [
+                        "slice",
+                        "--db",
+                        str(db),
+                        f"cli.deploy.sh:{line}",
+                        "--format",
+                        fmt,
+                    ]
+                )
+                == 0
+            )
+            out = capsys.readouterr().out
+            for secret in CLI_SECRETS:
+                assert secret not in out
+    for fmt in ("markdown", "json", "sarif"):
+        main(["exposure", "--db", str(db), "--format", fmt])
+        out = capsys.readouterr().out
+        for secret in CLI_SECRETS:
+            assert secret not in out
+
+
+def test_ip_permissions_structured_cidrs_trigger_cli001(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "deploy.sh").write_text(
+        "aws ec2 authorize-security-group-ingress --group-id sg-1 "
+        "--ip-permissions '[{\"IpProtocol\":\"tcp\",\"FromPort\":22,"
+        "\"ToPort\":22,\"IpRanges\":[{\"CidrIp\":\"0.0.0.0/0\","
+        "\"Description\":\"tok=abc\"}]}]'\n"
+    )
+    db = tmp_path / "ip_perms.db"
+    sync_root(root, db)
+    conn = store.connect(db)
+    try:
+        result = evaluate(conn)
+        nodes = store.load_nodes(conn)
+    finally:
+        conn.close()
+    assert "CLI001" in {finding.rule_id for finding in result.findings}
+    text = _all_table_text(db)
+    assert "tok=abc" not in text
+    assert "Description" not in text
+    cli = next(node for node in nodes if node["kind"] == "cli_call")
+    attrs = json.loads(cli["attrs_json"])
+    assert attrs["ip_permissions"] == [
+        {"from_port": 22, "to_port": 22, "cidrs": ["0.0.0.0/0"]}
+    ]
+    assert "tok=abc" not in cli["attrs_json"]
+    assert "Description" not in cli["attrs_json"]

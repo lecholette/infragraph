@@ -329,12 +329,22 @@ def _read_file_lines(root: Path, cache: dict[str, list[str]], rel: str) -> list[
     return cache[rel]
 
 
+def _cli_source(node: _Node) -> str:
+    service = str(node.attrs.get("service", ""))
+    operation = str(node.attrs.get("operation", ""))
+    raw_args = node.attrs.get("args", [])
+    args = [str(item) for item in raw_args] if isinstance(raw_args, list) else []
+    return " ".join(["aws", service, operation, *args]).strip()
+
+
 def _read_block(
     root: Path,
     cache: dict[str, list[str]],
     node: _Node,
     sensitive_ref: re.Pattern[str] | None,
 ) -> str:
+    if node.kind == "cli_call":
+        return _cli_source(node)
     lines = _read_file_lines(root, cache, node.file)
     start = max(1, node.start_line)
     text = "\n".join(lines[start - 1 : node.end_line])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -20,8 +21,91 @@ from infragraph_slicer.store import (
 )
 
 REDACTED = "<redacted>"
-SECRET_FLAG_RE = re.compile(r"(secret|password|token|key-material)", re.IGNORECASE)
-IDENTIFIER_FLAGS = frozenset({"--secret-id"})
+ALLOWLIST_FLAGS = frozenset(
+    {
+        "--bucket",
+        "--key",
+        "--function-name",
+        "--table-name",
+        "--queue-name",
+        "--queue-url",
+        "--topic-arn",
+        "--secret-id",
+        "--role-name",
+        "--role-arn",
+        "--policy-arn",
+        "--user-name",
+        "--group-name",
+        "--group-id",
+        "--key-id",
+        "--db-instance-identifier",
+        "--db-cluster-identifier",
+        "--cluster",
+        "--service",
+        "--stack-name",
+        "--name",
+        "--region",
+        "--instance-ids",
+        "--instance-id",
+        "--vpc-id",
+        "--subnet-id",
+        "--type",
+        "--template-file",
+        "--zip-file",
+        "--image-uri",
+        "--protocol",
+        "--port",
+        "--cidr",
+        "--cidr-ip",
+        "--acl",
+        "--policy-name",
+    }
+)
+BOOLEAN_FLAGS = frozenset({"--dry-run", "--no-dry-run", "--force", "--recursive"})
+POLICY_FLAGS = frozenset({"--policy", "--policy-document"})
+IP_PERMISSIONS_FLAG = "--ip-permissions"
+INNER_SECRET_RE = re.compile(
+    r"(secret|password|passwd|token|key|credential|auth|private)", re.IGNORECASE
+)
+KEY_VALUE_RE = re.compile(
+    r'([A-Za-z0-9_.-]+)\s*=\s*("[^"]*"|\'[^\']*\'|[^,\s;&{}]+)'
+)
+SAFE_POSITIONAL_EXTENSIONS = frozenset(
+    {
+        ".zip",
+        ".yml",
+        ".yaml",
+        ".json",
+        ".tf",
+        ".tfvars",
+        ".sh",
+        ".py",
+        ".js",
+        ".ts",
+        ".html",
+        ".css",
+        ".txt",
+        ".md",
+        ".csv",
+        ".xml",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".jar",
+        ".war",
+        ".pdf",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".pem",
+        ".crt",
+        ".cfg",
+        ".conf",
+        ".ini",
+        ".toml",
+    }
+)
 S3_URI_RE = re.compile(r"s3://([^/\s]+)")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "(", ")", "`"})
@@ -139,25 +223,233 @@ def _stop_token(token: str) -> bool:
     return token in SEPARATORS or stripped in SEPARATORS or token == "$"
 
 
-def _redact_args(tokens: list[str]) -> list[str]:
-    out: list[str] = []
-    redact_next = False
-    for token in tokens:
-        if redact_next:
-            out.append(REDACTED)
-            redact_next = False
+def _inner_secret_key(key: str) -> bool:
+    return bool(INNER_SECRET_RE.search(key))
+
+
+def _redact_json_values(value: Any) -> Any:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if isinstance(key, str) and _inner_secret_key(key):
+                out[key] = REDACTED
+            else:
+                out[key] = _redact_json_values(item)
+        return out
+    if isinstance(value, list):
+        return [_redact_json_values(item) for item in value]
+    return value
+
+
+def _redact_key_value_pairs(text: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        raw_value = match.group(2)
+        if not _inner_secret_key(key):
+            return match.group(0)
+        if raw_value[:1] in ('"', "'") and len(raw_value) >= 2:
+            quote = raw_value[0]
+            return f"{key}={quote}{REDACTED}{quote}"
+        return f"{key}={REDACTED}"
+
+    return KEY_VALUE_RE.sub(_replace, text)
+
+
+def _redact_inner(value: str) -> str:
+    stripped = value.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, TypeError):
+            parsed = None
+        if parsed is not None:
+            return json.dumps(
+                _redact_json_values(parsed),
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+    return _redact_key_value_pairs(value)
+
+
+def _json_loads(value: str) -> Any:
+    try:
+        return json.loads(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def _as_items(value: Any) -> list[Any]:
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return value
+    return []
+
+
+def _extract_ip_permissions(value: str) -> list[dict[str, Any]]:
+    parsed = _json_loads(value)
+    out: list[dict[str, Any]] = []
+    for item in _as_items(parsed):
+        if not isinstance(item, dict):
             continue
-        if token.startswith("-"):
-            name, eq, _value = token.partition("=")
-            if SECRET_FLAG_RE.search(name) and name not in IDENTIFIER_FLAGS:
-                if eq:
-                    out.append(f"{name}={REDACTED}")
-                else:
-                    out.append(token)
-                    redact_next = True
-                continue
-        out.append(token)
+        cidrs: list[str] = []
+        for range_key, cidr_key in (
+            ("IpRanges", "CidrIp"),
+            ("Ipv6Ranges", "CidrIpv6"),
+        ):
+            for entry in _as_items(item.get(range_key)):
+                if not isinstance(entry, dict):
+                    continue
+                cidr = entry.get(cidr_key)
+                if isinstance(cidr, str) and cidr not in cidrs:
+                    cidrs.append(cidr)
+        out.append(
+            {
+                "from_port": item.get("FromPort"),
+                "to_port": item.get("ToPort"),
+                "cidrs": cidrs,
+            }
+        )
     return out
+
+
+def _string_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, str)]
+    return []
+
+
+def _principal_summary(value: Any) -> Any:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return [_principal_summary(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            str(key): _principal_summary(item) for key, item in value.items()
+        }
+    return ""
+
+
+def _summarize_policy(value: str) -> Any:
+    stripped = value.strip()
+    if stripped.startswith("file://"):
+        return stripped
+    parsed = _json_loads(stripped)
+    if isinstance(parsed, dict):
+        raw_statements: Any = parsed.get("Statement")
+    elif isinstance(parsed, list):
+        raw_statements = parsed
+    else:
+        raw_statements = []
+    summaries: list[dict[str, Any]] = []
+    for statement in _as_items(raw_statements):
+        if not isinstance(statement, dict):
+            continue
+        effect = statement.get("Effect")
+        summaries.append(
+            {
+                "effect": effect if isinstance(effect, str) else "",
+                "actions": _string_list(statement.get("Action")),
+                "resources": _string_list(statement.get("Resource")),
+                "principals": _principal_summary(statement.get("Principal")),
+            }
+        )
+    return summaries
+
+
+def _looks_like_flag(token: str) -> bool:
+    return len(token) > 1 and token.startswith("-") and not token[1].isdigit()
+
+
+def _safe_positional(token: str) -> bool:
+    if token.lower().startswith("s3://"):
+        return True
+    if "://" in token or any(ch.isspace() for ch in token):
+        return False
+    suffix = Path(token.rstrip("/")).suffix.lower()
+    return suffix in SAFE_POSITIONAL_EXTENSIONS
+
+
+def _boolean_render(name: str, token: str, eq: str, eq_value: str) -> str | None:
+    if name not in BOOLEAN_FLAGS:
+        return None
+    if not eq:
+        return token
+    if eq_value.lower() in ("true", "false"):
+        return token
+    return f"{name}={REDACTED}"
+
+
+def _flag_value(
+    tokens: list[str], index: int, eq: str, eq_value: str
+) -> tuple[str | None, int]:
+    if eq:
+        return eq_value, 1
+    if index + 1 < len(tokens) and not _looks_like_flag(tokens[index + 1]):
+        return tokens[index + 1], 2
+    return None, 1
+
+
+def _apply_structured(
+    name: str, value: str, structured: dict[str, Any]
+) -> str:
+    if name == IP_PERMISSIONS_FLAG:
+        entries = structured.setdefault("ip_permissions", [])
+        if isinstance(entries, list):
+            entries.extend(_extract_ip_permissions(value))
+        return REDACTED
+    summary = _summarize_policy(value)
+    attr_key = name.lstrip("-").replace("-", "_")
+    structured[attr_key] = summary
+    if isinstance(summary, str) and summary.startswith("file://"):
+        return summary
+    return REDACTED
+
+
+def _render_flag_value(
+    name: str, value: str, structured: dict[str, Any]
+) -> str:
+    if name == IP_PERMISSIONS_FLAG or name in POLICY_FLAGS:
+        return _apply_structured(name, value, structured)
+    if name in ALLOWLIST_FLAGS:
+        return _redact_inner(value)
+    return REDACTED
+
+
+def _emit_flag(out: list[str], name: str, eq: str, rendered: str) -> None:
+    out.append(f"{name}={rendered}" if eq else name)
+    if not eq:
+        out.append(rendered)
+
+
+def _redact_args(tokens: list[str]) -> tuple[list[str], dict[str, Any]]:
+    out: list[str] = []
+    structured: dict[str, Any] = {}
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if not _looks_like_flag(token):
+            out.append(token if _safe_positional(token) else REDACTED)
+            index += 1
+            continue
+        name, eq, eq_value = token.partition("=")
+        boolean = _boolean_render(name, token, eq, eq_value)
+        if boolean is not None:
+            out.append(boolean)
+            index += 1
+            continue
+        value, consumed = _flag_value(tokens, index, eq, eq_value)
+        if value is None:
+            out.append(token)
+            index += consumed
+            continue
+        rendered = _render_flag_value(name, value, structured)
+        _emit_flag(out, name, eq, rendered)
+        index += consumed
+    return out, structured
 
 
 def _clean_token(token: str) -> str:
@@ -201,6 +493,13 @@ def _call_node(
     call: tuple[str, str, list[str]],
 ) -> NodeRecord:
     service, operation, raw_args = call
+    redacted, structured = _redact_args(raw_args)
+    attrs: dict[str, Any] = {
+        "service": service,
+        "operation": operation,
+        "args": redacted,
+    }
+    attrs.update(structured)
     return NodeRecord(
         id=f"cli.{rel}:{start_line}",
         kind="cli_call",
@@ -210,11 +509,7 @@ def _call_node(
         file=rel,
         start_line=start_line,
         end_line=end_line,
-        attrs={
-            "service": service,
-            "operation": operation,
-            "args": _redact_args(raw_args),
-        },
+        attrs=attrs,
     )
 
 
@@ -317,7 +612,9 @@ def _parse_flags(args: list[str]) -> tuple[_Flags, list[str]]:
             name, eq, value = token.partition("=")
             if eq:
                 raw[name] = value
-            elif index + 1 < len(args) and not args[index + 1].startswith("--"):
+            elif name in BOOLEAN_FLAGS:
+                raw[name] = ""
+            elif index + 1 < len(args) and not _looks_like_flag(args[index + 1]):
                 raw[name] = args[index + 1]
                 index += 1
             else:

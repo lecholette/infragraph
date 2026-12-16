@@ -59,6 +59,7 @@ class IngressRule:
     cls: CidrClass
     value_source: str = ""
     sg_resolved: bool = True
+    instance: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -166,12 +167,35 @@ def _cidr_entries(
 
 
 def _value_source(
-    graph: GraphLike, node: NodeRecord, attrs: tuple[str, ...]
+    graph: GraphLike, node: NodeRecord, attrs: tuple[str, ...], instance: str = ""
 ) -> str:
+    resolver = getattr(graph, "value_source_for_instance", None)
+    if callable(resolver):
+        return str(resolver(node, attrs, instance))
     resolver = getattr(graph, "value_source_for", None)
     if not callable(resolver):
         return ""
     return str(resolver(node, attrs))
+
+
+def _node_variants(
+    graph: GraphLike, node: NodeRecord
+) -> list[tuple[str, NodeRecord]]:
+    resolver = getattr(graph, "instance_nodes", None)
+    if callable(resolver):
+        raw = resolver(node)
+        variants: list[tuple[str, NodeRecord]] = []
+        if isinstance(raw, list):
+            for item in raw:
+                if (
+                    isinstance(item, tuple)
+                    and len(item) == 2
+                    and isinstance(item[1], NodeRecord)
+                ):
+                    variants.append((str(item[0]), item[1]))
+        if variants:
+            return variants
+    return [("", node)]
 
 
 def _make_rule(
@@ -185,6 +209,7 @@ def _make_rule(
     to_port: Any,
     protocol: Any,
     sg_resolved: bool = True,
+    instance: str = "",
 ) -> IngressRule | None:
     entries = _cidr_entries(container, cidr_attrs)
     if not entries:
@@ -203,26 +228,78 @@ def _make_rule(
         protocol=str(protocol) if protocol is not None else "",
         cidrs=cidrs,
         cls=_rule_class(cidrs),
-        value_source=_value_source(graph, node, cidr_attrs),
+        value_source=_value_source(graph, node, cidr_attrs, instance),
         sg_resolved=sg_resolved,
+        instance=instance,
     )
 
 
 def _inline_rules(graph: GraphLike, node: NodeRecord) -> list[IngressRule]:
-    containers = _as_dicts(node.attrs.get("ingress"))
-    for block in _as_dicts(node.attrs.get("inline_rules")):
-        containers += _as_dicts(block.get("ingress"))
     rules: list[IngressRule] = []
-    for container in containers:
+    for instance, variant in _node_variants(graph, node):
+        containers = _as_dicts(variant.attrs.get("ingress"))
+        for block in _as_dicts(variant.attrs.get("inline_rules")):
+            containers += _as_dicts(block.get("ingress"))
+        for container in containers:
+            rule = _make_rule(
+                graph,
+                sg_id=node.id,
+                node=variant,
+                container=container,
+                cidr_attrs=INLINE_CIDR_ATTRS,
+                from_port=container.get("from_port"),
+                to_port=container.get("to_port"),
+                protocol=container.get(
+                    "protocol", container.get("ip_protocol")
+                ),
+                instance=instance,
+            )
+            if rule is not None:
+                rules.append(rule)
+    return rules
+
+
+def _standalone_rules_for(
+    graph: GraphLike,
+    node: NodeRecord,
+    variant: NodeRecord,
+    instance: str,
+    cidr_attrs: tuple[str, ...],
+    protocol_attrs: tuple[str, ...],
+) -> list[IngressRule]:
+    protocol = next(
+        (variant.attrs[a] for a in protocol_attrs if a in variant.attrs), None
+    )
+    targets = graph.resolved_targets(variant, ("security_group_id",))
+    keys: list[tuple[str, bool]] = [
+        (target.id, True)
+        for target in targets
+        if target.kind == "resource" and target.type in SG_TYPES
+    ]
+    keys.extend(
+        (f"data:{target.id}", False)
+        for target in targets
+        if target.kind == "data"
+    )
+    if not keys:
+        raw = variant.attrs.get("security_group_id")
+        if isinstance(raw, str) and raw and "${" not in raw:
+            keys = [(f"external:{raw}", False)]
+        else:
+            keys = [(f"unresolved:{node.id}", False)]
+    rules: list[IngressRule] = []
+    for sg_id, sg_resolved in keys:
         rule = _make_rule(
             graph,
-            sg_id=node.id,
-            node=node,
-            container=container,
-            cidr_attrs=INLINE_CIDR_ATTRS,
-            from_port=container.get("from_port"),
-            to_port=container.get("to_port"),
-            protocol=container.get("protocol", container.get("ip_protocol")),
+            sg_id=sg_id,
+            sg_resolved=sg_resolved,
+            node=variant,
+            container=variant.attrs,
+            cidr_attrs=cidr_attrs,
+            from_port=variant.attrs.get("from_port"),
+            to_port=variant.attrs.get("to_port"),
+            protocol=protocol,
+            instance=instance,
         )
         if rule is not None:
             rules.append(rule)
@@ -235,41 +312,13 @@ def _standalone_rules(
     cidr_attrs: tuple[str, ...],
     protocol_attrs: tuple[str, ...],
 ) -> list[IngressRule]:
-    protocol = next(
-        (node.attrs[a] for a in protocol_attrs if a in node.attrs), None
-    )
-    targets = graph.resolved_targets(node, ("security_group_id",))
-    keys: list[tuple[str, bool]] = [
-        (target.id, True)
-        for target in targets
-        if target.kind == "resource" and target.type in SG_TYPES
-    ]
-    keys.extend(
-        (f"data:{target.id}", False)
-        for target in targets
-        if target.kind == "data"
-    )
-    if not keys:
-        raw = node.attrs.get("security_group_id")
-        if isinstance(raw, str) and raw and "${" not in raw:
-            keys = [(f"external:{raw}", False)]
-        else:
-            keys = [(f"unresolved:{node.id}", False)]
     rules: list[IngressRule] = []
-    for sg_id, sg_resolved in keys:
-        rule = _make_rule(
-            graph,
-            sg_id=sg_id,
-            sg_resolved=sg_resolved,
-            node=node,
-            container=node.attrs,
-            cidr_attrs=cidr_attrs,
-            from_port=node.attrs.get("from_port"),
-            to_port=node.attrs.get("to_port"),
-            protocol=protocol,
+    for instance, variant in _node_variants(graph, node):
+        rules.extend(
+            _standalone_rules_for(
+                graph, node, variant, instance, cidr_attrs, protocol_attrs
+            )
         )
-        if rule is not None:
-            rules.append(rule)
     return rules
 
 
