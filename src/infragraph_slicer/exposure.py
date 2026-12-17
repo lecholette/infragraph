@@ -409,6 +409,17 @@ class _Graph:
         self.invokes = _invokes_map(conn)
         self._apply_plan_data(conn)
         self.resolver = values.ValueResolver(self.by_id)
+        self._prune_zero_instances()
+
+    def _prune_zero_instances(self) -> None:
+        kept = [n for n in self.nodes if not (
+            n.kind == "resource" and values.has_static_repeat(n) and not self._instance_nodes.get(n.id)
+            and values.expand_instances(n, self.resolver).zero)]
+        if len(kept) == len(self.nodes): return
+        self.nodes = kept
+        self.by_id = {n.id: n for n in kept}
+        self.ctx = iam.make_context(set(self.by_id), self.policy_diagnostics)
+        self.resolver.by_id = self.by_id
 
     def _apply_plan_data(self, conn: sqlite3.Connection) -> None:
         plan_data = store.load_plan_data(conn)
@@ -474,7 +485,7 @@ class _Graph:
 
     def instance_nodes(self, node: NodeRecord) -> list[tuple[str, NodeRecord]]:
         variants = self._instance_nodes.get(node.id)
-        if variants:
+        if variants is not None:
             return variants
         if node.kind == "resource" and values.has_static_repeat(node):
             return self._static_variants(node)
@@ -1517,6 +1528,147 @@ def _exp001_why(rule: IngressRule) -> str:
     )
 
 
+def _any_state(states: Iterable[str]) -> str:
+    items = list(states); return "true" if "true" in items else "unknown" if "unknown" in items else "false"
+
+def _all_state(states: Iterable[str]) -> str:
+    items = list(states); return "unknown" if "unknown" in items else "false" if "false" in items else "true"
+
+def _bool_state(graph: _Graph, node: NodeRecord, raw: Any, default: bool) -> str:
+    if raw is None: return "true" if default else "false"
+    result = graph.resolve_value(node, raw)
+    if result.unresolved: return "unknown"
+    truths = {_choice_true(value) for value in result.values}
+    return "true" if truths == {True} else "false" if truths == {False} else "unknown"
+
+def _resolved_typed(graph: _Graph, node: NodeRecord, raw: Any, node_type: str) -> list[NodeRecord]:
+    return [] if raw is None else [t for t in graph.resolved_refs(node, raw) if t.type == node_type]
+
+def _refs_to(graph: _Graph, node: NodeRecord, attr: str, target: NodeRecord) -> bool:
+    return node.attrs.get(attr) is not None and any(t.id == target.id for t in graph.resolved_refs(node, node.attrs[attr]))
+def _any_unresolved(graph: _Graph, nodes: list[NodeRecord], attr: str) -> bool:
+    return any(n.attrs.get(attr) is not None and not graph.resolved_refs(n, n.attrs[attr]) for n in nodes)
+
+def _sink_subnets(graph: _Graph, sink: NodeRecord) -> tuple[list[NodeRecord], bool]:
+    raws: list[Any] = [sink.attrs["subnet_id"]] if sink.attrs.get("subnet_id") is not None else []
+    for name in ("network_interface", "network_interfaces"):
+        raws += [b["subnet_id"] for b in _as_dicts(sink.attrs.get(name)) if b.get("subnet_id") is not None]
+    subnets: list[NodeRecord] = []; unknown = not raws
+    for raw in raws:
+        targets = _resolved_typed(graph, sink, raw, "aws_subnet")
+        if not targets: unknown = True
+        _append_unique(subnets, targets)
+    return subnets, unknown
+
+def _eip_public_state(graph: _Graph, sink: NodeRecord) -> str:
+    unknown = False
+    for node in graph.nodes:
+        attr = {"aws_eip": "instance", "aws_eip_association": "instance_id"}.get(node.type) if node.kind == "resource" else None
+        raw = node.attrs.get(attr) if attr else None
+        if raw is None: continue
+        targets = graph.resolved_refs(node, raw)
+        if any(t.id == sink.id for t in targets): return "true"
+        if not targets: unknown = True
+    return "unknown" if unknown else "false"
+
+def _ipv6_present(attr: str, value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0) if attr == "ipv6_address_count" else bool(value.strip()) if isinstance(value, str) else isinstance(value, list) and any(value)
+
+def _ipv6_state(graph: _Graph, sink: NodeRecord) -> str:
+    states: list[str] = []
+    for attr in ("ipv6_address_count", "ipv6_addresses"):
+        raw = sink.attrs.get(attr)
+        if raw is None: continue
+        result = graph.resolve_value(sink, raw)
+        if result.unresolved or len(result.values) != 1: states.append("unknown"); continue
+        states.append("true" if _ipv6_present(attr, result.values[0]) else "false")
+    return _any_state(states) if states else "false"
+def _route_tables(graph: _Graph, assoc: NodeRecord) -> list[NodeRecord]:
+    raw = assoc.attrs.get("route_table_id")
+    return [] if raw is None else [t for t in graph.resolved_refs(assoc, raw) if t.type in ("aws_route_table", "aws_default_route_table")]
+
+def _explicit_route_tables(graph: _Graph, subnet: NodeRecord) -> tuple[list[NodeRecord], bool]:
+    tables: list[NodeRecord] = []; unknown = False
+    for assoc in graph.resources("aws_route_table_association"):
+        raw = assoc.attrs.get("subnet_id")
+        if raw is None: continue
+        targets = graph.resolved_refs(assoc, raw)
+        if not targets: unknown = True; continue
+        if not any(t.id == subnet.id for t in targets): continue
+        rts = _route_tables(graph, assoc)
+        if not rts: unknown = True
+        tables.extend(rts)
+    return tables, unknown
+
+def _default_route_tables(graph: _Graph, subnet: NodeRecord) -> tuple[list[NodeRecord], bool]:
+    vpcs = _resolved_typed(graph, subnet, subnet.attrs.get("vpc_id"), "aws_vpc")
+    if not vpcs: return [], True
+    tables: list[NodeRecord] = []; unknown = False
+    for vpc in vpcs:
+        mains = [a for a in graph.resources("aws_main_route_table_association") if _refs_to(graph, a, "vpc_id", vpc)]
+        if mains:
+            for assoc in mains:
+                rts = _route_tables(graph, assoc)
+                if not rts: unknown = True
+                tables.extend(rts)
+            continue
+        defaults = [t for t in graph.resources("aws_default_route_table") if _refs_to(graph, t, "vpc_id", vpc)]
+        if defaults: tables.extend(defaults); continue
+        direct = _resolved_typed(graph, vpc, vpc.attrs.get("default_route_table_id"), "aws_route_table")
+        if not direct: unknown = True
+        tables.extend(direct)
+    return tables, unknown
+
+def _effective_route_tables(graph: _Graph, subnet: NodeRecord) -> tuple[list[NodeRecord], bool]:
+    tables, unknown = _explicit_route_tables(graph, subnet)
+    assoc_unknown = _any_unresolved(graph, graph.resources("aws_route_table_association"), "subnet_id")
+    if tables or unknown: return _unique_nodes(tables), unknown or assoc_unknown
+    tables, unknown = _default_route_tables(graph, subnet)
+    main_unknown = _any_unresolved(graph, graph.resources("aws_main_route_table_association"), "vpc_id")
+    return _unique_nodes(tables), unknown or assoc_unknown or main_unknown
+
+def _route_default_state(graph: _Graph, owner: NodeRecord, route: Mapping[str, Any], ipv6: bool) -> str:
+    keys = ("destination_ipv6_cidr_block", "ipv6_cidr_block") if ipv6 else ("destination_cidr_block", "cidr_block")
+    raw = next((route.get(k) for k in keys if route.get(k) is not None), None)
+    if raw is None: return "false"
+    result = graph.resolve_value(owner, raw)
+    if result.unresolved: return "unknown"
+    prefix = "::/0" if ipv6 else "0.0.0.0/0"
+    if not any(str(v).strip() == prefix for v in result.values): return "false"
+    if route.get("gateway_id") is None: return "false"
+    targets = graph.resolved_refs(owner, route["gateway_id"])
+    if any(t.type == "aws_internet_gateway" for t in targets): return "true"
+    return "false" if targets else "unknown"
+
+def _route_table_state(graph: _Graph, table: NodeRecord, ipv6: bool) -> str:
+    entries = [(table, r) for r in _as_dicts(table.attrs.get("route")) if isinstance(r, dict)] + [(n, n.attrs) for n in graph.resources("aws_route") if _refs_to(graph, n, "route_table_id", table)]
+    state = _any_state([_route_default_state(graph, owner, route, ipv6) for owner, route in entries])
+    if state == "true": return "true"
+    return "unknown" if _any_unresolved(graph, graph.resources("aws_route"), "route_table_id") else state
+
+def _sink_route_state(graph: _Graph, subnets: list[NodeRecord], unknown: bool, ipv6: bool) -> str:
+    states = ["unknown"] if unknown or not subnets else []
+    for subnet in subnets:
+        tables, table_unknown = _effective_route_tables(graph, subnet)
+        table_states = [_route_table_state(graph, t, ipv6) for t in tables]
+        if table_unknown or not tables: table_states.append("unknown")
+        states.append(_any_state(table_states))
+    return _any_state(states) if states else "unknown"
+
+def _instance_path_state(graph: _Graph, sink: NodeRecord) -> str:
+    subnets, unknown = _sink_subnets(graph, sink)
+    public = [_bool_state(graph, s, s.attrs.get("map_public_ip_on_launch"), False) for s in subnets]
+    if unknown or not subnets: public.append("unknown")
+    v4 = _any_state([
+        _bool_state(graph, sink, sink.attrs.get("associate_public_ip_address"), False),
+        _eip_public_state(graph, sink), _any_state(public),
+    ])
+    v6 = _ipv6_state(graph, sink)
+    return _any_state([
+        _all_state([v4, _sink_route_state(graph, subnets, unknown, False)]),
+        _all_state([v6, _sink_route_state(graph, subnets, unknown, True)]),
+    ])
+
 def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     """Emit one EXP001 per (sink, security group, port range) with every
     contributing ingress rule as its own hop."""
@@ -1529,8 +1681,12 @@ def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for sink in graph.nodes:
         if sink.kind != "resource" or not _is_sink(sink):
             continue
+        reach = "true" if sink.type != "aws_instance" else _any_state(_instance_path_state(graph, v) for _, v in graph.instance_nodes(sink))
+        if reach == "false": continue
+        sink_possible = reach == "unknown"
+        if sink_possible: graph.note_unknown(sink, "internet reachability is not proven for internet ingress; possible exposure")
         for sg in _sink_security_groups(graph, sink):
-            _emit_exp001_sg(graph, meta, out, sink, sg, by_sg.get(sg.id, []))
+            _emit_exp001_sg(graph, meta, out, sink, sg, by_sg.get(sg.id, []), sink_possible)
 
 
 def _emit_exp001_sg(
@@ -1540,6 +1696,7 @@ def _emit_exp001_sg(
     sink: NodeRecord,
     sg: NodeRecord,
     rules: list[IngressRule],
+    sink_possible: bool = False,
 ) -> None:
     groups = _ingress_groups(rules)
     ordered = sorted(
@@ -1557,7 +1714,9 @@ def _emit_exp001_sg(
         kind = _group_kind(group)
         if not kind:
             continue
-        _emit_exp001_group(graph, meta, out, sink, sg, kind, group)
+        _emit_exp001_group(
+            graph, meta, out, sink, sg, kind, group, sink_possible
+        )
 
 
 def _rule_contributes(rule: IngressRule) -> bool:
@@ -1576,6 +1735,7 @@ def _emit_exp001_group(
     sg: NodeRecord,
     kind: str,
     group: list[IngressRule],
+    sink_possible: bool = False,
 ) -> None:
     severity = _exp001_severity(graph, sink, kind, meta)
     ordered_rules = sorted(
@@ -1591,9 +1751,10 @@ def _emit_exp001_group(
     addresses = [_rule_address(graph, rule) for rule in ordered_rules]
     if any(rule.source != sg.id for rule in ordered_rules):
         path.append(_hop(sg, f"security group {sg.name} allows ingress"))
-    path.append(_hop(sink, f"{sink.type} attaches security group {sg.id}"))
+    sink_why = f"{sink.type} attaches security group {sg.id}" + (" (public route not proven)" if sink_possible else "")
+    path.append(_hop(sink, sink_why))
     unique_addresses = list(dict.fromkeys(addresses))
-    possible = any(_rule_possible(rule) for rule in ordered_rules)
+    possible = sink_possible or any(_rule_possible(rule) for rule in ordered_rules)
     out.append(
         _finding(
             meta,
@@ -2285,42 +2446,140 @@ def _rule_exp005(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
 # --- hardening rules ------------------------------------------------------
 
 
-def _bucket_binding_matches(
-    graph: _Graph, child: NodeRecord, bucket: NodeRecord
-) -> bool:
-    raw = child.attrs.get("bucket")
-    refs = extract_refs(raw)
-    qualified = {_qualify(ref, child.module_path) for ref in refs}
-    bucket_ref = _qualify(f"aws_s3_bucket.{bucket.name}", bucket.module_path)
-    accepted = {bucket.name, bucket.id, bucket_ref}
-    return bucket_ref in qualified or str(raw) in accepted
+_BUCKET_EXPR_RE = re.compile(r"^(?P<base>(?:module\.[A-Za-z_][A-Za-z0-9_-]*\.)*aws_s3_bucket\.[A-Za-z_][A-Za-z0-9_-]*)(?:\[(?P<index>[^\]]+)\])?(?:\.(?:id|bucket|arn))?$")
+_EACH_VALUE_RE = re.compile(r"^each\.value(?:\.(?:id|bucket|arn))?$")
+_USE_ENV = object()
+_UNKNOWN_ITER = object()
+_BUCKET = tuple[NodeRecord, list[str]]
 
+@dataclass(frozen=True)
+class _BucketMarker:
+    bucket_id: str
+    label: str
 
-def _access_block_protects(
-    graph: _Graph, block: NodeRecord, bucket: NodeRecord
-) -> bool:
-    if not _bucket_binding_matches(graph, block, bucket):
-        return False
-    flags = [block.attrs.get(flag) for flag in PUBLIC_ACCESS_FLAGS]
-    for flag in flags:
-        if isinstance(flag, str) and "${" in flag:
-            graph.note_unknown(block, "public access block flag unresolved")
-    return all(flag is True for flag in flags)
+def _buckets_for_base(graph: _Graph, config: NodeRecord, base: str) -> list[NodeRecord]:
+    qualified = _qualify(base, config.module_path)
+    out: list[NodeRecord] = []
+    for b in graph.resources("aws_s3_bucket"):
+        ref = _qualify(f"aws_s3_bucket.{b.name}", b.module_path)
+        if base == b.id or qualified == ref: out.append(b)
+    return out
 
+def _bucket_ref_iter_envs(graph: _Graph, config: NodeRecord, raw: Any) -> list[tuple[str, dict[str, Any], Any]] | None:
+    inner = _single_reference_text(raw)
+    match = _BUCKET_EXPR_RE.match(inner) if inner else None
+    if match is None or match.group("index") is not None or match.group("base") != inner: return None
+    out = [(l, {"each": {"key": l, "value": _BucketMarker(b.id, l)}}, _BucketMarker(b.id, l))
+           for b in _buckets_for_base(graph, config, inner) for l, _ in graph.instance_nodes(b)]
+    return out or None
 
-def _bucket_rule(
-    graph: _Graph,
-    meta: RuleMeta,
-    out: list[Finding],
-    config_type: str,
-    bound: Callable[[_Graph, NodeRecord, NodeRecord], bool],
-    why: str,
-) -> None:
-    configs = graph.resources(config_type)
-    for bucket in graph.resources("aws_s3_bucket"):
-        if any(bound(graph, config, bucket) for config in configs):
-            continue
-        out.append(_finding(meta, bucket.id, [_hop(bucket, why)]))
+def _config_instance_envs(graph: _Graph, config: NodeRecord) -> list[tuple[str, dict[str, Any], Any]]:
+    if "for_each" in config.attrs:
+        raw = config.attrs.get("for_each")
+        if isinstance(raw, dict): return [(str(k), {"each": {"key": k, "value": v}}, v) for k, v in raw.items()]
+        bucket_envs = _bucket_ref_iter_envs(graph, config, raw)
+        if bucket_envs is not None: return bucket_envs
+    if "for_each" in config.attrs or "count" in config.attrs:
+        expansion = values.expand_instances(config, graph.resolver)
+        if expansion.unresolved: return [("", expansion.envs[0][1] if expansion.envs else {}, _UNKNOWN_ITER)]
+        return [(label, env, _USE_ENV) for label, env in expansion.envs]
+    return [("", {}, _USE_ENV)]
+
+def _literal_bucket_targets(graph: _Graph, literal: Any, buckets: dict[str, _BUCKET]) -> set[tuple[str, str]]:
+    if not isinstance(literal, (str, int)): return set()
+    text = str(literal); out: set[tuple[str, str]] = set()
+    for bid, (b, labels) in buckets.items():
+        ref = _qualify(f"aws_s3_bucket.{b.name}", b.module_path)
+        if text in (b.name, b.id, ref): out.update((bid, l) for l in labels)
+        for label, variant in graph.instance_nodes(b):
+            raw = variant.attrs.get("bucket")
+            if raw is None: continue
+            result = graph.resolve_value(variant, raw)
+            if not result.unresolved and any(str(v) == text for v in result.values): out.add((bid, label))
+    return out
+
+def _bind_each_value(graph: _Graph, config: NodeRecord, marker: Any, buckets: dict[str, _BUCKET]) -> tuple[set[tuple[str, str]], set[tuple[str, str]], bool]:
+    if isinstance(marker, _BucketMarker):
+        info = buckets.get(marker.bucket_id)
+        ok = info is not None and marker.label in info[1]
+        return ({(marker.bucket_id, marker.label)}, set(), False) if ok else (set(), set(), False)
+    if marker is _UNKNOWN_ITER: return set(), set(), True
+    if isinstance(marker, str): return _bind_bucket_attr(graph, config, marker, {}, _USE_ENV, buckets)
+    return set(), set(), False
+
+def _bind_indexed_bucket(graph: _Graph, config: NodeRecord, match: re.Match[str], env: dict[str, Any], buckets: dict[str, _BUCKET]) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    definite: set[tuple[str, str]] = set(); maybe: set[tuple[str, str]] = set()
+    index_expr = match.group("index")
+    for b in _buckets_for_base(graph, config, match.group("base")):
+        info = buckets.get(b.id)
+        if info is None: continue
+        labels = info[1]
+        if index_expr is None: definite.update((b.id, l) for l in labels); continue
+        result = graph.resolve_value(config, "${" + index_expr.strip() + "}", env)
+        if result.unresolved or len(result.values) != 1: maybe.update((b.id, l) for l in labels)
+        elif str(result.values[0]) in labels: definite.add((b.id, str(result.values[0])))
+    return definite, maybe
+
+def _bind_unresolved_bucket_refs(graph: _Graph, config: NodeRecord, raw: str, buckets: dict[str, _BUCKET]) -> tuple[set[tuple[str, str]], bool]:
+    maybe: set[tuple[str, str]] = set(); matched = False
+    for ref in extract_refs(raw):
+        for b in _buckets_for_base(graph, config, ref):
+            info = buckets.get(b.id)
+            if info is not None: matched = True; maybe.update((b.id, l) for l in info[1])
+    return maybe, not matched
+
+def _bind_bucket_attr(graph: _Graph, config: NodeRecord, raw: Any, env: dict[str, Any], marker: Any, buckets: dict[str, _BUCKET]) -> tuple[set[tuple[str, str]], set[tuple[str, str]], bool]:
+    if not isinstance(raw, str): return set(), set(), False
+    inner = _single_reference_text(raw)
+    if inner and _EACH_VALUE_RE.match(inner) and marker is not _USE_ENV: return _bind_each_value(graph, config, marker, buckets)
+    match = _BUCKET_EXPR_RE.match(inner) if inner else None
+    if match is not None:
+        definite, maybe = _bind_indexed_bucket(graph, config, match, env, buckets)
+        return definite, maybe, False
+    literal = graph.resolve_value(config, raw, env)
+    if not literal.unresolved and len(literal.values) == 1: return _literal_bucket_targets(graph, literal.values[0], buckets), set(), False
+    if "${" not in raw: return _literal_bucket_targets(graph, raw, buckets), set(), False
+    maybe, maybe_all = _bind_unresolved_bucket_refs(graph, config, raw, buckets)
+    return set(), maybe, maybe_all
+
+def _bucket_config_bindings(graph: _Graph, config: NodeRecord, buckets: dict[str, _BUCKET]) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    definite: set[tuple[str, str]] = set(); maybe: set[tuple[str, str]] = set(); maybe_all = False
+    raw = config.attrs.get("bucket")
+    if raw is None: return definite, maybe
+    for _label, env, marker in _config_instance_envs(graph, config):
+        found, perhaps, all_flag = _bind_bucket_attr(graph, config, raw, env, marker, buckets)
+        definite |= found; maybe |= perhaps; maybe_all = maybe_all or all_flag
+    if maybe_all: maybe.update((bid, l) for bid, (_, labels) in buckets.items() for l in labels)
+    return definite, maybe
+
+def _pab_protection(graph: _Graph, config: NodeRecord) -> tuple[bool, bool]:
+    uncertain = False
+    for flag in PUBLIC_ACCESS_FLAGS:
+        raw = config.attrs.get(flag)
+        if raw is None: return False, False
+        result = graph.resolve_value(config, raw)
+        if result.unresolved or len(result.values) != 1:
+            graph.note_unknown(config, "public access block flag unresolved"); uncertain = True; continue
+        if not _choice_true(result.values[0]): return False, False
+    return (False, True) if uncertain else (True, False)
+def _sse_protection(graph: _Graph, config: NodeRecord) -> tuple[bool, bool]: return True, False
+
+def _bucket_rule(graph: _Graph, meta: RuleMeta, out: list[Finding], config_type: str, protection: Callable[[_Graph, NodeRecord], tuple[bool, bool]], why: str) -> None:
+    pairs = [(b, [l for l, _ in graph.instance_nodes(b)]) for b in graph.resources("aws_s3_bucket")]
+    buckets = {b.id: (b, labels) for b, labels in pairs if labels}
+    confirmed: set[tuple[str, str]] = set(); possible: set[tuple[str, str]] = set()
+    for config in graph.resources(config_type):
+        protects, protect_possible = protection(graph, config)
+        if not protects and not protect_possible: continue
+        definite, maybe = _bucket_config_bindings(graph, config, buckets)
+        if protects: confirmed |= definite; possible |= maybe
+        else: possible |= definite | maybe
+    for bid, (bucket, labels) in buckets.items():
+        for label in labels:
+            key = (bid, label)
+            if key not in confirmed:
+                address = _instance_address(bucket.id, label)
+                out.append(_finding(meta, address, [Hop(address, bucket.file, bucket.start_line, why)], possible=key in possible))
 
 
 def _rule_hrd001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -2329,7 +2588,7 @@ def _rule_hrd001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         meta,
         out,
         "aws_s3_bucket_public_access_block",
-        _access_block_protects,
+        _pab_protection,
         "S3 bucket lacks a public access block with all four flags true",
     )
 
@@ -2426,50 +2685,59 @@ def _rule_hrd003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         )
 
 
-def _http_token_state(value: Any) -> tuple[bool, bool]:
-    if isinstance(value, values.Resolution):
-        if value.unresolved or len(value.values) != 1:
-            return False, True
-        value = value.values[0]
-    return value == "required", False
+def _imds_option_state(graph: _Graph, node: NodeRecord, option: dict[str, Any]) -> tuple[str, bool, bool]:
+    endpoint = option.get("http_endpoint")
+    state = "enabled"
+    if endpoint is not None:
+        result = graph.resolve_value(node, endpoint)
+        state = "unknown" if result.unresolved or len(result.values) != 1 else str(result.values[0]).strip().lower()
+    tokens = option.get("http_tokens")
+    required = uncertain = False
+    if tokens is not None:
+        result = graph.resolve_value(node, tokens)
+        if result.unresolved or len(result.values) != 1: uncertain = True
+        else: required = str(result.values[0]).strip().lower() == "required"
+    return state, required, uncertain
 
+def _imds_status(graph: _Graph, node: NodeRecord) -> tuple[bool, bool]:
+    options = _as_dicts(node.attrs.get("metadata_options"))
+    if not options: return False, False
+    states = [_imds_option_state(graph, node, o) for o in options]
+    if all(e == "disabled" for e, _, _ in states) or all(r for _, r, _ in states): return True, False
+    return False, any(e == "unknown" or u for e, _, u in states)
 
-def _metadata_tokens_state(
-    options: list[dict[str, Any]],
-) -> tuple[bool, bool]:
-    if not options:
-        return False, False
-    states = [_http_token_state(option.get("http_tokens")) for option in options]
-    return all(ok for ok, _ in states), any(uncertain for _, uncertain in states)
+def _template_imds_states(graph: _Graph, node: NodeRecord) -> tuple[bool, bool]:
+    states: list[tuple[bool, bool]] = []
+    for block in _as_dicts(node.attrs.get("launch_template")):
+        for attr in ("id", "name"):
+            raw = block.get(attr)
+            if raw is None: continue
+            for t in graph.resolved_refs(node, raw):
+                if t.type == "aws_launch_template":
+                    states += [_imds_status(graph, v) for _, v in graph.instance_nodes(t)]
+    return (True, False) if any(s for s, _ in states) else (False, any(u for _, u in states))
 
+def _instance_imds_status(graph: _Graph, node: NodeRecord, variant: NodeRecord) -> tuple[bool, bool]:
+    safe, uncertain = _imds_status(graph, variant)
+    if safe or _as_dicts(variant.attrs.get("metadata_options")): return safe, uncertain
+    safe, template_uncertain = _template_imds_states(graph, variant)
+    return (True, False) if safe else (False, uncertain or template_uncertain)
+
+def _hrd004_node_state(graph: _Graph, node: NodeRecord) -> tuple[bool, bool]:
+    confirmed = possible = False
+    for _label, variant in graph.instance_nodes(node):
+        safe, uncertain = _instance_imds_status(graph, node, variant) if node.type == "aws_instance" else _imds_status(graph, variant)
+        if not safe: confirmed = confirmed or not uncertain; possible = possible or uncertain
+    return confirmed, possible
 
 def _rule_hrd004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
-    instances = graph.resources("aws_instance")
-    templates = graph.resources("aws_launch_template")
-    for node in instances + templates:
-        options = _as_dicts(node.attrs.get("metadata_options"))
-        required, uncertain = _metadata_tokens_state(options)
-        if required and not uncertain:
-            continue
-        if uncertain:
-            graph.note_unknown(node, "metadata_options.http_tokens unresolved")
-        why = "metadata_options.http_tokens is not required"
-        if uncertain:
-            why += WORST_CASE_NOTE
-        out.append(
-            _finding(
-                meta,
-                node.id,
-                [
-                    _hop(
-                        node,
-                        why,
-                        graph.line_for_attr(node, "metadata_options"),
-                    )
-                ],
-                possible=uncertain,
-            )
-        )
+    for node in graph.resources("aws_instance") + graph.resources("aws_launch_template"):
+        confirmed, possible = _hrd004_node_state(graph, node)
+        if not confirmed and not possible: continue
+        possible = possible and not confirmed
+        if possible: graph.note_unknown(node, "metadata_options unresolved")
+        why = "metadata_options.http_tokens is not required" + (WORST_CASE_NOTE if possible else "")
+        out.append(_finding(meta, node.id, [_hop(node, why, graph.line_for_attr(node, "metadata_options"))], possible=possible))
 
 
 def _tls_policy_allowed(
@@ -2637,7 +2905,7 @@ def _rule_hrd006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         meta,
         out,
         "aws_s3_bucket_server_side_encryption_configuration",
-        _bucket_binding_matches,
+        _sse_protection,
         "S3 bucket has no server-side encryption configuration",
     )
 
@@ -2932,6 +3200,16 @@ def _annotate_sources(graph: _Graph, findings: list[Finding]) -> list[Finding]:
     return findings
 
 
+def _mark_uncertain_repeats(graph: _Graph, findings: list[Finding]) -> None:
+    uncertain: set[str] = set()
+    for node in graph.nodes:
+        if node.kind == "resource" and values.has_static_repeat(node):
+            expansion = values.expand_instances(node, graph.resolver)
+            if expansion.unresolved or expansion.possible: uncertain.add(node.id)
+    for finding in findings:
+        if finding.anchor in uncertain or any(h.node in uncertain for h in finding.path):
+            finding.confidence = "possible"
+
 def evaluate(
     conn: sqlite3.Connection,
     spec_path: str | Path | None = None,
@@ -2956,6 +3234,7 @@ def evaluate(
         if meta is None or not meta.enabled:
             continue
         rule(graph, meta, findings)
+    _mark_uncertain_repeats(graph, findings)
     if min_severity is not None:
         threshold = SEVERITY_RANK[min_severity]
         findings = [

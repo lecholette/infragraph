@@ -752,6 +752,7 @@ class InstanceExpansion:
     total: int = 0
     unresolved: bool = False
     possible: str = ""
+    zero: bool = False
 
 
 def _instance_kind(node: NodeRecord) -> str:
@@ -795,6 +796,16 @@ def _static_for_each_envs(value: Any) -> list[tuple[str, dict[str, Any]]]:
     ]
 
 
+def _iteration_zero(kind: str, candidate: Any) -> bool:
+    if kind == "count":
+        return (
+            isinstance(candidate, int)
+            and not isinstance(candidate, bool)
+            and candidate <= 0
+        )
+    return isinstance(candidate, (dict, list)) and not for_each_items(candidate)
+
+
 def expand_instances(
     node: NodeRecord, resolver: ValueResolver
 ) -> InstanceExpansion:
@@ -826,6 +837,8 @@ def expand_instances(
     return InstanceExpansion(
         kind=kind, labels=tuple(labels), envs=tuple(envs), total=total,
         possible="multiple candidates" if len(result.values) > 1 else "",
+        zero=bool(result.values)
+        and all(_iteration_zero(kind, c) for c in result.values),
     )
 
 

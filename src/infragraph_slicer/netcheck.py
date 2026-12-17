@@ -358,8 +358,8 @@ def _node_variants(
                     and isinstance(item[1], NodeRecord)
                 ):
                     variants.append((str(item[0]), item[1]))
-        if variants:
-            return variants
+            if variants or not raw:
+                return variants
     return [("", node)]
 
 
