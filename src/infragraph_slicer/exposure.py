@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
-import ipaddress
 import json
 import re
 import sqlite3
@@ -13,8 +11,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Mapping
 
-from infragraph_slicer import iam, netcheck, plan_ingest, store, values
-from infragraph_slicer.iam import restricting_conditions
+from infragraph_slicer import iam, netcheck, plan_ingest, store, values, verdict
 from infragraph_slicer.netcheck import IngressRule
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
@@ -104,23 +101,10 @@ CLOUDFRONT_TYPES = frozenset(
     {"aws_cloudfront_distribution", "aws_cloudfront_distribution_config"}
 )
 ARN_ACCOUNT_RE = re.compile(r"arn:[^:]+:iam::(\d{12}):")
-ACCOUNT_SEGMENT_RE = re.compile(r"^arn:[^:]+:[^:]+:[^:]*:(\d{12}):")
 ACCOUNT_ID_RE = re.compile(r"^\d{12}$")
 INT_RE = re.compile(r"^-?\d+$")
-IN_STACK_SCOPE_MARK = "__infragraph_in_stack_scope__"
-IN_STACK_ARN_PREFIX = "__infragraph_in_stack_arn__"
-ARN_ACCOUNT_FIELD_RE = re.compile(r"^arn:[^:]+:[^:]+:[^:]*:([^:]*):")
 VAR_REF_RE = re.compile(r"^var\.([A-Za-z_][A-Za-z0-9_-]*)(?:\.(?:id|bucket|arn))?$")
 ALL_TRUST_PRINCIPALS = [("*", "*")]
-SOURCE_SCOPE_ATTRS = {"aws:sourcearn": "source_arn", "aws:sourceaccount": "source_account"}
-MODULE_PREFIX = r"(?:module\.[A-Za-z_][A-Za-z0-9_-]*\.)*"
-RESOURCE_ARN_REF_RE = re.compile(
-    rf"^{MODULE_PREFIX}aws_[A-Za-z0-9_]+\.[A-Za-z_][A-Za-z0-9_-]*"
-    r"(?:\[\d+\]|\[\"[^\"]*\"\])?\.arn$"
-)
-CALLER_IDENTITY_REF_RE = re.compile(
-    rf"^{MODULE_PREFIX}data\.aws_caller_identity\.[A-Za-z_][A-Za-z0-9_-]*\.account_id$"
-)
 CLI_MUTATING_PREFIXES = (
     "put-",
     "create-",
@@ -182,9 +166,11 @@ class Finding:
     remediation: str
     contributing_rules: list[str] = field(default_factory=list)
     confidence: str = "confirmed"
+    status: str = "active"
+    mitigation: Hop | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "rule_id": self.rule_id,
             "severity": self.severity,
             "title": self.title,
@@ -193,7 +179,11 @@ class Finding:
             "remediation": self.remediation,
             "contributing_rules": list(self.contributing_rules),
             "confidence": self.confidence,
+            "status": self.status,
         }
+        if self.mitigation is not None:
+            payload["mitigation"] = self.mitigation.to_dict()
+        return payload
 
 
 @dataclass
@@ -202,8 +192,20 @@ class ExposureResult:
     unknown_values: list[dict[str, Any]] = field(default_factory=list)
     policy_diagnostics: list[DiagnosticRecord] = field(default_factory=list)
 
+    def active_findings(self) -> list[Finding]:
+        return [finding for finding in self.findings if finding.status == "active"]
+
+    def mitigated_findings(self) -> list[Finding]:
+        return [finding for finding in self.findings if finding.status == "mitigated"]
+
     def to_dict(self) -> dict[str, Any]:
-        coverage: dict[str, Any] = {}
+        active = len(self.active_findings())
+        mitigated = len(self.mitigated_findings())
+        coverage: dict[str, Any] = {
+            "active": active,
+            "mitigated": mitigated,
+            "findings": {"active": active, "mitigated": mitigated},
+        }
         if self.unknown_values:
             coverage["unknown_values"] = self.unknown_values
         if self.policy_diagnostics:
@@ -703,46 +705,6 @@ class _Graph:
             self.check_unresolved(node, value, attr)
         return targets
 
-    def _arn_ref(self, node: NodeRecord, raw: Any) -> str:
-        inner = _single_reference_text(raw)
-        if not inner or not re.search(r"(?:\.arn|_arn)(?:\[[^\]]*\])?$", inner): return ""
-        targets = self.resolved_refs(node, raw)
-        return IN_STACK_ARN_PREFIX + targets[0].id if len(targets) == 1 else ""
-
-    def _same_account_arn(self, value: Any) -> bool:
-        text = str(value).strip()
-        if text.startswith((IN_STACK_ARN_PREFIX, IN_STACK_SCOPE_MARK)): return True
-        if "AccountArn(" in text and "data.aws_caller_identity." in text: return True
-        if isinstance(value, (values.AccountArn, values.AccountIdHole)):
-            return value.source.startswith("data.aws_caller_identity.")
-        if ACCOUNT_ID_RE.match(text): return text in self.accounts
-        match = ARN_ACCOUNT_FIELD_RE.match(text)
-        return bool(match and match.group(1) in self.accounts and "*" not in match.group(1) and "?" not in match.group(1))
-
-    def _deny_principal_state(self, statement: iam.Statement, requester: list[tuple[str, str]] | None) -> str:
-        if requester is None: return "yes"
-        if statement.not_principals or statement.not_principal_arns or statement.not_principals_unknown:
-            return self._not_principal_state(statement, requester)
-        if statement.principals_unknown or statement.account_arns: return "maybe"
-        if not statement.principals or not requester: return "no"
-        return "yes" if _requester_matches(statement.principals, requester) else "no"
-
-    def _not_principal_state(self, statement: iam.Statement, requester: list[tuple[str, str]]) -> str:
-        if statement.not_principals_unknown: return "maybe"
-        if not (statement.not_principals or statement.not_principal_arns): return "no"
-        if any(pt not in ("AWS", "*") or not self._same_account_arn(pid) for pt, pid in statement.not_principals): return "no"
-        if not all(self._same_account_arn(arn) for arn in statement.not_principal_arns): return "no"
-        if _principal_allows_public(requester): return "yes"
-        return "yes" if not any(p in set(statement.not_principals) for p in requester) else "no"
-
-    def deny_covers(self, statement: iam.Statement, principal: list[tuple[str, str]] | None, actions: list[str], resource: str | None) -> tuple[bool, bool]:
-        if statement.effect_unknown: return False, True
-        if statement.effect != "Deny": return False, False
-        states = [self._deny_principal_state(statement, principal), _deny_action_state(statement, actions), _deny_resource_state(statement, resource), _deny_condition_state(statement, resource is None)]
-        if "no" in states: return False, False
-        if all(state == "yes" for state in states) and not statement.possible: return True, False
-        return False, True
-
     def resources(self, node_type: str) -> list[NodeRecord]:
         return [
             n for n in self.nodes if n.kind == "resource" and n.type == node_type
@@ -848,9 +810,6 @@ class _Graph:
         possible = False
         reason = ""
         for raw in raw_items:
-            if self._lambda_scoped_resource(source, raw, field_name):
-                out.append(IN_STACK_SCOPE_MARK)
-                continue
             result = self.resolve_value(source, raw, env)
             if result.unresolved:
                 unknown = True
@@ -869,14 +828,6 @@ class _Graph:
                 line,
             )
         return out, unknown, possible, reason
-
-    def _lambda_scoped_resource(
-        self, source: NodeRecord, raw: Any, field_name: str
-    ) -> bool:
-        return (
-            field_name == "resource" and source.type == "aws_lambda_permission"
-            and self.in_stack_scope_ref(source, raw, "source_arn")
-        )
 
     def _append_text_values(self, out: list[str], item: Any) -> bool:
         if isinstance(item, values.AccountArn):
@@ -922,9 +873,6 @@ class _Graph:
         self, source: NodeRecord, ptype: str, pid: str,
         env: dict[str, Any] | None = None,
     ) -> tuple[list[tuple[str, str]], list[Any], bool, bool, str]:
-        marker = self._arn_ref(source, pid)
-        if marker:
-            return [("AWS", marker)], [], False, False, ""
         type_result = self.resolve_value(source, ptype, env)
         id_result = self.resolve_value(source, pid, env)
         if type_result.unresolved or id_result.unresolved:
@@ -994,41 +942,12 @@ class _Graph:
         )
         return statement.effect, True, not result.unresolved, reason
 
-    def in_stack_scope_ref(self, node: NodeRecord, raw: Any, attr: str) -> bool:
-        expr = _single_reference_text(raw)
-        if attr == "source_account":
-            return CALLER_IDENTITY_REF_RE.match(expr) is not None
-        if attr != "source_arn" or not RESOURCE_ARN_REF_RE.match(expr):
-            return False
-        address = expr[: -len(".arn")].split("[", 1)[0]
-        target = self.by_id.get(values.join_id(node.module_path, address))
-        return bool(target and target.kind == "resource" and target.type.startswith("aws_"))
-
-    def _mark_source_scopes(
-        self, source: NodeRecord, node: Any, variable: str = ""
-    ) -> Any:
-        if isinstance(node, dict):
-            return {
-                key: self._mark_source_scopes(
-                    source,
-                    item,
-                    str(key).lower() if str(key).lower() in SOURCE_SCOPE_ATTRS else variable,
-                )
-                for key, item in node.items()
-            }
-        if isinstance(node, list):
-            return [self._mark_source_scopes(source, item, variable) for item in node]
-        attr = SOURCE_SCOPE_ATTRS.get(variable)
-        if attr is not None and self.in_stack_scope_ref(source, node, attr):
-            return IN_STACK_SCOPE_MARK
-        return node
-
     def _resolve_conditions(
         self, source: NodeRecord, conditions: dict[str, Any], line: int,
         env: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bool, bool, str]:
         tree, unknown, possible, reason = self._resolve_condition_tree(
-            source, self._mark_source_scopes(source, conditions), env
+            source, conditions, env
         )
         if unknown:
             self.note_unknown(
@@ -1057,9 +976,6 @@ class _Graph:
             return out, unknown, possible, reason
         if isinstance(node, list):
             return self._resolve_condition_list(source, node, env)
-        marker = self._arn_ref(source, node)
-        if marker:
-            return marker, False, False, ""
         result = self.resolve_value(source, node, env)
         if result.unresolved:
             return None, True, False, result.reason
@@ -1238,37 +1154,6 @@ class _Graph:
     def owner_principals(self, principal: NodeRecord) -> list[NodeRecord]:
         if principal.type != "aws_iam_group": return [principal]
         return self.group_members(principal) or [principal]
-
-    def _policy_nodes_for_principal(self, principal: NodeRecord) -> list[NodeRecord]:
-        out: list[NodeRecord] = []
-        for node in self.nodes:
-            if node.kind != "resource": continue
-            if node.type in (ROLE_POLICY_TYPES | ROLE_ATTACHMENT_TYPES | USER_GROUP_POLICY_TYPES | USER_GROUP_ATTACHMENT_TYPES):
-                if principal.id not in {o.id for o in self.direct_principals(node)}: continue
-                if node.type in (ROLE_ATTACHMENT_TYPES | USER_GROUP_ATTACHMENT_TYPES): out.extend(self.resolved_targets(node, ("policy_arn",)))
-                else: out.append(node)
-            elif node.type == "aws_iam_policy" and principal.id in {p.id for p in self.attached_policy_principals(node)}: out.append(node)
-        return _unique_nodes(out)
-
-    def policy_statements(self, node: NodeRecord) -> list[iam.Statement]:
-        return [s for _label, statements in self.instance_statement_sets(node) for s in statements]
-
-    def boundary_policy(self, principal: NodeRecord) -> NodeRecord | None:
-        if principal.type not in ("aws_iam_role", "aws_iam_user") or "permissions_boundary" not in principal.attrs: return None
-        policies = [t for t in self.resolved_targets(principal, ("permissions_boundary",)) if t.type == "aws_iam_policy"]
-        return policies[0] if len(policies) == 1 else None
-
-    def boundary_statements(self, principal: NodeRecord) -> list[iam.Statement] | None:
-        policy = self.boundary_policy(principal)
-        return self.policy_statements(policy) if policy is not None else None
-
-    def effective_state(self, principal: NodeRecord, owner: NodeRecord, actions: list[str], resource: str) -> str:
-        nodes = _unique_nodes(self._policy_nodes_for_principal(principal) + self._policy_nodes_for_principal(owner))
-        denies = [s for node in nodes for s in self.policy_statements(node) if s.effect == "Deny" or s.effect_unknown]
-        return _deny_statements_state(self, denies, actions, resource)
-
-    def principal_states(self, principal: NodeRecord, actions: list[str], resource: str) -> list[str]:
-        return [self.effective_state(principal, owner, actions, resource) for owner in self.owner_principals(principal)]
 
     def line_for_attr(self, node: NodeRecord, attr: str) -> int:
         path = Path(node.file)
@@ -1683,223 +1568,6 @@ def _exp001_why(rule: IngressRule) -> str:
     )
 
 
-def _any_state(states: Iterable[str]) -> str:
-    items = list(states); return "true" if "true" in items else "unknown" if "unknown" in items else "false"
-
-def _all_state(states: Iterable[str]) -> str:
-    items = list(states); return "unknown" if "unknown" in items else "false" if "false" in items else "true"
-
-def _bool_state(graph: _Graph, node: NodeRecord, raw: Any, default: bool) -> str:
-    if raw is None: return "true" if default else "false"
-    result = graph.resolve_value(node, raw)
-    if result.unresolved: return "unknown"
-    truths = {_choice_true(value) for value in result.values}
-    return "true" if truths == {True} else "false" if truths == {False} else "unknown"
-
-def _resolved_typed(graph: _Graph, node: NodeRecord, raw: Any, node_type: str) -> list[NodeRecord]:
-    return [] if raw is None else [t for t in graph.resolved_refs(node, raw) if t.type == node_type]
-
-def _refs_to(graph: _Graph, node: NodeRecord, attr: str, target: NodeRecord) -> bool:
-    return node.attrs.get(attr) is not None and any(t.id == target.id for t in graph.resolved_refs(node, node.attrs[attr]))
-def _any_unresolved(graph: _Graph, nodes: list[NodeRecord], attr: str) -> bool:
-    return any(n.attrs.get(attr) is not None and not graph.resolved_refs(n, n.attrs[attr]) for n in nodes)
-
-def _sink_subnets(graph: _Graph, sink: NodeRecord) -> tuple[list[NodeRecord], bool]:
-    raws: list[Any] = [sink.attrs["subnet_id"]] if sink.attrs.get("subnet_id") is not None else []
-    for name in ("network_interface", "network_interfaces"):
-        raws += [b["subnet_id"] for b in _as_dicts(sink.attrs.get(name)) if b.get("subnet_id") is not None]
-    subnets: list[NodeRecord] = []; unknown = not raws
-    for raw in raws:
-        targets = _resolved_typed(graph, sink, raw, "aws_subnet")
-        if not targets: unknown = True
-        _append_unique(subnets, targets)
-    return subnets, unknown
-
-def _eni_ids_from_sink(graph: _Graph, sink: NodeRecord) -> tuple[set[str], bool]:
-    ids, unknown = set(), False
-    for block in _as_dicts(sink.attrs.get("network_interface")):
-        raw = block.get("network_interface_id")
-        targets = [t for t in graph.resolved_refs(sink, raw) if t.type == "aws_network_interface"] if raw is not None else []
-        unknown = unknown or (raw is not None and not targets)
-        ids.update(t.id for t in targets)
-    return ids, unknown
-def _eni_ids_from_attachments(graph: _Graph, sink: NodeRecord) -> tuple[set[str], bool]:
-    ids, unknown = set(), False
-    for attach in graph.resources("aws_network_interface_attachment"):
-        raw_instance = attach.attrs.get("instance_id")
-        targets = graph.resolved_refs(attach, raw_instance) if raw_instance is not None else []
-        if raw_instance is not None and not targets: unknown = True
-        if not any(t.id == sink.id for t in targets): continue
-        raw_eni = attach.attrs.get("network_interface_id")
-        enis = [t for t in graph.resolved_refs(attach, raw_eni) if t.type == "aws_network_interface"] if raw_eni is not None else []
-        unknown = unknown or not enis
-        ids.update(t.id for t in enis)
-    return ids, unknown
-def _eip_matches_sink(graph: _Graph, node: NodeRecord, sink: NodeRecord, eni_ids: set[str]) -> tuple[bool, bool]:
-    attrs = ("instance", "network_interface") if node.type == "aws_eip" else ("instance_id", "network_interface_id")
-    matched = uncertain = False
-    for attr in attrs:
-        raw = node.attrs.get(attr)
-        if raw is None: continue
-        targets = graph.resolved_refs(node, raw)
-        if not targets: uncertain = True; continue
-        if any(t.id == sink.id or (t.type == "aws_network_interface" and t.id in eni_ids) for t in targets): matched = True
-        elif any(t.type == "aws_network_interface" for t in targets): uncertain = True
-    return matched, uncertain
-def _eip_public_state(graph: _Graph, sink: NodeRecord) -> str:
-    sink_ids, sink_unknown = _eni_ids_from_sink(graph, sink)
-    attach_ids, attach_unknown = _eni_ids_from_attachments(graph, sink)
-    eni_ids, unknown = sink_ids | attach_ids, sink_unknown or attach_unknown
-    for node in graph.nodes:
-        if node.kind != "resource" or node.type not in ("aws_eip", "aws_eip_association"): continue
-        matched, uncertain = _eip_matches_sink(graph, node, sink, eni_ids)
-        if matched: return "true"
-        unknown = unknown or uncertain
-    return "unknown" if unknown else "false"
-def _ipv6_present(attr: str, value: Any) -> bool:
-    return (isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0) if attr == "ipv6_address_count" else bool(value.strip()) if isinstance(value, str) else isinstance(value, list) and any(value)
-
-def _instance_ipv6_states(graph: _Graph, sink: NodeRecord) -> list[str]:
-    states: list[str] = []
-    for attr in ("ipv6_address_count", "ipv6_addresses"):
-        raw = sink.attrs.get(attr)
-        if raw is None: continue
-        result = graph.resolve_value(sink, raw)
-        states.append("unknown" if result.unresolved or len(result.values) != 1 else "true" if _ipv6_present(attr, result.values[0]) else "false")
-    return states
-def _subnet_ipv6_states(graph: _Graph, subnet: NodeRecord) -> list[str]:
-    return [_bool_state(graph, subnet, subnet.attrs[a], False) for a in ("assign_ipv6_address_on_creation", "ipv6_native") if subnet.attrs.get(a) is not None]
-def _ipv6_state(graph: _Graph, sink: NodeRecord, subnets: list[NodeRecord], unknown: bool) -> str:
-    states = _instance_ipv6_states(graph, sink)
-    for subnet in subnets: states.extend(_subnet_ipv6_states(graph, subnet))
-    if unknown or not subnets: states.append("unknown")
-    return _any_state(states) if states else "false"
-def _route_tables(graph: _Graph, assoc: NodeRecord) -> list[NodeRecord]:
-    raw = assoc.attrs.get("route_table_id")
-    return [] if raw is None else [t for t in graph.resolved_refs(assoc, raw) if t.type in ("aws_route_table", "aws_default_route_table")]
-
-def _explicit_route_tables(graph: _Graph, subnet: NodeRecord) -> tuple[list[NodeRecord], bool]:
-    tables: list[NodeRecord] = []; unknown = False
-    for assoc in graph.resources("aws_route_table_association"):
-        raw = assoc.attrs.get("subnet_id")
-        if raw is None: continue
-        targets = graph.resolved_refs(assoc, raw)
-        if not targets: unknown = True; continue
-        if not any(t.id == subnet.id for t in targets): continue
-        rts = _route_tables(graph, assoc)
-        if not rts: unknown = True
-        tables.extend(rts)
-    return tables, unknown
-
-def _default_route_tables(graph: _Graph, subnet: NodeRecord) -> tuple[list[NodeRecord], bool]:
-    vpcs = _resolved_typed(graph, subnet, subnet.attrs.get("vpc_id"), "aws_vpc")
-    if not vpcs: return [], True
-    tables: list[NodeRecord] = []; unknown = False
-    for vpc in vpcs:
-        mains = [a for a in graph.resources("aws_main_route_table_association") if _refs_to(graph, a, "vpc_id", vpc)]
-        if mains:
-            for assoc in mains:
-                rts = _route_tables(graph, assoc)
-                if not rts: unknown = True
-                tables.extend(rts)
-            continue
-        defaults = [t for t in graph.resources("aws_default_route_table") if _refs_to(graph, t, "vpc_id", vpc)]
-        if defaults: tables.extend(defaults); continue
-        direct = _resolved_typed(graph, vpc, vpc.attrs.get("default_route_table_id"), "aws_route_table")
-        if not direct: unknown = True
-        tables.extend(direct)
-    return tables, unknown
-
-def _effective_route_tables(graph: _Graph, subnet: NodeRecord) -> tuple[list[NodeRecord], bool]:
-    tables, unknown = _explicit_route_tables(graph, subnet)
-    assoc_unknown = _any_unresolved(graph, graph.resources("aws_route_table_association"), "subnet_id")
-    if tables or unknown: return _unique_nodes(tables), unknown or assoc_unknown
-    tables, unknown = _default_route_tables(graph, subnet)
-    main_unknown = _any_unresolved(graph, graph.resources("aws_main_route_table_association"), "vpc_id")
-    return _unique_nodes(tables), unknown or assoc_unknown or main_unknown
-
-def _parse_networks(raw_values: list[Any]) -> tuple[list[Any], bool]:
-    networks, unknown = [], False
-    for value in raw_values:
-        try: networks.append(ipaddress.ip_network(str(value).strip(), strict=False))
-        except ValueError: unknown = True
-    return networks, unknown
-def _vpc_cidr_raws(graph: _Graph, vpc: NodeRecord, ipv6: bool) -> list[Any]:
-    cidr_attr = "ipv6_cidr_block" if ipv6 else "cidr_block"
-    raws = [vpc.attrs[cidr_attr]] if vpc.attrs.get(cidr_attr) is not None else []
-    if not ipv6: return raws
-    return raws + [a.attrs["ipv6_cidr_block"] for a in graph.resources("aws_vpc_ipv6_cidr_block_association") if _refs_to(graph, a, "vpc_id", vpc) and a.attrs.get("ipv6_cidr_block") is not None]
-def _resolved_network_list(graph: _Graph, node: NodeRecord, raws: list[Any]) -> tuple[list[Any], bool]:
-    networks, unknown = [], False
-    for raw in raws:
-        result = graph.resolve_value(node, raw)
-        if result.unresolved: unknown = True; continue
-        parsed, bad = _parse_networks(list(result.values))
-        networks.extend(parsed); unknown = unknown or bad
-    return networks, unknown
-def _route_owner_tables(graph: _Graph, owner: NodeRecord) -> list[NodeRecord]:
-    if owner.type in ("aws_route_table", "aws_default_route_table"): return [owner]
-    raw = owner.attrs.get("route_table_id")
-    return [t for t in graph.resolved_refs(owner, raw) if t.type in ("aws_route_table", "aws_default_route_table")] if owner.type == "aws_route" and raw is not None else []
-def _route_vpc_networks(graph: _Graph, owner: NodeRecord, ipv6: bool) -> tuple[list[Any], bool]:
-    tables = _route_owner_tables(graph, owner)
-    if not tables: return [], True
-    networks, unknown = [], False
-    for table in tables:
-        raw = table.attrs.get("vpc_id")
-        vpcs = [t for t in graph.resolved_refs(table, raw) if t.type == "aws_vpc"] if raw is not None else []
-        if not vpcs: unknown = True; continue
-        for vpc in vpcs:
-            raws = _vpc_cidr_raws(graph, vpc, ipv6)
-            vpc_networks, vpc_unknown = _resolved_network_list(graph, vpc, raws) if raws else ([], not ipv6)
-            networks.extend(vpc_networks); unknown = unknown or vpc_unknown
-    return networks, unknown
-def _destination_state(value: Any, vpc_networks: list[Any], vpc_unknown: bool) -> str:
-    try: network = ipaddress.ip_network(str(value).strip(), strict=False)
-    except ValueError: return "unknown"
-    if any(network.version == v.version and network.subnet_of(v) for v in vpc_networks): return "false"
-    return "unknown" if vpc_unknown else "true"
-def _route_default_state(graph: _Graph, owner: NodeRecord, route: Mapping[str, Any], ipv6: bool) -> str:
-    keys = ("destination_ipv6_cidr_block", "ipv6_cidr_block") if ipv6 else ("destination_cidr_block", "cidr_block")
-    raw = next((route.get(k) for k in keys if route.get(k) is not None), None)
-    if raw is None or route.get("gateway_id") is None: return "false"
-    targets = graph.resolved_refs(owner, route["gateway_id"])
-    if not targets: return "unknown"
-    if not any(t.type == "aws_internet_gateway" for t in targets): return "false"
-    result = graph.resolve_value(owner, raw)
-    if result.unresolved: return "unknown"
-    vpc_networks, vpc_unknown = _route_vpc_networks(graph, owner, ipv6)
-    return _any_state([_destination_state(v, vpc_networks, vpc_unknown) for v in result.values])
-
-def _route_table_state(graph: _Graph, table: NodeRecord, ipv6: bool) -> str:
-    entries = [(table, r) for r in _as_dicts(table.attrs.get("route")) if isinstance(r, dict)] + [(n, n.attrs) for n in graph.resources("aws_route") if _refs_to(graph, n, "route_table_id", table)]
-    state = _any_state([_route_default_state(graph, owner, route, ipv6) for owner, route in entries])
-    if state == "true": return "true"
-    return "unknown" if _any_unresolved(graph, graph.resources("aws_route"), "route_table_id") else state
-
-def _sink_route_state(graph: _Graph, subnets: list[NodeRecord], unknown: bool, ipv6: bool) -> str:
-    states = ["unknown"] if unknown or not subnets else []
-    for subnet in subnets:
-        tables, table_unknown = _effective_route_tables(graph, subnet)
-        table_states = [_route_table_state(graph, t, ipv6) for t in tables]
-        if table_unknown or not tables: table_states.append("unknown")
-        states.append(_any_state(table_states))
-    return _any_state(states) if states else "unknown"
-
-def _instance_path_state(graph: _Graph, sink: NodeRecord) -> str:
-    subnets, unknown = _sink_subnets(graph, sink)
-    public = [_bool_state(graph, s, s.attrs.get("map_public_ip_on_launch"), False) for s in subnets]
-    if unknown or not subnets: public.append("unknown")
-    v4 = _any_state([
-        _bool_state(graph, sink, sink.attrs.get("associate_public_ip_address"), False),
-        _eip_public_state(graph, sink), _any_state(public),
-    ])
-    v6 = _ipv6_state(graph, sink, subnets, unknown)
-    return _any_state([
-        _all_state([v4, _sink_route_state(graph, subnets, unknown, False)]),
-        _all_state([v6, _sink_route_state(graph, subnets, unknown, True)]),
-    ])
-
 def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     """Emit one EXP001 per (sink, security group, port range) with every
     contributing ingress rule as its own hop."""
@@ -1912,12 +1580,8 @@ def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for sink in graph.nodes:
         if sink.kind != "resource" or not _is_sink(sink):
             continue
-        reach = "true" if sink.type != "aws_instance" else _any_state(_instance_path_state(graph, v) for _, v in graph.instance_nodes(sink))
-        if reach == "false": continue
-        sink_possible = reach == "unknown"
-        if sink_possible: graph.note_unknown(sink, "internet reachability is not proven for internet ingress; possible exposure")
         for sg in _sink_security_groups(graph, sink):
-            _emit_exp001_sg(graph, meta, out, sink, sg, by_sg.get(sg.id, []), sink_possible)
+            _emit_exp001_sg(graph, meta, out, sink, sg, by_sg.get(sg.id, []))
 
 
 def _emit_exp001_sg(
@@ -1982,7 +1646,7 @@ def _emit_exp001_group(
     addresses = [_rule_address(graph, rule) for rule in ordered_rules]
     if any(rule.source != sg.id for rule in ordered_rules):
         path.append(_hop(sg, f"security group {sg.name} allows ingress"))
-    sink_why = f"{sink.type} attaches security group {sg.id}" + (" (public route not proven)" if sink_possible else "")
+    sink_why = f"{sink.type} attaches security group {sg.id}"
     path.append(_hop(sink, sink_why))
     unique_addresses = list(dict.fromkeys(addresses))
     possible = sink_possible or any(_rule_possible(rule) for rule in ordered_rules)
@@ -2022,131 +1686,12 @@ def _principal_public_state(
     return False, False
 
 
-def _requester_matches(principals: list[tuple[str, str]], requester: list[tuple[str, str]]) -> bool:
-    if any(pair in (("*", "*"), ("AWS", "*")) for pair in principals): return True
-    if _principal_allows_public(requester): return False
-    pairs = set(principals)
-    return all(pair in pairs for pair in requester)
-
-
-def _action_covers(pattern: str, target: str) -> bool:
-    p, t = pattern.strip().lower(), target.strip().lower()
-    return p in ("*", "*:*") or p == t or (p.endswith("*") and t.startswith(p[:-1]))
-
-
-def _resource_covers(pattern: str, target: str) -> bool:
-    p, t = pattern.strip(), target.strip()
-    if p == "*": return True
-    if t == "*": return False
-    return p == t or fnmatch.fnmatchcase(t, p)
-
-
-def _deny_action_state(statement: iam.Statement, actions: list[str]) -> str:
-    if statement.actions_unknown or statement.not_actions_unknown: return "maybe"
-    if statement.actions:
-        ok = all(any(_action_covers(a, t) for a in statement.actions) for t in actions)
-        return "yes" if ok else "no"
-    if statement.not_actions:
-        if any("*" in t for t in actions): return "maybe"
-        excluded = any(_action_pattern_matches(na, t) for na in statement.not_actions for t in actions)
-        return "no" if excluded else "yes"
-    return "no"
-
-
-def _deny_resource_state(statement: iam.Statement, resource: str | None) -> str:
-    if resource is None: return "yes"
-    if statement.resources_unknown or statement.not_resources_unknown: return "maybe"
-    if statement.resources:
-        return "yes" if any(_resource_covers(r, resource) for r in statement.resources) else "no"
-    if statement.not_resources:
-        if resource == "*" or "*" in resource: return "maybe"
-        excluded = any(fnmatch.fnmatchcase(resource, nr.strip()) for nr in statement.not_resources)
-        return "no" if excluded else "yes"
-    return "no"
-
-
-def _deny_condition_state(statement: iam.Statement, trust: bool) -> str:
-    if statement.conditions_unknown: return "maybe"
-    if not statement.conditions: return "yes"
-    if trust:
-        entries = iam.normalized_conditions(statement)
-        if len(entries) != 1: return "maybe"
-        variable, operator, values = entries[0]
-        if variable == "sts:externalid" and _base_condition_operator(operator) == "stringnotequals" and iam.non_wildcard_values(values): return "yes"
-    return "maybe"
-
-
-def _allow_resource_state(statement: iam.Statement, resource: str) -> str:
-    if statement.resources_unknown or statement.not_resources_unknown: return "maybe"
-    if statement.resources:
-        ok = any(r.strip() == "*" for r in statement.resources) if resource == "*" else any(_resource_covers(r, resource) for r in statement.resources)
-        return "yes" if ok else "no"
-    if statement.not_resources:
-        if resource == "*": return "no"
-        return "no" if any(fnmatch.fnmatchcase(resource, nr.strip()) for nr in statement.not_resources) else "yes"
-    return "no"
-
-
-def _allow_conditions_state(statement: iam.Statement) -> str:
-    if statement.conditions_unknown: return "maybe"
-    return "maybe" if statement.conditions else "yes"
-
-
 def _risky_actions(statement: iam.Statement) -> list[str]:
     if statement.actions_unknown or statement.not_actions or statement.not_actions_unknown: return ["*"]
     if statement.actions:
         wild = [a for a in statement.actions if _is_wildcard_action(a)]
         return wild or list(statement.actions)
     return ["*"]
-
-
-def _principal_arn_entry_state(graph: _Graph, operator: str, values: list[str]) -> str:
-    op = operator.strip().lower()
-    base = _base_condition_operator(op)
-    if base not in ("stringequals", "arnequals", "arnlike") or op != base: return "maybe"
-    return "safe" if values and all(graph._same_account_arn(v) for v in values) else "no"
-
-
-def _principal_arn_state(graph: _Graph, statement: iam.Statement) -> str:
-    state = "none"
-    for variable, operator, values in iam.normalized_conditions(statement):
-        if variable != "aws:principalarn": continue
-        entry = _principal_arn_entry_state(graph, operator, values)
-        if entry == "safe": return "safe"
-        if entry == "maybe" or state == "none": state = entry
-    return "maybe" if statement.conditions_unknown and state != "no" else state
-
-
-def _boundary_action_state(statement: iam.Statement, patterns: list[str]) -> str:
-    if statement.actions_unknown or statement.not_actions_unknown: return "maybe"
-    if not statement.actions: return "maybe" if statement.not_actions else "no"
-    for pattern in patterns:
-        for allowed in statement.actions:
-            if _action_covers(allowed, pattern) or (_action_covers(pattern, allowed) and _is_wildcard_action(allowed)): return "yes"
-    return "no"
-
-
-def _boundary_allow_state(statement: iam.Statement, patterns: list[str], resource: str) -> str:
-    if statement.effect == "Deny": return "no"
-    if statement.effect != "Allow" and not statement.effect_unknown: return "no"
-    states = [_allow_conditions_state(statement), _boundary_action_state(statement, patterns), _allow_resource_state(statement, resource)]
-    if "no" in states: return "no"
-    return "maybe" if "maybe" in states or statement.effect_unknown or statement.possible else "yes"
-
-
-def _boundary_state(statements: list[iam.Statement], patterns: list[str], resource: str) -> str:
-    allows = [_boundary_allow_state(s, patterns, resource) for s in statements if s.effect != "Deny"]
-    if "yes" in allows: return "yes"
-    return "maybe" if "maybe" in allows else "no"
-
-
-def _deny_statements_state(graph: _Graph, statements: list[iam.Statement], actions: list[str], resource: str) -> str:
-    possible = False
-    for statement in statements:
-        confirmed, maybe = graph.deny_covers(statement, None, actions, resource)
-        if confirmed: return "no"
-        possible = possible or maybe
-    return "maybe" if possible else "yes"
 
 
 def _statement_may_allow(statement: iam.Statement) -> bool:
@@ -2171,133 +1716,36 @@ def _has_service_principal(statement: iam.Statement) -> bool:
     return any(str(ptype).strip().lower() == "service" for ptype, _ in statement.principals)
 
 
-def _concrete_account_value(value: str) -> bool:
-    return bool(ACCOUNT_ID_RE.match(value.strip()))
-
-
-def _concrete_arn_account_value(value: str) -> bool:
-    return ACCOUNT_SEGMENT_RE.match(value.strip()) is not None
-
-
-def _base_condition_operator(operator: str) -> str:
-    op = operator.strip().lower()
-    if op.startswith(("foranyvalue:", "forallvalues:")):
-        op = op.split(":", 1)[1]
-    return op[:-len("ifexists")] if op.endswith("ifexists") else op
-
-
-CONCRETE_SCOPE_OPERATORS = frozenset(
-    {"stringequals", "stringlike", "arnequals", "arnlike"}
-)
-
-
-def _scope_condition_matches(
-    operator: str, values: list[str], checker: Callable[[str], bool]
-) -> bool:
-    base = _base_condition_operator(operator)
-    return (
-        base in CONCRETE_SCOPE_OPERATORS
-        and iam.non_wildcard_values(values)
-        and all(
-            value == IN_STACK_SCOPE_MARK or checker(value)
-            for value in values
-        )
-    )
-
-
-def _concrete_source_scope(statement: iam.Statement) -> tuple[bool, bool]:
-    if statement.conditions_unknown:
-        return False, False
-    checkers = {
-        "aws:sourceaccount": _concrete_account_value,
-        "aws:sourcearn": _concrete_arn_account_value,
-    }
-    concrete = possible = False
-    for variable, operator, values in iam.normalized_conditions(statement):
-        if variable not in checkers:
-            continue
-        if not _scope_condition_matches(operator, values, checkers[variable]):
-            continue
-        if operator.strip().lower() == _base_condition_operator(operator):
-            concrete = True
-        else:
-            possible = True
-    return concrete, possible and not concrete
-
-
-def _service_principal_exposure(statement: iam.Statement) -> tuple[bool, bool]:
-    if not _has_service_principal(statement):
-        return False, False
-    concrete, uncertain = _concrete_source_scope(statement)
-    if concrete:
-        return False, False
-    if uncertain or statement.conditions_unknown:
-        return True, True
-    for variable, _operator, _values in iam.restricting_conditions(statement):
-        if variable not in ("aws:sourcearn", "aws:sourceaccount"):
-            return False, False
-    return True, False
+def _condition_evidence(statement: iam.Statement) -> str:
+    entries = iam.normalized_conditions(statement)
+    if not entries:
+        return ""
+    parts = [
+        f"{variable} {operator} {', '.join(values)}"
+        for variable, operator, values in entries
+    ]
+    return " (conditions: " + "; ".join(parts) + ")"
 
 
 def _exp002_match(statement: iam.Statement) -> bool:
     if not _statement_may_allow(statement):
         return False
-    if _service_principal_exposure(statement)[0]:
-        return True
-    if [
-        entry for entry in iam.restricting_conditions(statement)
-        if entry[0] != "aws:principalarn"
-    ]:
-        return False
     confirmed_public, possible_public = _principal_public_state(statement)
-    return bool(confirmed_public or possible_public)
-
-
-def _lambda_scoped(graph: _Graph, node: NodeRecord) -> tuple[bool, bool]:
-    uncertain = False
-    for attr, checker in (
-        ("source_account", _concrete_account_value),
-        ("source_arn", _concrete_arn_account_value),
-    ):
-        if attr not in node.attrs:
-            continue
-        if graph.in_stack_scope_ref(node, node.attrs[attr], attr):
-            return True, False
-        result = graph.resolve_value(node, node.attrs[attr])
-        if result.unresolved:
-            uncertain = True
-            continue
-        strings = [str(item) for item in result.values]
-        if strings and all(checker(item) for item in strings):
-            return True, False
-    return False, uncertain
-
-
-def _lambda_permission_state(
-    graph: _Graph, node: NodeRecord, statement: iam.Statement
-) -> tuple[bool, bool]:
-    if not _statement_may_allow(statement):
-        return False, False
-    confirmed_public, possible_public = _principal_public_state(statement)
-    if confirmed_public:
-        return True, possible_public
-    if not _has_service_principal(statement):
-        return False, bool(possible_public or statement.principals_unknown)
-    scoped, uncertain = _lambda_scoped(graph, node)
-    if scoped:
-        return False, False
-    return True, bool(uncertain or statement.principals_unknown)
+    return bool(
+        confirmed_public
+        or possible_public
+        or _has_service_principal(statement)
+    )
 
 
 def _rule_exp002_lambda(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for node in graph.resources("aws_lambda_permission"):
         for statement in graph.statements(node.id):
-            public, possible_public = _lambda_permission_state(graph, node, statement)
-            if not public:
+            if not _exp002_match(statement):
                 continue
-            why = _statement_why(statement, "Lambda permission allows public invocation")
-            path = [Hop(node.id, statement.file, statement.line, why)]
-            possible = bool(statement.possible or statement.effect_unknown or possible_public)
+            why = "Lambda permission allows public invocation" + _condition_evidence(statement)
+            path = [Hop(node.id, statement.file, statement.line, _statement_why(statement, why))]
+            possible = bool(statement.possible or statement.effect_unknown)
             out.append(_finding(meta, node.id, path, possible=possible))
 
 
@@ -2319,49 +1767,6 @@ def _allow_resources(statement: iam.Statement) -> list[str]:
     return list(statement.resources) or ["*"]
 
 
-def _exp002_deny_state(
-    graph: _Graph, statements: list[iam.Statement],
-    allow: iam.Statement,
-) -> str:
-    requester = (
-        [("*", "*")] if _principal_allows_public(allow.principals)
-        else allow.principals
-    )
-    actions = _allow_actions(allow)
-    resources = _allow_resources(allow)
-    possible = False
-    for deny in statements:
-        if deny is allow or not (
-            deny.effect == "Deny" or deny.effect_unknown
-        ):
-            continue
-        checks = [
-            graph.deny_covers(deny, requester, actions, resource)
-            for resource in resources
-        ]
-        if all(confirmed for confirmed, _maybe in checks):
-            return "covered"
-        possible = possible or any(
-            confirmed or maybe for confirmed, maybe in checks
-        )
-    return "maybe" if possible else "none"
-
-
-def _exp002_statement_state(
-    graph: _Graph, statements: list[iam.Statement],
-    statement: iam.Statement,
-) -> tuple[bool, bool]:
-    arn_state = "none"
-    if _principal_allows_public(statement.principals):
-        arn_state = _principal_arn_state(graph, statement)
-        if arn_state == "safe":
-            return False, False
-    guard = _exp002_deny_state(graph, statements, statement)
-    if guard == "covered":
-        return False, False
-    return True, arn_state == "maybe" or guard == "maybe"
-
-
 def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     _rule_exp002_lambda(graph, meta, out)
     for node in graph.nodes:
@@ -2369,29 +1774,22 @@ def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             continue
         for label, statements in graph.instance_statement_sets(node):
             for statement in statements:
-                _emit_exp002(graph, meta, out, node, statements, statement, label)
+                _emit_exp002(graph, meta, out, node, statement, label)
 
 
 def _emit_exp002(
     graph: _Graph, meta: RuleMeta, out: list[Finding], node: NodeRecord,
-    statements: list[iam.Statement], statement: iam.Statement, label: str,
+    statement: iam.Statement, label: str,
 ) -> None:
     if not _exp002_match(statement):
         return
-    emit, guard_possible = _exp002_statement_state(
-        graph, statements, statement
-    )
-    if not emit:
-        return
     _, possible_public = _principal_public_state(statement)
-    service, service_possible = _service_principal_exposure(statement)
     targets = _rule_targets(graph, statement)
-    why = (
-        "Allow to Service principal without concrete "
-        "aws:SourceArn/aws:SourceAccount scoping"
-        if service and not _principal_allows_public(statement.principals)
-        else "Allow with public Principal and no Condition"
-    )
+    if _principal_allows_public(statement.principals):
+        why = "Allow with public Principal"
+    else:
+        why = "Allow to Service principal without concrete aws:SourceArn/aws:SourceAccount scoping"
+    why += _condition_evidence(statement)
     path = [
         Hop(
             node.id, statement.file, statement.line,
@@ -2405,20 +1803,21 @@ def _emit_exp002(
     anchor = targets[0].id if targets else node.id
     if label:
         anchor = _instance_address(anchor, label)
-    possible = any((
-        statement.possible, statement.effect_unknown, possible_public,
-        service_possible, guard_possible,
-    ))
+    possible = bool(
+        statement.possible
+        or statement.effect_unknown
+        or possible_public
+    )
     out.append(_finding(meta, anchor, path, possible=possible))
 
 
-def _trust_condition_safe(statement: iam.Statement) -> bool:
+def _has_concrete_trust_condition(statement: iam.Statement) -> bool:
     if statement.conditions_unknown:
         return False
     for variable, operator, values in iam.normalized_conditions(statement):
         if variable not in ("sts:externalid", "aws:principalorgid"):
             continue
-        if operator.lower() != "stringequals":
+        if operator.strip().lower() != "stringequals":
             continue
         if iam.non_wildcard_values(values):
             return True
@@ -2489,29 +1888,10 @@ def _trust_allows_assume(statement: iam.Statement) -> tuple[bool, bool]:
     )
 
 
-def _role_perm_effective(graph: _Graph, role: NodeRecord, perm: iam.Statement) -> bool:
-    boundary = graph.boundary_statements(role)
-    if boundary is None:
-        return True
-    actions = _allow_actions(perm)
-    denies = [
-        statement for statement in boundary
-        if statement.effect == "Deny" or statement.effect_unknown
-    ]
-    for resource in _allow_resources(perm):
-        allowed = _boundary_state(boundary, actions, resource)
-        denied = _deny_statements_state(graph, denies, actions, resource)
-        if allowed != "no" and denied != "no":
-            return True
-    return False
-
-
 def _role_permission_hops(graph: _Graph, role: NodeRecord) -> list[Hop]:
     hops: list[Hop] = []
     for policy_node in graph.role_policy_nodes(role):
         for perm in graph.statements(policy_node.id):
-            if not _role_perm_effective(graph, role, perm):
-                continue
             actions = ",".join(perm.actions)
             resources = ",".join(perm.resources)
             hops.append(
@@ -2528,51 +1908,30 @@ def _role_permission_hops(graph: _Graph, role: NodeRecord) -> list[Hop]:
     return hops
 
 
-def _exp003_deny_state(
-    graph: _Graph, statements: list[iam.Statement], allow: iam.Statement
-) -> str:
-    requester = allow.principals or [("AWS", "*")]
-    possible = False
-    for deny in statements:
-        if deny is allow or not (
-            deny.effect == "Deny" or deny.effect_unknown
-        ):
-            continue
-        confirmed, maybe = graph.deny_covers(
-            deny, requester, ["sts:AssumeRole"], None
-        )
-        if confirmed:
-            return "covered"
-        possible = possible or maybe
-    return "maybe" if possible else "none"
-
-
 def _rule_exp003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for role in graph.resources("aws_iam_role"):
         for label, statements in graph.instance_statement_sets(role):
             for statement in statements:
-                _emit_exp003(graph, meta, out, role, statements, statement, label)
+                _emit_exp003(graph, meta, out, role, statement, label)
 
 
 def _emit_exp003(
     graph: _Graph, meta: RuleMeta, out: list[Finding], role: NodeRecord,
-    statements: list[iam.Statement], statement: iam.Statement, label: str,
+    statement: iam.Statement, label: str,
 ) -> None:
     allows, allows_possible = _trust_allows_assume(statement)
-    if not allows or _trust_condition_safe(statement):
+    if not allows or _has_concrete_trust_condition(statement):
         return
     foreign, foreign_possible = _foreign_principals(graph, statement)
     if not foreign:
-        return
-    guard = _exp003_deny_state(graph, statements, statement)
-    if guard == "covered":
         return
     path = [
         Hop(
             role.id, statement.file, statement.line,
             _statement_why(
                 statement,
-                f"trust policy allows AssumeRole from {', '.join(foreign)}",
+                f"trust policy allows AssumeRole from {', '.join(foreign)}"
+                + _condition_evidence(statement),
             ),
         ),
         _hop(role, f"role {role.name} trusts a foreign account"),
@@ -2584,7 +1943,6 @@ def _emit_exp003(
             meta, anchor, path,
             possible=bool(
                 allows_possible or foreign_possible or statement.possible
-                or guard == "maybe"
             ),
         )
     )
@@ -2599,8 +1957,6 @@ def _rule_exp006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             confirmed_public, possible_public = _principal_public_state(statement)
             if not confirmed_public and not possible_public:
                 continue
-            if iam.restricting_conditions(statement):
-                continue
             path = [
                 Hop(
                     role.id,
@@ -2608,7 +1964,8 @@ def _rule_exp006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                     statement.line,
                     _statement_why(
                         statement,
-                        "trust policy allows AssumeRole from any AWS principal",
+                        "trust policy allows AssumeRole from any AWS principal"
+                        + _condition_evidence(statement),
                     ),
                 ),
                 _hop(role, f"role {role.name} is assumable by any AWS principal"),
@@ -2771,34 +2128,15 @@ def _principal_hop(principal: NodeRecord) -> Hop:
     return _hop(principal, why)
 
 
-def _principal_effective_state(
-    graph: _Graph, principal: NodeRecord,
-    actions: list[str], resource: str,
-) -> str:
-    states = graph.principal_states(principal, actions, resource)
-    if "yes" in states:
-        return "yes"
-    return "maybe" if "maybe" in states else "no"
-
-
-def _owner_boundary_policy(graph: _Graph, owner: NodeRecord, actions: list[str], resource: str) -> NodeRecord | None:
-    policy = graph.boundary_policy(owner)
-    if policy is None: return None
-    statements = graph.policy_statements(policy)
-    denies = [s for s in statements if s.effect == "Deny" or s.effect_unknown]
-    if _boundary_state(statements, actions, resource) != "no" and _deny_statements_state(graph, denies, actions, resource) != "no":
-        return None
-    return policy
-def _boundary_limit_hops(graph: _Graph, principals: list[NodeRecord], actions: list[str], resource: str) -> list[Hop]:
+def _boundary_limit_hops(graph: _Graph, principals: list[NodeRecord]) -> list[Hop]:
     if not principals: return []
     policies: dict[str, NodeRecord] = {}
     for principal in principals:
-        owners = graph.owner_principals(principal)
-        if not owners: return []
-        for owner in owners:
-            policy = _owner_boundary_policy(graph, owner, actions, resource)
-            if policy is None: return []
-            policies[policy.id] = policy
+        for owner in graph.owner_principals(principal):
+            if "permissions_boundary" not in owner.attrs: return []
+            targets = [t for t in graph.resolved_targets(owner, ("permissions_boundary",)) if t.type == "aws_iam_policy"]
+            if len(targets) != 1: return []
+            policies[targets[0].id] = targets[0]
     return [Hop(p.id, p.file, p.start_line, f"effective access limited by permissions boundary {p.id}") for p in policies.values()]
 
 
@@ -2840,12 +2178,8 @@ def _emit_exp004_statement(
         anchor = _instance_address(node.id, label) if label else node.id
         out.append(_finding(meta, anchor, [first], possible=possible))
         return
-    actions = _risky_actions(statement)
-    boundary_hops = _boundary_limit_hops(graph, principals, actions, "*")
+    boundary_hops = _boundary_limit_hops(graph, principals)
     for principal in principals:
-        state = _principal_effective_state(graph, principal, actions, "*")
-        if state == "no":
-            continue
         path = [first, _principal_hop(principal)]
         if principal.type == "aws_iam_role":
             path.extend(
@@ -2856,12 +2190,7 @@ def _emit_exp004_statement(
         anchor = _exp004_anchor(node, principal)
         if label:
             anchor = _instance_address(anchor, label)
-        out.append(
-            _finding(
-                meta, anchor, path,
-                possible=possible or state == "maybe",
-            )
-        )
+        out.append(_finding(meta, anchor, path, possible=possible))
 
 
 def _rule_exp005(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -2874,20 +2203,6 @@ def _rule_exp005(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                 _emit_exp005(
                     graph, meta, out, node, principals, statement, label
                 )
-
-
-def _exp005_effective(
-    graph: _Graph, principals: list[NodeRecord], possible: bool
-) -> tuple[bool, bool]:
-    if not principals:
-        return possible, True
-    states = [
-        _principal_effective_state(graph, principal, ["iam:PassRole"], "*")
-        for principal in principals
-    ]
-    if "yes" not in states and "maybe" not in states:
-        return possible, False
-    return possible or "maybe" in states, True
 
 
 def _emit_exp005(
@@ -2904,15 +2219,12 @@ def _emit_exp005(
     possible = bool(
         statement.possible or statement.effect_unknown or action_possible
     )
-    possible, emit = _exp005_effective(graph, principals, possible)
-    if not emit:
-        return
     hop = Hop(
         node.id, statement.file, statement.line,
         _statement_why(statement, "Allow iam:PassRole on Resource '*'"),
     )
     path = [hop]
-    path.extend(_boundary_limit_hops(graph, principals, ["iam:PassRole"], "*"))
+    path.extend(_boundary_limit_hops(graph, principals))
     anchor = _instance_address(node.id, label) if label else node.id
     out.append(_finding(meta, anchor, path, possible=possible))
 
@@ -3190,25 +2502,31 @@ def _imds_status(graph: _Graph, node: NodeRecord) -> tuple[bool, bool]:
     options = _as_dicts(node.attrs.get("metadata_options"))
     if not options: return False, False
     states = [_imds_option_state(graph, node, o) for o in options]
-    if all(e == "disabled" for e, _, _ in states) or all(r for _, r, _ in states): return True, False
+    if all(r for _, r, _ in states): return True, False
     return False, any(e == "unknown" or u for e, _, u in states)
 
 def _template_imds_states(graph: _Graph, node: NodeRecord) -> tuple[bool, bool]:
     states: list[tuple[bool, bool]] = []
+    unresolved = False
     for block in _as_dicts(node.attrs.get("launch_template")):
         for attr in ("id", "name"):
             raw = block.get(attr)
             if raw is None: continue
-            for t in graph.resolved_refs(node, raw):
-                if t.type == "aws_launch_template":
-                    states += [_imds_status(graph, v) for _, v in graph.instance_nodes(t)]
-    return (True, False) if any(s for s, _ in states) else (False, any(u for _, u in states))
+            targets = [t for t in graph.resolved_refs(node, raw) if t.type == "aws_launch_template"]
+            if not targets: unresolved = True
+            for t in targets:
+                variants = graph.instance_nodes(t)
+                if not variants: unresolved = True
+                states += [_imds_status(graph, v) for _, v in variants]
+    if not states:
+        return False, unresolved
+    return all(s for s, _ in states), unresolved or any(u for _, u in states)
 
 def _instance_imds_status(graph: _Graph, node: NodeRecord, variant: NodeRecord) -> tuple[bool, bool]:
     safe, uncertain = _imds_status(graph, variant)
     if safe or _as_dicts(variant.attrs.get("metadata_options")): return safe, uncertain
     safe, template_uncertain = _template_imds_states(graph, variant)
-    return (True, False) if safe else (False, uncertain or template_uncertain)
+    return (True, False) if safe and not template_uncertain else (False, uncertain or template_uncertain)
 
 def _hrd004_node_state(graph: _Graph, node: NodeRecord) -> tuple[bool, bool]:
     confirmed = possible = False
@@ -3436,8 +2754,6 @@ def _kms_action_matches(statement: iam.Statement) -> bool:
 def _hrd008_matches(statement: iam.Statement) -> bool:
     if not _statement_may_allow(statement):
         return False
-    if restricting_conditions(statement):
-        return False
     if not _kms_action_matches(statement):
         return False
     confirmed, possible = _principal_public_state(statement)
@@ -3464,7 +2780,8 @@ def _rule_hrd008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                             statement.line,
                             _statement_why(
                                 statement,
-                                "KMS key policy grants kms action to principal *",
+                                "KMS key policy grants kms action to principal *"
+                                + _condition_evidence(statement),
                             ),
                         )
                     ],
@@ -3697,6 +3014,23 @@ def _mark_uncertain_repeats(graph: _Graph, findings: list[Finding]) -> None:
         if finding.anchor in uncertain or any(h.node in uncertain for h in finding.path):
             finding.confidence = "possible"
 
+def _apply_verdicts(graph: _Graph, findings: list[Finding]) -> None:
+    for finding in findings:
+        mitigation = verdict.mitigate(graph, finding)
+        if mitigation is not None:
+            finding.status = "mitigated"
+            finding.mitigation = mitigation
+
+
+def _filter_min_severity(
+    findings: list[Finding], min_severity: str | None
+) -> list[Finding]:
+    if min_severity is None:
+        return findings
+    threshold = SEVERITY_RANK[min_severity]
+    return [f for f in findings if SEVERITY_RANK[f.severity] >= threshold]
+
+
 def evaluate(
     conn: sqlite3.Connection,
     spec_path: str | Path | None = None,
@@ -3722,11 +3056,8 @@ def evaluate(
             continue
         rule(graph, meta, findings)
     _mark_uncertain_repeats(graph, findings)
-    if min_severity is not None:
-        threshold = SEVERITY_RANK[min_severity]
-        findings = [
-            f for f in findings if SEVERITY_RANK[f.severity] >= threshold
-        ]
+    _apply_verdicts(graph, findings)
+    findings = _filter_min_severity(findings, min_severity)
     findings = _annotate_sources(graph, findings)
     findings.sort(
         key=lambda f: (
@@ -3873,14 +3204,23 @@ def _render_group(causes: list[Hop], members: list[Finding]) -> list[str]:
 
 def render_markdown(result: ExposureResult) -> str:
     lines = ["# Exposure", ""]
-    if not result.findings:
+    active = result.active_findings()
+    mitigated = result.mitigated_findings()
+    if not active:
         lines.extend(["No findings.", ""])
+    if mitigated:
+        lines.extend(
+            [
+                f"{len(mitigated)} mitigated finding(s) hidden; see --format json",
+                "",
+            ]
+        )
     groups: dict[tuple[Any, ...], list[Finding]] = {}
-    for finding in result.findings:
+    for finding in active:
         groups.setdefault(_finding_group_key(finding), []).append(finding)
     if groups:
         lines.extend(["## Rules", ""])
-        lines.extend(_render_legends(result.findings))
+        lines.extend(_render_legends(active))
         lines.append("")
         for causes, members in _merge_groups(groups):
             lines.extend(_render_group(causes, members))
@@ -3952,7 +3292,7 @@ def _sarif_result(finding: Finding) -> dict[str, Any] | None:
         }
         for index, hop in enumerate(finding.path[1:])
     ]
-    return {
+    payload: dict[str, Any] = {
         "ruleId": finding.rule_id,
         "level": _sarif_level(finding.severity),
         "message": {"text": finding.title},
@@ -3962,8 +3302,19 @@ def _sarif_result(finding: Finding) -> dict[str, Any] | None:
             "anchor": finding.anchor,
             "severity": finding.severity,
             "confidence": finding.confidence,
+            "status": finding.status,
         },
     }
+    if finding.status == "mitigated":
+        justification = (
+            finding.mitigation.why
+            if finding.mitigation is not None
+            else finding.title
+        )
+        payload["suppressions"] = [
+            {"kind": "inSource", "justification": justification}
+        ]
+    return payload
 
 
 def render_sarif(result: ExposureResult) -> str:
@@ -4008,5 +3359,6 @@ def has_finding_at_or_above(result: ExposureResult, fail_on: str) -> bool:
         return False
     threshold = SEVERITY_RANK[fail_on]
     return any(
-        SEVERITY_RANK[finding.severity] >= threshold for finding in result.findings
+        SEVERITY_RANK[finding.severity] >= threshold
+        for finding in result.active_findings()
     )

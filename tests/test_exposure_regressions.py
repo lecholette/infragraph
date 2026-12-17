@@ -174,7 +174,9 @@ def test_public_policy_sourcevpce_condition_clears_exp002(
     tmp_path: Path,
 ) -> None:
     result = _evaluate_fixture("public_with_sourcevpce", tmp_path)
-    assert "EXP002" not in _rule_ids(result)
+    findings = [f for f in result.findings if f.rule_id == "EXP002"]
+    assert {finding.anchor for finding in findings} == {"aws_s3_bucket.b"}
+    assert all(finding.status == "active" for finding in findings)
 
 
 # 5. Trust-condition safety

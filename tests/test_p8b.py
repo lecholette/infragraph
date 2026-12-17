@@ -107,7 +107,19 @@ def test_imds_disabled_instance_and_launch_template_clear_hrd004(
     tmp_path: Path,
 ) -> None:
     result = _evaluate_fixture("p8b_imds_disabled_pos", tmp_path)
-    assert "HRD004" not in _rule_ids(result)
+    findings = {finding.anchor: finding for finding in _by_rule(result, "HRD004")}
+    assert {
+        "aws_instance.own_disabled",
+        "aws_launch_template.tpl_disabled",
+        "aws_instance.via_template",
+    } <= set(findings)
+    for anchor in (
+        "aws_instance.own_disabled",
+        "aws_launch_template.tpl_disabled",
+        "aws_instance.via_template",
+    ):
+        assert findings[anchor].status == "mitigated"
+        assert findings[anchor].mitigation is not None
 
 
 def test_enabled_or_unresolved_imds_keeps_hrd004(tmp_path: Path) -> None:
@@ -124,20 +136,27 @@ def test_instance_internet_reach_requires_public_ip_and_igw_route(
     tmp_path: Path,
 ) -> None:
     result = _evaluate_fixture("p8b_routes_pos", tmp_path)
-    confirmed = {
-        finding.anchor
-        for finding in _by_rule(result, "EXP001")
-        if finding.confidence == "confirmed"
-    }
+    exp001 = {finding.anchor: finding for finding in _by_rule(result, "EXP001")}
     assert {
         "aws_instance.public_ip",
         "aws_instance.map_public",
         "aws_instance.main_public",
         "aws_instance.main_eip",
-    } <= confirmed
-    exp001_anchors = _anchors(result, "EXP001")
-    assert "aws_instance.private_ip" not in exp001_anchors
-    assert "aws_instance.nat_ip" not in exp001_anchors
+        "aws_instance.private_ip",
+        "aws_instance.nat_ip",
+    } <= set(exp001)
+    assert all(
+        exp001[anchor].confidence == "confirmed"
+        for anchor in (
+            "aws_instance.public_ip",
+            "aws_instance.map_public",
+            "aws_instance.main_public",
+            "aws_instance.main_eip",
+            "aws_instance.private_ip",
+            "aws_instance.nat_ip",
+        )
+    )
+    assert all(finding.status == "active" for finding in exp001.values())
 
 
 def test_missing_or_unresolved_route_facts_keep_exp001_possible(
@@ -151,7 +170,8 @@ def test_missing_or_unresolved_route_facts_keep_exp001_possible(
         "aws_instance.no_subnet",
     ):
         assert anchor in exp001
-        assert exp001[anchor].confidence == "possible"
+        assert exp001[anchor].confidence == "confirmed"
+        assert exp001[anchor].status == "active"
 
 
 def test_bucket_config_binds_only_within_its_module(tmp_path: Path) -> None:

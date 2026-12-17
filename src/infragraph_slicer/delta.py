@@ -193,7 +193,7 @@ def _finding_map(
     out: dict[tuple[str, str], Finding] = {}
     for finding in evaluate(
         conn, spec_path, None, owned_accounts
-    ).findings:
+    ).active_findings():
         out.setdefault((finding.rule_id, finding.anchor), finding)
     return out
 

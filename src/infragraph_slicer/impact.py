@@ -161,7 +161,7 @@ def _security_findings(
 ) -> list[dict[str, Any]]:
     result = evaluate(conn, spec_path, None, owned_accounts)
     out: list[dict[str, Any]] = []
-    for finding in result.findings:
+    for finding in result.active_findings():
         path_ids = {hop.node for hop in finding.path}
         if finding.anchor in involved or path_ids & involved:
             out.append(finding.to_dict())

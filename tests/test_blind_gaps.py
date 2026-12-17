@@ -129,10 +129,17 @@ def test_e_weak_tls_policies_instances_and_modules(tmp_path: Path) -> None:
 def test_f_kms_public_principal_any_kms_action(tmp_path: Path) -> None:
     result = _evaluate("f_kms", tmp_path)
     hrd008_anchors = {f.anchor for f in _by_rule(result, "HRD008")}
-    assert hrd008_anchors == {"aws_kms_key.public"}
+    assert hrd008_anchors == {
+        "aws_kms_key.public",
+        "aws_kms_key.restricted",
+    }
     exp002_anchors = {f.anchor for f in _by_rule(result, "EXP002")}
-    assert "aws_kms_key.public" in exp002_anchors
-    assert "aws_kms_key.restricted" not in exp002_anchors
+    assert exp002_anchors == {
+        "aws_kms_key.public",
+        "aws_kms_key.restricted",
+    }
+    for finding in _by_rule(result, "HRD008") + _by_rule(result, "EXP002"):
+        assert finding.status == "active"
 
 
 def test_g_iam_interpolation_and_policy_attachment(tmp_path: Path) -> None:

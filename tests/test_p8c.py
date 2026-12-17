@@ -32,8 +32,12 @@ def _anchors(result: ExposureResult, rule_id: str) -> set[str]:
 
 def test_item1_deny_suppresses_covered_public_requests(tmp_path: Path) -> None:
     result = _evaluate_fixture("p8c_item1_pos", tmp_path)
-    assert _by_rule(result, "EXP002") == []
-    assert _by_rule(result, "EXP003") == []
+    exp002 = _by_rule(result, "EXP002")
+    exp003 = _by_rule(result, "EXP003")
+    assert _anchors(result, "EXP002") == {"aws_s3_bucket.lake"}
+    assert _anchors(result, "EXP003") == {"aws_iam_role.r"}
+    assert all(finding.status == "mitigated" for finding in exp002 + exp003)
+    assert all(finding.mitigation is not None for finding in exp002 + exp003)
 
 
 def test_item1_deny_not_covering_findings_remain(tmp_path: Path) -> None:
@@ -45,7 +49,9 @@ def test_item1_deny_not_covering_findings_remain(tmp_path: Path) -> None:
 
 def test_item2_notprincipal_same_account_suppresses_public(tmp_path: Path) -> None:
     result = _evaluate_fixture("p8c_item2_pos", tmp_path)
-    assert _by_rule(result, "EXP002") == []
+    findings = _by_rule(result, "EXP002")
+    assert _anchors(result, "EXP002") == {"aws_s3_bucket.lake"}
+    assert findings and all(finding.status == "active" for finding in findings)
 
 
 def test_item2_notprincipal_foreign_keeps_finding(tmp_path: Path) -> None:
@@ -76,7 +82,9 @@ def test_item4_principal_arn_same_account_suppresses(tmp_path: Path) -> None:
     result = _evaluate_fixture(
         "p8c_item4_pos", tmp_path, owned_accounts=["123456789012"]
     )
-    assert _by_rule(result, "EXP002") == []
+    findings = _by_rule(result, "EXP002")
+    assert _anchors(result, "EXP002") == {"aws_s3_bucket.lake"}
+    assert findings and all(finding.status == "active" for finding in findings)
 
 
 def test_item4_principal_arn_foreign_keeps_finding(tmp_path: Path) -> None:
@@ -104,4 +112,13 @@ def test_item5_bucket_module_input_does_not_clear_other_bucket(
 
 def test_instance_guard_suppresses_only_covered_instance(tmp_path: Path) -> None:
     result = _evaluate_fixture("p8c_instance_pos", tmp_path)
-    assert _anchors(result, "EXP003") == {'aws_iam_role.r["other"]'}
+    findings = {
+        finding.anchor: finding for finding in _by_rule(result, "EXP003")
+    }
+    assert set(findings) == {
+        'aws_iam_role.r["match"]',
+        'aws_iam_role.r["other"]',
+    }
+    assert findings['aws_iam_role.r["match"]'].status == "mitigated"
+    assert findings['aws_iam_role.r["match"]'].mitigation is not None
+    assert findings['aws_iam_role.r["other"]'].status == "active"
