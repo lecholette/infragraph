@@ -1343,10 +1343,23 @@ def _safe_scalar(value: Any) -> Any:
     return _unresolved_text("not a scalar value")
 
 
-def _meta_value(ev: "Evaluator", tracer: tg_provenance.Tracer, fc: FileCtx, env: dict[str, Any], raw: Any, line: int, path: tuple[str, ...], derive: dict[str, Any], slot: str, select: str | None = None) -> Any:
+def _location_record(origin: Origin, trace: tg_provenance.Trace) -> dict[str, Any]:
+    """Where a metadata value was written: locations only (file, line and the contributing literals), never values."""
+    rec: dict[str, Any] = {"file": origin.fc.rel, "line": origin.line, "sources": trace.sources[: tg_provenance.MAX_SOURCES]}
+    if trace.unresolved:
+        rec["unresolved"] = trace.unresolved
+    return rec
+
+
+def _meta_value(ev: "Evaluator", tracer: tg_provenance.Tracer, fc: FileCtx, env: dict[str, Any], raw: Any, line: int, path: tuple[str, ...], derive: dict[str, Any], slot: str, select: str | None = None, where: dict[str, Any] | None = None) -> Any:
     """One metadata value, evaluated and scrubbed of credentials. What it was derived from goes to `derive[slot]`
-    for the sensitivity closure to judge; whether it is secret is not decided here."""
-    derive[slot] = tracer.trace(Origin(fc, raw, path, select), "metadata").derivation()
+    for the sensitivity closure to judge; whether it is secret is not decided here. `where[slot]` (when given)
+    receives the locations that wrote it."""
+    origin = Origin(fc, raw, path, select)
+    trace = tracer.trace(origin, "metadata")
+    derive[slot] = trace.derivation()
+    if where is not None:
+        where[slot] = _location_record(origin, trace)
     value = ev.ev(raw, env, line)
     if select is not None and isinstance(value, dict):
         value = value.get(select, values.Unknown(f"{select} is not set"))
@@ -1387,16 +1400,17 @@ def _providers_of(
                 continue
             entry: dict[str, Any] = {"name": str(name).strip('"'), "generate": label, "file": fc.rel, "line": line}
             derive: dict[str, Any] = {}
+            where: dict[str, Any] = {}
             for field_name in PROVIDER_FIELDS:
                 if field_name in body:
-                    entry[field_name] = _meta_value(ev, tracer, fc, env, body[field_name], line, ("generate", field_name), derive, field_name)
+                    entry[field_name] = _meta_value(ev, tracer, fc, env, body[field_name], line, ("generate", field_name), derive, field_name, where=where)
             role = body.get("assume_role")
             arns: list[dict[str, Any]] = []
             arn_derive: list[dict[str, Any]] = []
             for item in role if isinstance(role, list) else [role]:
                 if isinstance(item, dict) and "role_arn" in item:
                     one: dict[str, Any] = {}
-                    arns.append({"role_arn": _meta_value(ev, tracer, fc, env, item["role_arn"], line, ("generate", "role_arn"), one, "role_arn")})
+                    arns.append({"role_arn": _meta_value(ev, tracer, fc, env, item["role_arn"], line, ("generate", "role_arn"), one, "role_arn", where=where)})
                     arn_derive.append(one["role_arn"])
             if arns:  # one block keeps its object form; several are all listed
                 entry["assume_role"] = arns[0] if len(arns) == 1 else arns
@@ -1411,6 +1425,8 @@ def _providers_of(
                         else _unresolved_text("tags are an expression")
                     )
                     break
+            if where:
+                entry["where"] = where  # per field: file, line and contributing literals (locations only)
             if derive:
                 entry[sensitivity.DERIVE_KEY] = derive
             out.append(entry)
@@ -1424,6 +1440,7 @@ def _remote_state_meta(cfg: CfgResult, tracer: tg_provenance.Tracer) -> dict[str
     if not state:
         return None
     derive: dict[str, list[dict[str, Any]]] = {}
+    where: dict[str, dict[str, Any]] = {}
     for origin in cfg.remote_origins:
         block = origin.raw if isinstance(origin.raw, dict) else {}
         derive.setdefault("backend", []).append(
@@ -1433,13 +1450,15 @@ def _remote_state_meta(cfg: CfgResult, tracer: tg_provenance.Tracer) -> dict[str
         for key in REMOTE_STATE_KEYS:
             if isinstance(raw_cfg, dict):
                 if key in raw_cfg:
-                    derive.setdefault(f"config.{key}", []).append(
-                        tracer.trace(Origin(origin.fc, raw_cfg[key], ("remote_state", "config", key)), "remote_state").derivation()
-                    )
+                    src = Origin(origin.fc, raw_cfg[key], ("remote_state", "config", key))
+                    tr = tracer.trace(src, "remote_state")
+                    derive.setdefault(f"config.{key}", []).append(tr.derivation())
+                    where[key] = _location_record(src, tr)  # the last origin wins, like the value itself
             elif raw_cfg is not None:
-                derive.setdefault(f"config.{key}", []).append(
-                    tracer.trace(Origin(origin.fc, raw_cfg, ("remote_state", "config"), key), "remote_state").derivation()
-                )
+                src = Origin(origin.fc, raw_cfg, ("remote_state", "config"), key)
+                tr = tracer.trace(src, "remote_state")
+                derive.setdefault(f"config.{key}", []).append(tr.derivation())
+                where[key] = _location_record(src, tr)
     backend = state.get("backend")
     out: dict[str, Any] = {"backend": backend if isinstance(backend, str) else "UNRESOLVED"}
     config = state.get("config")
@@ -1455,6 +1474,8 @@ def _remote_state_meta(cfg: CfgResult, tracer: tg_provenance.Tracer) -> dict[str
     if cfg.remote_origins:
         last = cfg.remote_origins[-1]
         out.update({"file": last.fc.rel, "line": last.fc.line(last.path)})
+    if where:
+        out["where"] = {k: where[k] for k in ("bucket", "region") if k in where}
     out[sensitivity.DERIVE_KEY] = {path: tg_provenance.merge_derivations(recs) for path, recs in derive.items()}
     return out
 

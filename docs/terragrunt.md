@@ -74,3 +74,39 @@ Diagnostics: `TG_PARSE_ERROR`, `TG_UNEVALUATED_FUNCTION`, `TG_DEPENDENCY_MISSING
   ordinary module calls.
 - `sync`'s staleness check covers every file a stack read, every path it probed for existence
   and the module directories it followed.
+
+## Coverage, account and region
+
+`infragraph-slicer coverage --db G.db [--format markdown|json] [--stack GLOB]` answers "what could not be
+resolved, and why". It reads the snapshot only: no files, no network, no AWS call.
+
+- Per stack and overall: resources, attributes resolved vs unresolved, diagnostics. Every diagnostic is
+  counted in exactly one root cause (`unmapped_remote_module`, `missing_ref`, `dependency_output`,
+  `helper_function` for get_env/run_cmd/sops/aws_*, `unsupported_function`, `generate_file`, `parse_error`,
+  `budget_cut`, `outside_boundary`, `other`); unresolved attributes add `data_source`, `computed_after_apply`
+  and `redacted`. A code the tool does not know is `other`, never dropped, so the cause counts add up to the total.
+- A `UNRESOLVED_REF` that points into a stack that could not be analysed (unmapped module) is counted under that
+  stack's cause, so "map repo X ref Y" shows every stack it fixes, dependents included.
+- `best_action` is the one flag or edit that removes the most stacks (`--module-source REPO@REF=DIR`,
+  `--tg-env NAME=VALUE`, a missing include file). Helpers that are never executed have no action.
+- Unresolved IAM policy attributes are listed with the resource's file:line and the stored expression text
+  (also in `show --format json` as `file`, `line` and `raw` on the attribute). The text is whatever the sensitivity
+  closure stored; this command decides nothing about secrets.
+- Counts are per stack occurrence; `distinct_locations` is the older `map` count, which merges the same
+  file, line and message across stacks.
+
+Where a stack deploys, static answer only:
+
+- `deployment` on a stack node (`show`, and `query --kind module --stack GLOB --format json`) gives the effective
+  provider `account` (from `allowed_account_ids` and `assume_role.role_arn`; the account in the ARN counts) and
+  `region`, each with the file:line it was written at and the contributing literals (`sources`, e.g. `region.hcl:2`),
+  or UNRESOLVED with the reason. Conflicting accounts or regions are UNRESOLVED with `candidates`, never picked.
+  Aliased providers are listed apart. `provider` blocks in `.tf` files beside the stack count too.
+- `state_backend` (bucket, region) is separate: where state lives says nothing about where resources deploy.
+- Resources carry `scope`: `global` (IAM, Route 53 zones and records, CloudFront, Organizations, classic WAF,
+  WAFv2 with scope CLOUDFRONT, Shield, Global Accelerator, Budgets), `global_name` (S3 buckets: the name is global,
+  the bucket lives in the provider region) or `regional`. Global resources show region `global`.
+- `map --stacks [--stack GLOB] [--format json]`: one row per stack with account, region, state backend
+  bucket/region, resources, global resources and unresolved %.
+- Nothing here is verified against a live account. `sync` never calls AWS; `verify` is a separate step that sync does
+  not run, and every deployment view says `live_verified: false`. `iam_role` in terragrunt.hcl is not read.

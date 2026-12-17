@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Sequence
 if TYPE_CHECKING:
     from infragraph_slicer import confine
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SCRIPT_SUFFIXES = frozenset({".sh", ".bash", ".mk", ".yml", ".yaml"})
 
 
