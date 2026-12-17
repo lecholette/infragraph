@@ -156,6 +156,107 @@ def keep_references_only(text: str, secret: Callable[[str], bool] | None = None)
     return "".join("${" + _reduce_nested(text[start + 2 : end], secret) + "}" for start, end in _template_pieces(text))
 
 
+_KEY_TOKEN_RE = re.compile(r'(?:"([^"\\\n]*)"|([A-Za-z_][A-Za-z0-9_-]*))[ \t]*(?:=(?![=>])|:)')
+
+
+def _string_end(body: str, i: int) -> int:
+    """Index of the quote closing the string literal that opens at `body[i]` (templates and escapes skipped)."""
+    j, n = i + 1, len(body)
+    while j < n and body[j] != '"':
+        if body[j] == "\\":
+            j += 2
+        elif body[j] in "$%" and body.startswith("{", j + 1):
+            j = values._template_end(body, j) + 1  # pyright: ignore[reportPrivateUsage]
+        else:
+            j += 1
+    return j
+
+
+def _value_end(body: str, i: int) -> int:
+    """Where the object-constructor value that starts at `body[i]` ends: the next `,`, newline or closer at depth 0."""
+    depth, n = 0, len(body)
+    while i < n:
+        c = body[i]
+        if c == '"':
+            i = _string_end(body, i) + 1
+            continue
+        if c in "{[(":
+            depth += 1
+        elif c in "}])":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif depth == 0 and c in ",\n":
+            return i
+        i += 1
+    return n
+
+
+def _rewrite_body(body: str, secret_keys: bool, all_literals: bool) -> str:
+    """An expression body with the literals a secret could hide in cut out.
+
+    `secret_keys`: the value of every secret-named object-constructor key (`{password = "x"}`, `{"api_key" = "x"}`)
+    becomes a marker. `all_literals`: every plain string literal (not an index selector) becomes a marker, for
+    an expression that references a secret (`format("LIT %s", var.pw)`, `try(local.c.db_password, "LIT")`).
+    Strings that hold interpolations are rewritten inside; their references stay."""
+    out: list[str] = []
+    i, n = 0, len(body)
+    prev, newline = "", True
+    while i < n:
+        c = body[i]
+        if c in " \t\r":
+            out.append(c)
+            i += 1
+            continue
+        if c == "\n":
+            newline = True
+            out.append(c)
+            i += 1
+            continue
+        key = _KEY_TOKEN_RE.match(body, i) if (c == '"' or c.isalpha() or c == "_") and (prev in "{," or newline) else None
+        if key is not None:
+            name = key.group(1) if key.group(1) is not None else key.group(2)
+            end = _value_end(body, key.end())
+            value = body[key.end() : end]
+            if secret_keys and name not in NON_SECRET_KEYS and SENSITIVE_KEY_RE.search(name) and not is_plain_flag(value.strip()):
+                out.append(body[i : key.end()] + ' "' + redact_keeping_refs(value) + '"')
+                i, prev, newline = end, '"', False
+                continue
+        if c == '"':
+            j = _string_end(body, i)
+            literal = body[i + 1 : j]
+            if "${" in literal:
+                text = _rewrite_template_text(literal, secret_keys, all_literals)
+            elif all_literals and literal and prev != "[":
+                text = REDACTED
+            else:
+                text = literal
+            out.append('"' + text + '"')
+            i, prev, newline = j + 1, '"', False
+            continue
+        out.append(c)
+        prev, newline = c, False
+        i += 1
+    return "".join(out)
+
+
+def _rewrite_template_text(text: str, secret_keys: bool, all_literals: bool) -> str:
+    """`text` with the body of every top-level `${...}` rewritten by `_rewrite_body`."""
+    out: list[str] = []
+    last = 0
+    for start, end in _template_pieces(text):
+        out.append(text[last:start])
+        out.append("${" + _rewrite_body(text[start + 2 : end], secret_keys, all_literals) + "}")
+        last = end + 1
+    out.append(text[last:])
+    return "".join(out)
+
+
+def redact_secret_keyed_literals(text: str) -> str:
+    """`text` with the value of every secret-named object key inside its expressions cut to a marker."""
+    return _rewrite_template_text(text, True, False) if "${" in text else text
+
+
 def _strings(value: Any) -> list[str]:
     out: list[str] = []
     if isinstance(value, str):
@@ -667,8 +768,10 @@ class _Scrubber:
         if isinstance(value, str) and has_sensitive_call(value):
             return redact_keeping_refs(value)  # sensitive(...) wraps a literal: never keep the text
         if isinstance(value, str) and self._secret_expr(value):
-            return keep_references_only(value, lambda body: self._secret_expr("${" + body + "}"))
-        # A string that references no secret holds none; one that does keeps its references (below).
+            reduced = keep_references_only(value, lambda body: self._secret_expr("${" + body + "}"))
+            return redact_secret_keyed_literals(reduced)
+        if isinstance(value, str):
+            return redact_secret_keyed_literals(value)  # `{password = "x"}` inside an expression holds a secret
         return value
 
 

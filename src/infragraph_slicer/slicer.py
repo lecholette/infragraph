@@ -288,8 +288,8 @@ def _expr_text(raw: Any) -> str:
     """One stored attribute as source-like text. Stored attributes were already scrubbed by the sensitivity
     closure at sync, so what is printed here is a literal, a reference-only form or a marker; never a secret."""
     if isinstance(raw, str):
-        whole = re.fullmatch(r"\$\{(.*)\}", raw, re.DOTALL)
-        return whole.group(1) if whole else json.dumps(raw, ensure_ascii=False)
+        whole = values.whole_template_body(raw)
+        return whole if whole is not None else json.dumps(raw, ensure_ascii=False)
     return json.dumps(raw, ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":"))
 
 

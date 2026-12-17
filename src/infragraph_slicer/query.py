@@ -810,8 +810,8 @@ RAW_LIMIT = 250
 
 def _strip_expr(raw: Any) -> str:
     if isinstance(raw, str):
-        m = re.fullmatch(r"\$\{(.*)\}", raw, re.DOTALL)
-        return m.group(1) if m else raw
+        whole = values.whole_template_body(raw)
+        return whole if whole is not None else raw
     return json.dumps(raw, default=str, separators=(",", ":"))
 
 

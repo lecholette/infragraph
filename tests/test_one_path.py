@@ -304,3 +304,50 @@ def test_slice_body_is_rebuilt_from_stored_attributes_not_from_the_source_file(t
 
 def test_slice_has_no_line_based_redactor() -> None:
     assert not hasattr(slicer, "_redact_line") and not hasattr(slicer, "_read_block")
+
+
+# ------------------------------------------------------------------ review fixes: inline secrets, adjacent literals, adjacent templates
+
+_INLINE = '''variable "unk" {}
+variable "p" { default = "pp" }
+variable "n" { default = "nn" }
+resource "aws_instance" "b" {
+  user_data   = jsonencode({ password = "CANARY_INLINE1", host = var.unk })
+  description = "${var.unk}-${jsonencode({ token = "CANARY_INLINE2" })}"
+  hostname    = merge(local.base, { api_key = "CANARY_INLINE3", u = var.unk })
+  subnet_id   = var.unk == "x" ? "a" : jsonencode({ "db_password" = "CANARY_INLINE6" })
+}
+resource "aws_s3_bucket" "m" { bucket = "${var.p}-${var.n}" }
+locals { base = {} }
+'''
+
+
+def _inline_db(tmp_path: Path) -> Path:
+    src = tmp_path / "fx"
+    _w(src / "main.tf", _INLINE)
+    db = tmp_path / "d.db"
+    assert main(["sync", "--db", str(db), str(src)]) == 0
+    return db
+
+
+def test_secret_keyed_literals_inside_expressions_and_literals_beside_a_secret_never_reach_sqlite_or_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = _inline_db(tmp_path)
+    blob = _db_bytes(db) + _all_stdout(db, capsys, ["aws_instance.b"])
+    main(["show", "--db", str(db), "aws_instance.b"])
+    blob += capsys.readouterr().out
+    assert "CANARY_" not in blob
+
+
+def test_adjacent_templates_keep_their_source_text_in_slice_and_show(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    db = _inline_db(tmp_path)
+    capsys.readouterr()
+    main(["slice", "--db", str(db), "aws_s3_bucket.m", "--format", "json"])
+    body = json.loads(capsys.readouterr().out)["targets"][0]["source"]
+    assert 'bucket = "${var.p}-${var.n}"' in body
+    assert sensitivity.redact_secret_keyed_literals('${merge(x, {a = 1})}') == '${merge(x, {a = 1})}'
+    from infragraph_slicer import values
+
+    assert values.whole_template_body("${var.p}-${var.n}") is None
+    assert values.whole_template_body("${var.p}") == "var.p"

@@ -254,6 +254,13 @@ def _template_end(text: str, start: int) -> int:
     return len(text)
 
 
+def whole_template_body(text: str) -> str | None:
+    """The body of `text` when it is exactly one `${...}` (the first `${` closes at the final `}`), else None."""
+    if text.startswith("${") and _template_end(text, 0) == len(text) - 1:
+        return text[2:-1]
+    return None
+
+
 def _strip_outer_parens(text: str) -> str:
     if not (text.startswith("(") and text.endswith(")")):
         return text
