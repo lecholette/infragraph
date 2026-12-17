@@ -6,12 +6,12 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import resources
 from pathlib import Path
 from typing import Any, Mapping
 
-from infragraph_slicer import iam, netcheck, plan_ingest, store
+from infragraph_slicer import iam, netcheck, plan_ingest, store, values
 from infragraph_slicer.iam import restricting_conditions
 from infragraph_slicer.netcheck import IngressRule
 from infragraph_slicer.refs import extract_refs
@@ -25,6 +25,7 @@ SINK_TYPES = frozenset(
     {
         "aws_db_instance",
         "aws_rds_cluster",
+        "aws_rds_cluster_instance",
         "aws_instance",
         "aws_eks_cluster",
         "aws_lb",
@@ -61,10 +62,10 @@ EXP004_REQUIRED_SERVICES = frozenset(
     {"iam", "kms", "s3", "secretsmanager", "sts", "organizations"}
 )
 TLS_POLICY_PATTERNS = (
-    re.compile(r"^ELBSecurityPolicy-TLS13-1-[23]-"),
-    re.compile(r"^ELBSecurityPolicy-TLS-1-2-"),
-    re.compile(r"^ELBSecurityPolicy-FS-1-2-"),
     re.compile(r"^ELBSecurityPolicy-TLS13-1-2-"),
+    re.compile(r"^ELBSecurityPolicy-TLS13-1-3-"),
+    re.compile(r"^ELBSecurityPolicy-FS-1-2-"),
+    re.compile(r"^ELBSecurityPolicy-TLS-1-2-"),
 )
 CLOUDFRONT_TLS_PATTERNS = (re.compile(r"^TLSv1\.2"),)
 COMPUTE_TYPES = frozenset(
@@ -320,8 +321,49 @@ def _as_dicts(value: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _qualify(ref: str, module_path: str) -> str:
-    return f"{module_path}.{ref}" if module_path else ref
+MAX_STATIC_INSTANCES = 512
+
+
+def _has_static_repeat(node: NodeRecord) -> bool:
+    return "dynamic" in node.attrs or (
+        "for_each" in node.attrs or "count" in node.attrs
+    )
+
+
+def _count_envs(value: Any) -> list[tuple[str, dict[str, Any]]]:
+    if not isinstance(value, int) or isinstance(value, bool):
+        return []
+    return [
+        (str(index), {"count": {"index": index}})
+        for index in range(min(max(value, 0), MAX_STATIC_INSTANCES))
+    ]
+
+
+def _for_each_items(value: Any) -> list[tuple[Any, Any]]:
+    if isinstance(value, dict):
+        return list(value.items())
+    if isinstance(value, list):
+        return [(item, item) for item in value]
+    return []
+
+
+def _for_each_envs(value: Any) -> list[tuple[str, dict[str, Any]]]:
+    return [
+        (str(key), {"each": {"key": key, "value": item}})
+        for key, item in _for_each_items(value)
+    ]
+
+
+def _iterator_name(raw: Any, default: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return default
+    text = raw.strip()
+    if text.startswith("${") and text.endswith("}"):
+        text = text[2:-1].strip()
+    return text or default
+
+
+_qualify = values.qualified_ref
 
 
 def _unique_nodes(nodes: list[NodeRecord]) -> list[NodeRecord]:
@@ -353,9 +395,11 @@ class _Graph:
         self.value_sources: dict[str, dict[str, str]] = {}
         self.instance_value_sources: dict[tuple[str, str], dict[str, str]] = {}
         self._instance_nodes: dict[str, list[tuple[str, NodeRecord]]] = {}
+        self._static_instances: dict[str, list[tuple[str, NodeRecord]]] = {}
         self.plan_actions: dict[str, list[str]] = {}
         self.invokes = _invokes_map(conn)
         self._apply_plan_data(conn)
+        self.resolver = values.ValueResolver(self.by_id)
 
     def _apply_plan_data(self, conn: sqlite3.Connection) -> None:
         plan_data = store.load_plan_data(conn)
@@ -397,11 +441,98 @@ class _Graph:
         if variants:
             self._instance_nodes[node.id] = variants
 
+    def resolve_value(
+        self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None
+    ) -> Any:
+        return self.resolver.resolve(node, value, env)
+
     def instance_nodes(self, node: NodeRecord) -> list[tuple[str, NodeRecord]]:
         variants = self._instance_nodes.get(node.id)
         if variants:
             return variants
+        if node.kind == "resource" and _has_static_repeat(node):
+            return self._static_variants(node)
         return [("", node)]
+
+    def _static_variants(self, node: NodeRecord) -> list[tuple[str, NodeRecord]]:
+        cached = self._static_instances.get(node.id)
+        if cached is not None:
+            return cached
+        envs = self._static_envs(node)
+        variants = [
+            (label, self._variant_node(node, env)) for label, env in envs
+        ]
+        self._static_instances[node.id] = variants
+        return variants
+
+    def _static_envs(self, node: NodeRecord) -> list[tuple[str, dict[str, Any]]]:
+        if "for_each" in node.attrs:
+            return _for_each_envs(
+                self.resolve_value(node, node.attrs.get("for_each"))
+            )
+        if "count" in node.attrs:
+            return _count_envs(
+                self.resolve_value(node, node.attrs.get("count"))
+            )
+        return [("", {})]
+
+    def _variant_node(
+        self, node: NodeRecord, env: dict[str, Any]
+    ) -> NodeRecord:
+        dynamic_blocks = self._expand_dynamic(node, node.attrs, env)
+        attrs: dict[str, Any] = {}
+        for key, value in node.attrs.items():
+            if key == "dynamic":
+                continue
+            attrs[key] = self.resolve_value(node, value, env)
+        for key, blocks in dynamic_blocks.items():
+            existing = _as_list(attrs.get(key))
+            attrs[key] = existing + blocks
+        return NodeRecord(
+            node.id,
+            node.kind,
+            node.type,
+            node.name,
+            node.module_path,
+            node.file,
+            node.start_line,
+            node.end_line,
+            attrs,
+        )
+
+    def _expand_dynamic(
+        self,
+        node: NodeRecord,
+        attrs: dict[str, Any],
+        env: dict[str, Any],
+    ) -> dict[str, list[Any]]:
+        expanded: dict[str, list[Any]] = {}
+        for entry in _as_dicts(attrs.get("dynamic")):
+            for label, spec in entry.items():
+                if label.startswith("__") or not isinstance(spec, dict):
+                    continue
+                blocks = self._dynamic_items(node, label, spec, env)
+                expanded.setdefault(label, []).extend(blocks)
+        return expanded
+
+    def _dynamic_items(
+        self,
+        node: NodeRecord,
+        label: str,
+        spec: dict[str, Any],
+        env: dict[str, Any],
+    ) -> list[Any]:
+        iter_name = _iterator_name(spec.get("iterator"), label)
+        contents = _as_dicts(spec.get("content"))
+        raw_each = spec.get("for_each")
+        each_items = _for_each_items(self.resolve_value(node, raw_each, env))
+        blocks: list[Any] = []
+        for key, value in each_items:
+            iter_env = dict(env)
+            iter_env[iter_name] = {"key": key, "value": value}
+            for content in contents:
+                blocks.append(self.resolve_value(node, content, iter_env))
+        return blocks
 
     def value_source_for(
         self, node: NodeRecord, attrs: tuple[str, ...]
@@ -442,9 +573,49 @@ class _Graph:
     def resolved_refs(self, node: NodeRecord, value: Any) -> list[NodeRecord]:
         out: list[NodeRecord] = []
         for ref in extract_refs(value):
-            target = self.by_id.get(_qualify(ref, node.module_path))
-            if target is not None and all(t.id != target.id for t in out):
-                out.append(target)
+            for target in self._resolve_ref_targets(node, ref, set()):
+                if all(t.id != target.id for t in out):
+                    out.append(target)
+        return out
+
+    def _resolve_ref_targets(
+        self, node: NodeRecord, ref: str, seen: set[str]
+    ) -> list[NodeRecord]:
+        target = self.by_id.get(_qualify(ref, node.module_path))
+        if target is None or target.id in seen:
+            return []
+        seen.add(target.id)
+        if target.kind == "local" or target.kind == "output":
+            return self._resolve_attr_targets(target, "value", seen)
+        if target.kind == "variable":
+            return self._resolve_var_targets(target, seen)
+        return [target]
+
+    def _resolve_attr_targets(
+        self, node: NodeRecord, attr: str, seen: set[str]
+    ) -> list[NodeRecord]:
+        out: list[NodeRecord] = []
+        for ref in extract_refs(node.attrs.get(attr)):
+            for target in self._resolve_ref_targets(node, ref, seen):
+                if all(t.id != target.id for t in out):
+                    out.append(target)
+        return out
+
+    def _resolve_var_targets(
+        self, variable: NodeRecord, seen: set[str]
+    ) -> list[NodeRecord]:
+        module = self.by_id.get(variable.module_path) if variable.module_path else None
+        if module is None or variable.name not in module.attrs:
+            return []
+        raw = module.attrs[variable.name]
+        refs = extract_refs(raw)
+        if not refs:
+            return []
+        out: list[NodeRecord] = []
+        for ref in refs:
+            for target in self._resolve_ref_targets(module, ref, seen):
+                if all(t.id != target.id for t in out):
+                    out.append(target)
         return out
 
     def resolved_targets(
@@ -469,10 +640,39 @@ class _Graph:
     def statements(self, node_id: str) -> list[iam.Statement]:
         if self._statements is None:
             self._statements = {
-                node.id: iam.statements_for_node(node, self.ctx, self.by_id)
+                node.id: [
+                    self._resolve_statement(stmt)
+                    for stmt in iam.statements_for_node(
+                        node, self.ctx, self.by_id
+                    )
+                ]
                 for node in self.nodes
             }
         return self._statements.get(node_id, [])
+
+    def _resolve_statement(self, statement: iam.Statement) -> iam.Statement:
+        source = self.by_id.get(statement.source_node)
+        if source is None:
+            return statement
+        resolve = self.resolve_value
+
+        def text_value(raw: str) -> str:
+            resolved = resolve(source, raw)
+            return resolved if isinstance(resolved, str) else str(resolved)
+
+        principals = [
+            (ptype, text_value(pid)) for ptype, pid in statement.principals
+        ]
+        conditions = resolve(source, statement.conditions)
+        return replace(
+            statement,
+            actions=[text_value(item) for item in statement.actions],
+            not_actions=[text_value(item) for item in statement.not_actions],
+            resources=[text_value(item) for item in statement.resources],
+            not_resources=[text_value(item) for item in statement.not_resources],
+            principals=principals,
+            conditions=conditions if isinstance(conditions, dict) else {},
+        )
 
     def profiles_for_role(self, role: NodeRecord) -> list[NodeRecord]:
         out: list[NodeRecord] = []
@@ -675,14 +875,33 @@ def _ingress_hop(
     )
 
 
+SG_BLOCK_ATTRS = (
+    ("network_interface", ("security_groups", "vpc_security_group_ids")),
+    ("vpc_config", ("security_group_ids", "security_groups")),
+)
+
+
+def _append_unique(nodes: list[NodeRecord], extra: list[NodeRecord]) -> None:
+    for node in extra:
+        if all(existing.id != node.id for existing in nodes):
+            nodes.append(node)
+
+
 def _sink_security_groups(graph: _Graph, sink: NodeRecord) -> list[NodeRecord]:
     attached = graph.resolved_targets(
-        sink, ("vpc_security_group_ids", "security_groups")
+        sink,
+        (
+            "vpc_security_group_ids",
+            "security_groups",
+            "security_group_ids",
+        ),
     )
-    for block in _as_dicts(sink.attrs.get("network_interface")):
-        for sg in graph.resolved_refs(sink, block.get("security_groups")):
-            if all(existing.id != sg.id for existing in attached):
-                attached.append(sg)
+    for block_name, attrs in SG_BLOCK_ATTRS:
+        for block in _as_dicts(sink.attrs.get(block_name)):
+            for attr in attrs:
+                _append_unique(
+                    attached, graph.resolved_refs(sink, block.get(attr))
+                )
     return [sg for sg in attached if sg.type in SG_TYPES]
 
 
@@ -1229,9 +1448,15 @@ def _tls_policy_allowed(
 def _check_lb_listener(
     graph: _Graph, node: NodeRecord, meta: RuleMeta, out: list[Finding]
 ) -> None:
-    policy = node.attrs.get("ssl_policy")
+    raw_policy = node.attrs.get("ssl_policy")
+    policy = (
+        graph.resolve_value(node, raw_policy)
+        if raw_policy is not None
+        else None
+    )
+    protocol = graph.resolve_value(node, node.attrs.get("protocol"))
     if policy is None:
-        if node.attrs.get("protocol") in ("HTTPS", "TLS"):
+        if protocol in ("HTTPS", "TLS"):
             out.append(
                 _finding(
                     meta,
@@ -1245,6 +1470,9 @@ def _check_lb_listener(
                     ],
                 )
             )
+        return
+    if policy is values.UNRESOLVED:
+        graph.note_unknown(node, "ssl_policy unresolved")
         return
     if isinstance(policy, str) and "${" in policy:
         graph.note_unknown(node, "ssl_policy unresolved")
@@ -1311,11 +1539,19 @@ def _check_cloudfront(
 
 
 def _rule_hrd005(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    checked: set[str] = set()
     for node in graph.nodes:
         if node.kind != "resource":
             continue
         if node.type == "aws_lb_listener":
-            _check_lb_listener(graph, node, meta, out)
+            if node.id in checked:
+                continue
+            variant_out: list[Finding] = []
+            for _label, variant in graph.instance_nodes(node):
+                _check_lb_listener(graph, variant, meta, variant_out)
+            if variant_out:
+                out.append(variant_out[0])
+                checked.add(node.id)
         elif node.type in CLOUDFRONT_TYPES:
             _check_cloudfront(graph, node, meta, out)
 
@@ -1354,12 +1590,21 @@ def _rule_hrd007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     )
 
 
+def _kms_public_action(statement: iam.Statement) -> bool:
+    return any(
+        action == "*" or action.lower().startswith("kms:")
+        for action in statement.actions
+    )
+
+
 def _rule_hrd008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for key in graph.resources("aws_kms_key"):
         for statement in graph.statements(key.id):
             if statement.effect != "Allow":
                 continue
-            if not any(a.lower() == "kms:*" for a in statement.actions):
+            if restricting_conditions(statement):
+                continue
+            if not _kms_public_action(statement):
                 continue
             if not _principal_allows_public(statement.principals):
                 continue
@@ -1372,7 +1617,7 @@ def _rule_hrd008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                             key.id,
                             statement.file,
                             statement.line,
-                            "KMS key policy grants kms:* to principal *",
+                            "KMS key policy grants kms action to principal *",
                         )
                     ],
                 )

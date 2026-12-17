@@ -391,7 +391,7 @@ def _flag_value(
 ) -> tuple[str | None, int]:
     if eq:
         return eq_value, 1
-    if index + 1 < len(tokens):
+    if index + 1 < len(tokens) and not _looks_like_flag(tokens[index + 1]):
         return tokens[index + 1], 2
     return None, 1
 

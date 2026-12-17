@@ -154,16 +154,41 @@ def is_broad_public(value: Any, max_prefix: int = 16) -> bool:
     return network is not None and network.prefixlen <= max_prefix
 
 
+def _resolve_value(
+    graph: GraphLike, node: NodeRecord, value: Any
+) -> Any:
+    resolver = getattr(graph, "resolve_value", None)
+    if not callable(resolver):
+        return value
+    return resolver(node, value)
+
+
+def _flatten_scalars(value: Any) -> list[Any]:
+    if isinstance(value, (list, tuple)):
+        out: list[Any] = []
+        for item in value:
+            out.extend(_flatten_scalars(item))
+        return out
+    if isinstance(value, bool):
+        return []
+    if isinstance(value, (str, int, float)):
+        return [value]
+    return []
+
+
 def _cidr_entries(
-    container: dict[str, Any], attrs: tuple[str, ...]
+    graph: GraphLike,
+    node: NodeRecord,
+    container: dict[str, Any],
+    attrs: tuple[str, ...],
 ) -> list[tuple[str, str]]:
     entries: list[tuple[str, str]] = []
     for attr in attrs:
         if attr not in container:
             continue
-        for value in _as_list(container[attr]):
-            if value is not None:
-                entries.append((attr, str(value)))
+        resolved = _resolve_value(graph, node, container[attr])
+        for value in _flatten_scalars(resolved):
+            entries.append((attr, str(value)))
     return entries
 
 
@@ -213,21 +238,24 @@ def _make_rule(
     instance: str = "",
     sg_instance: str = "",
 ) -> IngressRule | None:
-    entries = _cidr_entries(container, cidr_attrs)
+    entries = _cidr_entries(graph, node, container, cidr_attrs)
     if not entries:
         return None
     best_attr = max(
         entries, key=lambda entry: CLASS_ORDER[classify_cidr(entry[1])]
     )[0]
     cidrs = tuple(value for _attr, value in entries)
+    resolved_port = _port(_resolve_value(graph, node, from_port))
+    resolved_to_port = _port(_resolve_value(graph, node, to_port))
+    resolved_protocol = _resolve_value(graph, node, protocol)
     return IngressRule(
         sg=sg_id,
         source=node.id,
         file=node.file,
         line=graph.line_for_attr(node, best_attr),
-        from_port=_port(from_port),
-        to_port=_port(to_port),
-        protocol=str(protocol) if protocol is not None else "",
+        from_port=resolved_port,
+        to_port=resolved_to_port,
+        protocol=str(resolved_protocol) if resolved_protocol is not None else "",
         cidrs=cidrs,
         cls=_rule_class(cidrs),
         value_source=_value_source(graph, node, cidr_attrs, instance),
@@ -306,7 +334,7 @@ def _standalone_rules_for(
         if target.kind == "data"
     )
     if not keys:
-        raw = variant.attrs.get("security_group_id")
+        raw = _resolve_value(graph, variant, variant.attrs.get("security_group_id"))
         if isinstance(raw, str) and raw and "${" not in raw:
             keys = [(f"external:{raw}", False, "")]
         else:

@@ -70,6 +70,10 @@ PUBLIC_CIDRS = frozenset({"0.0.0.0/0", "::/0"})
 WILDCARD_CHARS = frozenset({"*", "?"})
 JSONENCODE_PREFIX = "${jsonencode("
 JSONENCODE_SUFFIX = ")}"
+HEREDOC_HEADER_RE = re.compile(
+    r"\A<<(?P<trim>-?)(?P<marker>[A-Za-z][A-Za-z0-9._-]*)\r?\n"
+)
+INTERP_PLACEHOLDER = "__IG_INTERP_{}__"
 PARSE_ERRORS = (
     json.JSONDecodeError,
     ValueError,
@@ -328,8 +332,117 @@ def _parse_inner_object(text: str) -> Any:
     return loaded["x"]
 
 
+def _interp_end(text: str, start: int) -> int | None:
+    depth = 1
+    in_quote = False
+    index = start
+    while index < len(text):
+        char = text[index]
+        if in_quote:
+            if char == "\\":
+                index += 2
+                continue
+            if char == '"':
+                in_quote = False
+        elif char == '"':
+            in_quote = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _dedent_lines(lines: list[str]) -> list[str]:
+    indents = [
+        len(line) - len(line.lstrip(" \t")) for line in lines if line.strip()
+    ]
+    margin = min(indents) if indents else 0
+    return [
+        line[margin:] if line.strip() else line for line in lines
+    ]
+
+
+def _heredoc_body(value: str) -> str | None:
+    match = HEREDOC_HEADER_RE.match(value)
+    if match is None:
+        return None
+    marker = match.group("marker")
+    trim = match.group("trim") == "-"
+    lines = value[match.end() :].splitlines()
+    close = None
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].strip() == marker:
+            close = index
+            break
+    if close is None:
+        return None
+    body_lines = lines[:close]
+    if trim:
+        body_lines = _dedent_lines(body_lines)
+    return "\n".join(body_lines)
+
+
+def _replace_interpolations(body: str) -> tuple[str, list[str]]:
+    pieces: list[str] = []
+    exprs: list[str] = []
+    in_string = False
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char == "\\" and in_string and index + 1 < len(body):
+            pieces.append(body[index : index + 2])
+            index += 2
+            continue
+        if char == '"':
+            in_string = not in_string
+            pieces.append(char)
+            index += 1
+            continue
+        if body.startswith("${", index):
+            end = _interp_end(body, index + 2)
+            if end is not None:
+                token = INTERP_PLACEHOLDER.format(len(exprs))
+                exprs.append(body[index : end + 1])
+                pieces.append(token if in_string else f'"{token}"')
+                index = end + 1
+                continue
+        pieces.append(char)
+        index += 1
+    return "".join(pieces), exprs
+
+
+def _restore_interpolations(value: Any, exprs: list[str]) -> Any:
+    if isinstance(value, str):
+        out = value
+        for index, expr in enumerate(exprs):
+            out = out.replace(INTERP_PLACEHOLDER.format(index), expr)
+        return out
+    if isinstance(value, list):
+        return [_restore_interpolations(item, exprs) for item in value]
+    if isinstance(value, dict):
+        return {
+            _restore_interpolations(key, exprs): _restore_interpolations(val, exprs)
+            for key, val in value.items()
+        }
+    return value
+
+
+def _parse_heredoc_json(value: str) -> Any:
+    body = _heredoc_body(value)
+    if body is None:
+        raise ValueError("invalid heredoc policy")
+    prepared, exprs = _replace_interpolations(body)
+    return _restore_interpolations(json.loads(prepared), exprs)
+
+
 def _parse_jsonencode_string(value: str) -> Any:
     stripped = value.strip()
+    if stripped.startswith("<<"):
+        return _parse_heredoc_json(stripped)
     if stripped.startswith(JSONENCODE_PREFIX) and stripped.endswith(JSONENCODE_SUFFIX):
         inner = stripped[len(JSONENCODE_PREFIX) : -len(JSONENCODE_SUFFIX)]
         return _parse_inner_object(inner)
