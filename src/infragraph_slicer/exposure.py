@@ -2664,33 +2664,93 @@ def evaluate(
     )
 
 
+def _finding_group_key(finding: Finding) -> tuple[Any, ...]:
+    prefix = tuple(
+        (hop.node, hop.file, hop.line, hop.why) for hop in finding.path[:-1]
+    )
+    return (
+        finding.rule_id,
+        finding.severity,
+        finding.confidence,
+        finding.title,
+        finding.remediation,
+        prefix,
+    )
+
+
+def _render_member_line(finding: Finding) -> str:
+    if not finding.path:
+        return f"- `{safe_inline(finding.anchor)}` (anchor: no path)"
+    sink = finding.path[-1]
+    anchor = (
+        f" (anchor: `{safe_inline(finding.anchor)}`)"
+        if finding.anchor != sink.node
+        else ""
+    )
+    return (
+        f"- `{safe_inline(sink.node)}` "
+        f"{safe_inline(sink.file)}:{sink.line} — "
+        f"{safe_inline(sink.why)}{anchor}"
+    )
+
+
+def _render_legends(findings: list[Finding]) -> list[str]:
+    seen: set[tuple[str, str, str, str]] = set()
+    lines: list[str] = []
+    for finding in findings:
+        key = (
+            finding.rule_id,
+            finding.severity,
+            finding.title,
+            finding.remediation,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(
+            f"- {safe_inline(finding.rule_id)} "
+            f"[{safe_inline(finding.severity)}] "
+            f"{safe_inline(finding.title)} — "
+            f"{safe_inline(finding.remediation)}"
+        )
+    return lines
+
+
+def _render_group(members: list[Finding]) -> list[str]:
+    first = members[0]
+    confidence = (
+        " (possible: value unresolved)"
+        if first.confidence == "possible"
+        else ""
+    )
+    lines = [
+        f"### {safe_inline(first.rule_id)} "
+        f"[{safe_inline(first.severity)}] x{len(members)}{confidence}",
+        "",
+    ]
+    for hop in first.path[:-1]:
+        lines.append(
+            f"- via: `{safe_inline(hop.node)}` "
+            f"{safe_inline(hop.file)}:{hop.line} — {safe_inline(hop.why)}"
+        )
+    lines.extend(_render_member_line(finding) for finding in members)
+    lines.append("")
+    return lines
+
+
 def render_markdown(result: ExposureResult) -> str:
     lines = ["# Exposure", ""]
     if not result.findings:
         lines.extend(["No findings.", ""])
+    groups: dict[tuple[Any, ...], list[Finding]] = {}
     for finding in result.findings:
-        confidence = (
-            " (possible: value unresolved)"
-            if finding.confidence == "possible"
-            else ""
-        )
-        lines.extend(
-            [
-                f"## {safe_inline(finding.rule_id)} "
-                f"[{safe_inline(finding.severity)}] {safe_inline(finding.title)}"
-                f"{confidence}",
-                "",
-                f"- anchor: `{safe_inline(finding.anchor)}`",
-                f"- remediation: {safe_inline(finding.remediation)}",
-                "- path:",
-            ]
-        )
-        for hop in finding.path:
-            lines.append(
-                f"  - `{safe_inline(hop.node)}` "
-                f"{safe_inline(hop.file)}:{hop.line} — {safe_inline(hop.why)}"
-            )
+        groups.setdefault(_finding_group_key(finding), []).append(finding)
+    if groups:
+        lines.extend(["## Rules", ""])
+        lines.extend(_render_legends(result.findings))
         lines.append("")
+        for members in groups.values():
+            lines.extend(_render_group(members))
     if result.unknown_values:
         lines.extend(["## Coverage", ""])
         for unknown in result.unknown_values:
