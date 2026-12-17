@@ -1,0 +1,11 @@
+{"schemaVersion":"2021-11-01","name":"Fixture Lens (v1)","description":"fixture","pillars":[
+{"id":"security","name":"Security","questions":[
+ {"id":"SEC08","title":"How do you protect data at rest?","description":"d","riskRules":[{"condition":"SEC08_BP02","risk":"NO_RISK"},{"condition":"default","risk":"HIGH_RISK"}],
+  "choices":[
+   {"id":"SEC08_BP01","title":"Fixture alpha practice","helpfulResource":{"displayText":"Alpha text. It is a fairly long description sentence that goes on and on and on so that truncation must kick in at some point, because the limit is two hundred and twenty characters and this is longer than that for sure yes.","url":"https://docs.aws.amazon.com/wellarchitected/latest/framework/sec08-bp01.html"}},
+   {"id":"SEC08_BP02","title":"Fixture beta practice","helpfulResource":{"displayText":"Beta text.","url":"https://docs.aws.amazon.com/wellarchitected/latest/framework/sec08-bp02.html"}},
+   {"id":"SEC08_no","title":"None of these","helpfulResource":{"displayText":"x","url":""}}]}]},
+{"id":"reliability","name":"Reliability","questions":[
+ {"id":"REL01","title":"How do you manage quotas?","description":"d","riskRules":[],
+  "choices":[{"id":"REL01_BP01","title":"Fixture gamma practice","helpfulResource":{"displayText":"Gamma.","url":"https://docs.aws.amazon.com/wellarchitected/latest/framework/rel01-bp01.html"}}]}]}
+]}

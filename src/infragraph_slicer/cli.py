@@ -33,6 +33,7 @@ from infragraph_slicer.slicer import (
     render_slice,
 )
 from infragraph_slicer.tf_extractor import sync_root
+from infragraph_slicer.wa.cli import add_wa_parser, run_wa
 
 IMPLEMENTED = ("sync", "map", "slice", "route", "exposure", "impact", "delta", "query", "show")
 
@@ -89,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_impact_parser(subparsers)
     _add_delta_parser(subparsers)
     _add_query_parser(subparsers)
+    add_wa_parser(subparsers)
     for name in SUBCOMMANDS:
         if name not in IMPLEMENTED:
             subparsers.add_parser(name)
@@ -627,6 +629,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_delta(args)
     if args.command == "query":
         return _cmd_query(args)
+    if args.command == "wa":
+        return run_wa(args)
     if args.command == "show":
         return _cmd_show(args)
     print("not implemented yet", file=sys.stderr)

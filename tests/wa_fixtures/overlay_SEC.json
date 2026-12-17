@@ -1,0 +1,4 @@
+{"pillar":"SEC","lens_version_seen":"Fixture Lens (v1)","best_practices":{
+ "SEC08-BP01":{"assessability":"static","assessability_rationale":"r","checks":[{"id":"SEC08-BP01-C1","intent":"Buckets are encrypted.","resource_types":["aws_s3_bucket"],"companion_resources":[],"conditions":[{"resource_type":"aws_kms_key","attribute_path":"x","operator":"exists","value":null}],"pass_rule":"p","fail_rule":"f","unknown_when":"u","severity":"high"}],"evidence_hints":["h1"],"team_questions":["q1"]},
+ "SEC08-BP02":{"assessability":"process","checks":[],"evidence_hints":[],"team_questions":["Who owns keys?"]},
+ "SEC08-BP09":{"assessability":"process","checks":[]}}}

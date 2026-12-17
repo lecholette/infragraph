@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "infragraph Well-Architected overlay file (one pillar)",
+  "type": "object",
+  "required": ["pillar", "lens_version_seen", "best_practices"],
+  "additionalProperties": false,
+  "properties": {
+    "pillar": {"enum": ["OPS", "SEC", "REL", "PERF", "COST", "SUS"]},
+    "lens_version_seen": {"type": "string"},
+    "best_practices": {
+      "type": "object",
+      "propertyNames": {"pattern": "^(OPS|SEC|REL|PERF|COST|SUS)[0-9]{2}-BP[0-9]{2}$"},
+      "additionalProperties": {"$ref": "#/$defs/bp"}
+    }
+  },
+  "$defs": {
+    "strlist": {"type": "array", "items": {"type": "string"}},
+    "bp": {
+      "type": "object",
+      "required": ["assessability", "checks"],
+      "additionalProperties": false,
+      "properties": {
+        "assessability": {"enum": ["static", "partial", "process"]},
+        "assessability_rationale": {"type": "string"},
+        "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
+        "evidence_hints": {"$ref": "#/$defs/strlist"},
+        "team_questions": {"$ref": "#/$defs/strlist"},
+        "external_mappings": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/strlist"}
+        }
+      }
+    },
+    "check": {
+      "type": "object",
+      "required": ["id", "intent", "resource_types"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Z]+[0-9]{2}-BP[0-9]{2}-C[0-9]+$"},
+        "intent": {"type": "string"},
+        "resource_types": {"$ref": "#/$defs/strlist"},
+        "companion_resources": {"$ref": "#/$defs/strlist"},
+        "conditions": {"type": "array", "items": {"type": "object"}},
+        "pass_rule": {"type": "string"},
+        "fail_rule": {"type": "string"},
+        "unknown_when": {"type": "string"},
+        "default_behavior": {"type": ["string", "null"]},
+        "scope": {"type": "string"},
+        "infragraph": {"type": "object"},
+        "aws_config_rules": {"$ref": "#/$defs/strlist"},
+        "prowler_checks": {"$ref": "#/$defs/strlist"},
+        "traps": {"$ref": "#/$defs/strlist"},
+        "severity": {"type": "string"}
+      }
+    }
+  }
+}

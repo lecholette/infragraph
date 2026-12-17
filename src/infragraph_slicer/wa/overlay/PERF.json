@@ -1,0 +1,1404 @@
+{
+ "pillar": "PERF",
+ "lens_version_seen": "Well-Architected Framework (10-04-2026)",
+ "best_practices": {
+  "PERF01-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Whether requirements match business needs is a judgment made with stakeholders, never visible in config.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Where are latency, throughput and availability targets written down, and who signed off?",
+    "When did the business last confirm they still apply?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF01-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Trade-offs against cost, security or reliability are design decisions recorded outside the code.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which performance gains did you give up for cost or safety, and where is that recorded?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF01-BP03": {
+   "assessability": "partial",
+   "assessability_rationale": "Dashboards and metric alarms show KPIs are being tracked, but whether they are the right KPIs needs a human.",
+   "checks": [
+    {
+     "id": "PERF01-BP03-C1",
+     "intent": "Evidence that workload-level performance indicators are defined as metrics or dashboards.",
+     "resource_types": [
+      "aws_cloudwatch_dashboard",
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "companion_resources": [
+      "aws_cloudwatch_log_metric_filter",
+      "aws_cloudwatch_composite_alarm"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "metric_name",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "At least one dashboard or metric alarm exists (evidence only).",
+     "fail_rule": "No dashboards or metric alarms anywhere in scope; suggests KPIs are not tracked.",
+     "unknown_when": "Monitoring is defined in a module or stack outside the scanned root.",
+     "default_behavior": null,
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_cloudwatch_metric_alarm --count --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Alarms on CPU alone say little about user-facing performance.",
+      "Dashboards may be managed in another repo."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "aws_cloudwatch_dashboard resources",
+    "aws_cloudwatch_metric_alarm on latency, error or throughput metrics",
+    "aws_cloudwatch_log_metric_filter for business metrics"
+   ],
+   "team_questions": [
+    "Which KPIs prove you meet the performance requirements?",
+    "Who reviews them?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF01-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Alarms on latency or saturation show degradation criteria exist, yet suitable thresholds depend on requirements.",
+   "checks": [
+    {
+     "id": "PERF01-BP04-C1",
+     "intent": "Latency or saturation alarms exist and notify something.",
+     "resource_types": [
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "companion_resources": [
+      "aws_cloudwatch_composite_alarm",
+      "aws_cloudwatch_metric_stream"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "metric_name",
+       "operator": "in",
+       "value": [
+        "Latency",
+        "TargetResponseTime",
+        "Duration",
+        "Throttles",
+        "CPUUtilization",
+        "ReadLatency",
+        "WriteLatency",
+        "ApproximateAgeOfOldestMessage"
+       ]
+      },
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "alarm_actions",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Performance-related alarm with at least one alarm action is present.",
+     "fail_rule": "Workload has load balancers, functions or databases but no performance alarms.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved. Alarms using metric_query hide metric_name.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_cloudwatch_metric_alarm --format markdown"
+     },
+     "aws_config_rules": [
+      "cloudwatch-alarm-action-check"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Alarm with no alarm_actions is silent.",
+      "metric_query alarms need the nested query inspected."
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "aws_cloudwatch_metric_alarm threshold, evaluation_periods, datapoints_to_alarm",
+    "anomaly detection alarms via metric_query",
+    "alarm_actions wired to notification or automation"
+   ],
+   "team_questions": [
+    "What degradation level triggers action, and how did you pick the threshold?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "cloudwatch-alarm-action-check"
+    ]
+   }
+  },
+  "PERF02-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Choosing the right compute family and model is a design judgment against workload behavior.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Why this compute type (instance, container, function) for this workload?",
+    "When did you last compare options?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF02-BP02": {
+   "assessability": "static",
+   "assessability_rationale": "Whether compute emits metrics is decided by explicit settings on each compute resource.",
+   "checks": [
+    {
+     "id": "PERF02-BP02-C1",
+     "intent": "ECS clusters have Container Insights enabled.",
+     "resource_types": [
+      "aws_ecs_cluster"
+     ],
+     "companion_resources": [
+      "aws_ecs_account_setting_default"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_ecs_cluster",
+       "attribute_path": "setting",
+       "operator": "contains",
+       "value": {
+        "name": "containerInsights",
+        "value": "enabled"
+       }
+      }
+     ],
+     "pass_rule": "A setting block named containerInsights has value enabled or enhanced.",
+     "fail_rule": "Cluster has no containerInsights setting or it is disabled.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "Container Insights is off unless set at cluster or account level.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_ecs_cluster --format markdown"
+     },
+     "aws_config_rules": [
+      "ecs-container-insights-enabled"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Account-level default can enable it without a per-cluster setting."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "PERF02-BP02-C2",
+     "intent": "EC2 instances and launch templates use detailed monitoring.",
+     "resource_types": [
+      "aws_instance",
+      "aws_launch_template"
+     ],
+     "companion_resources": [
+      "aws_autoscaling_group"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_instance",
+       "attribute_path": "monitoring",
+       "operator": "truthy",
+       "value": null
+      },
+      {
+       "resource_type": "aws_launch_template",
+       "attribute_path": "monitoring.enabled",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "monitoring is true on instance, or monitoring.enabled true on launch template.",
+     "fail_rule": "monitoring omitted or false.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "Basic 5-minute metrics only when omitted.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_instance --where monitoring!=true --format markdown"
+     },
+     "aws_config_rules": [
+      "ec2-instance-detailed-monitoring-enabled"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Detailed monitoring costs extra; low-risk fleets may accept basic."
+     ],
+     "severity": "low"
+    },
+    {
+     "id": "PERF02-BP02-C3",
+     "intent": "Lambda functions have tracing or Lambda Insights for deeper compute telemetry.",
+     "resource_types": [
+      "aws_lambda_function"
+     ],
+     "companion_resources": [
+      "aws_lambda_layer_version"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_lambda_function",
+       "attribute_path": "tracing_config.mode",
+       "operator": "equals",
+       "value": "Active"
+      },
+      {
+       "resource_type": "aws_lambda_function",
+       "attribute_path": "layers",
+       "operator": "contains",
+       "value": "LambdaInsightsExtension"
+      }
+     ],
+     "pass_rule": "tracing_config.mode is Active or the Insights extension layer is attached.",
+     "fail_rule": "Neither is present.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved. Layers often come from variables.",
+     "default_behavior": "Standard Lambda metrics are always on; this check covers deeper telemetry.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_lambda_function --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Default Lambda metrics already exist, so keep severity low."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "ecs-container-insights-enabled",
+     "ec2-instance-detailed-monitoring-enabled"
+    ]
+   }
+  },
+  "PERF02-BP03": {
+   "assessability": "partial",
+   "assessability_rationale": "Config shows sizes chosen, but whether they fit real utilisation needs usage data.",
+   "checks": [
+    {
+     "id": "PERF02-BP03-C1",
+     "intent": "Evidence of right-sizing tooling or explicit sizing parameters.",
+     "resource_types": [
+      "aws_computeoptimizer_enrollment_status",
+      "aws_instance",
+      "aws_lambda_function",
+      "aws_ecs_task_definition"
+     ],
+     "companion_resources": [
+      "aws_launch_template"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_computeoptimizer_enrollment_status",
+       "attribute_path": "status",
+       "operator": "equals",
+       "value": "Active"
+      }
+     ],
+     "pass_rule": "Compute Optimizer is enrolled or sizing is explicit (evidence only).",
+     "fail_rule": "Previous-generation families or default sizes everywhere.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "Lambda memory defaults to 128 MB.",
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_instance --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Utilisation is a runtime fact."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "instance_type, memory_size, cpu/memory on ECS task definitions",
+    "aws_computeoptimizer_enrollment_status",
+    "previous-generation instance families"
+   ],
+   "team_questions": [
+    "How do you check that instance, memory and CPU sizes match real use?",
+    "Who acts on right-sizing recommendations?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF02-BP04": {
+   "assessability": "static",
+   "assessability_rationale": "Dynamic scaling is declared through scaling policies and targets on each scalable resource.",
+   "checks": [
+    {
+     "id": "PERF02-BP04-C1",
+     "intent": "Each Auto Scaling group has a scaling policy or scheduled action.",
+     "resource_types": [
+      "aws_autoscaling_group"
+     ],
+     "companion_resources": [
+      "aws_autoscaling_policy",
+      "aws_autoscaling_schedule",
+      "aws_appautoscaling_policy"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_policy",
+       "attribute_path": "policy_type",
+       "operator": "in",
+       "value": [
+        "TargetTrackingScaling",
+        "StepScaling",
+        "PredictiveScaling"
+       ]
+      }
+     ],
+     "pass_rule": "ASG with min_size < max_size has a policy referencing it.",
+     "fail_rule": "ASG with a size range but no policy.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved. Policies in other modules may attach by name.",
+     "default_behavior": "No scaling happens without a policy.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_autoscaling_group --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Fixed-size ASGs for self-healing are legitimate.",
+      "Policy may live in another module and reference the group by name."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "PERF02-BP04-C2",
+     "intent": "ECS services and DynamoDB tables scale via Application Auto Scaling or on-demand billing.",
+     "resource_types": [
+      "aws_ecs_service",
+      "aws_dynamodb_table"
+     ],
+     "companion_resources": [
+      "aws_appautoscaling_target",
+      "aws_appautoscaling_policy"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_dynamodb_table",
+       "attribute_path": "billing_mode",
+       "operator": "equals",
+       "value": "PAY_PER_REQUEST"
+      },
+      {
+       "resource_type": "aws_appautoscaling_target",
+       "attribute_path": "service_namespace",
+       "operator": "in",
+       "value": [
+        "ecs",
+        "dynamodb",
+        "lambda"
+       ]
+      }
+     ],
+     "pass_rule": "On-demand billing, or an appautoscaling target and policy for the resource.",
+     "fail_rule": "Provisioned capacity or fixed desired_count with no target.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "billing_mode defaults to PROVISIONED.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_appautoscaling_target --format markdown"
+     },
+     "aws_config_rules": [
+      "dynamodb-autoscaling-enabled"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "ECS desired_count is often ignored via lifecycle ignore_changes when autoscaling is on."
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "dynamodb-autoscaling-enabled"
+    ]
+   }
+  },
+  "PERF02-BP05": {
+   "assessability": "partial",
+   "assessability_rationale": "Accelerated instance families show accelerators are used, but whether they are warranted depends on the workload.",
+   "checks": [
+    {
+     "id": "PERF02-BP05-C1",
+     "intent": "Evidence of accelerator-capable instance types where the workload is ML or graphics heavy.",
+     "resource_types": [
+      "aws_instance",
+      "aws_launch_template",
+      "aws_sagemaker_endpoint_configuration"
+     ],
+     "companion_resources": [
+      "aws_batch_compute_environment",
+      "aws_eks_node_group"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_instance",
+       "attribute_path": "instance_type",
+       "operator": "matches",
+       "value": "^(g|p|inf|trn|f|dl)[0-9]"
+      }
+     ],
+     "pass_rule": "Accelerated family used (evidence only).",
+     "fail_rule": "Nothing fails on its own.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_instance --where instance_type~g* --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Absence is fine for non-accelerated workloads."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "instance_type families g*, p*, inf*, trn*, f*, dl*",
+    "aws_sagemaker_endpoint_configuration instance types"
+   ],
+   "team_questions": [
+    "Does any workload (ML, video, HPC) benefit from accelerators, and has that been tested?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF03-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Matching a data store to access patterns is a design decision, not a config property.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Why this database or store for each data set?",
+    "What access pattern does each one serve?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF03-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Tuning options (storage type, IOPS, parameter groups) are visible, but good values depend on workload.",
+   "checks": [
+    {
+     "id": "PERF03-BP02-C1",
+     "intent": "RDS storage and capacity options are set explicitly.",
+     "resource_types": [
+      "aws_db_instance",
+      "aws_rds_cluster",
+      "aws_dynamodb_table"
+     ],
+     "companion_resources": [
+      "aws_db_parameter_group",
+      "aws_rds_cluster_parameter_group"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "storage_type",
+       "operator": "in",
+       "value": [
+        "gp3",
+        "io1",
+        "io2"
+       ]
+      }
+     ],
+     "pass_rule": "Current-generation storage type chosen (evidence only).",
+     "fail_rule": "Legacy standard storage on a performance-sensitive instance.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "Depends on engine and size when omitted.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_db_instance --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Default differs by engine and allocated size."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "storage_type gp3/io2 and iops on RDS",
+    "parameter group overrides",
+    "DynamoDB billing_mode and table_class",
+    "ElastiCache node type"
+   ],
+   "team_questions": [
+    "Which data store settings did you tune and from what evidence?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF03-BP03": {
+   "assessability": "static",
+   "assessability_rationale": "Database telemetry is switched on by explicit settings per data store.",
+   "checks": [
+    {
+     "id": "PERF03-BP03-C1",
+     "intent": "RDS instances and cluster instances have Performance Insights on.",
+     "resource_types": [
+      "aws_db_instance",
+      "aws_rds_cluster_instance"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "performance_insights_enabled",
+       "operator": "truthy",
+       "value": null
+      },
+      {
+       "resource_type": "aws_rds_cluster_instance",
+       "attribute_path": "performance_insights_enabled",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "performance_insights_enabled is true.",
+     "fail_rule": "Omitted or false.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "Disabled when omitted.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_db_instance --where performance_insights_enabled!=true --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Unsupported on some small classes such as t2.",
+      "Aurora Serverless v1 has no Performance Insights."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "PERF03-BP03-C2",
+     "intent": "RDS enhanced monitoring has a non-zero interval and role.",
+     "resource_types": [
+      "aws_db_instance",
+      "aws_rds_cluster_instance"
+     ],
+     "companion_resources": [
+      "aws_iam_role"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "monitoring_interval",
+       "operator": "gte",
+       "value": 1
+      },
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "monitoring_role_arn",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "monitoring_interval >= 1 and role set.",
+     "fail_rule": "monitoring_interval is 0 or omitted.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "0 (off) when omitted.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_db_instance --where monitoring_interval=0 --format markdown"
+     },
+     "aws_config_rules": [
+      "rds-enhanced-monitoring-enabled"
+     ],
+     "prowler_checks": [
+      "rds_instance_enhanced_monitoring_enabled"
+     ],
+     "traps": [],
+     "severity": "low"
+    },
+    {
+     "id": "PERF03-BP03-C3",
+     "intent": "DynamoDB tables emit contributor-level telemetry.",
+     "resource_types": [
+      "aws_dynamodb_table"
+     ],
+     "companion_resources": [
+      "aws_dynamodb_contributor_insights"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_dynamodb_contributor_insights",
+       "attribute_path": "table_name",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Contributor Insights resource targets the table.",
+     "fail_rule": "No Contributor Insights resource for a busy table.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "Off when omitted.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_dynamodb_table --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Costs scale with request volume."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [],
+   "external_mappings": {
+    "prowler": [
+     "rds_instance_enhanced_monitoring_enabled"
+    ],
+    "aws_config": [
+     "rds-enhanced-monitoring-enabled"
+    ]
+   }
+  },
+  "PERF03-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Replicas, proxies and indexes are visible, but whether queries are fast needs query-level evidence.",
+   "checks": [
+    {
+     "id": "PERF03-BP04-C1",
+     "intent": "Read scaling or query acceleration constructs exist for data stores.",
+     "resource_types": [
+      "aws_db_instance",
+      "aws_rds_cluster",
+      "aws_db_proxy",
+      "aws_dynamodb_table",
+      "aws_dax_cluster"
+     ],
+     "companion_resources": [
+      "aws_rds_cluster_instance"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_db_proxy",
+       "attribute_path": "name",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Replica, proxy, DAX or index present (evidence only).",
+     "fail_rule": "Single instance with no read scaling for a read-heavy workload.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_db_proxy --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Need the read/write ratio to judge."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "read replicas via replicate_source_db",
+    "aws_db_proxy",
+    "DynamoDB secondary indexes",
+    "aws_dax_cluster"
+   ],
+   "team_questions": [
+    "How do you find and fix slow queries?",
+    "Which tables or indexes were added for query speed?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF03-BP05": {
+   "assessability": "partial",
+   "assessability_rationale": "Cache resources show caching exists; whether application code uses them is outside config.",
+   "checks": [
+    {
+     "id": "PERF03-BP05-C1",
+     "intent": "A caching layer is provisioned in front of data or content.",
+     "resource_types": [
+      "aws_elasticache_replication_group",
+      "aws_elasticache_cluster",
+      "aws_dax_cluster",
+      "aws_cloudfront_distribution",
+      "aws_api_gateway_stage"
+     ],
+     "companion_resources": [
+      "aws_memorydb_cluster"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_api_gateway_stage",
+       "attribute_path": "cache_cluster_enabled",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "At least one cache construct exists (evidence only).",
+     "fail_rule": "No cache resource while workload has a database and public API.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "API Gateway stage cache is off when omitted.",
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_elasticache_replication_group --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "A cache can exist yet go unused by the app."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "aws_elasticache_replication_group",
+    "aws_dax_cluster",
+    "aws_cloudfront_distribution cache policies",
+    "aws_api_gateway_stage cache_cluster_enabled"
+   ],
+   "team_questions": [
+    "Which reads are cached, with what TTL and invalidation?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF04-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Understanding network impact is an analysis task using measurements and architecture knowledge.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What latency and bandwidth do users and services see between tiers and regions?",
+    "Where is the network the bottleneck?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF04-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Network feature use (endpoints, accelerators, enhanced networking) is visible, but fit depends on traffic.",
+   "checks": [
+    {
+     "id": "PERF04-BP02-C1",
+     "intent": "VPC gateway endpoints exist for S3 and DynamoDB when used from private subnets.",
+     "resource_types": [
+      "aws_vpc_endpoint"
+     ],
+     "companion_resources": [
+      "aws_route_table"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_vpc_endpoint",
+       "attribute_path": "service_name",
+       "operator": "matches",
+       "value": "\\.(s3|dynamodb)$"
+      },
+      {
+       "resource_type": "aws_vpc_endpoint",
+       "attribute_path": "vpc_endpoint_type",
+       "operator": "equals",
+       "value": "Gateway"
+      }
+     ],
+     "pass_rule": "Gateway endpoint present for the used service (evidence only).",
+     "fail_rule": "Private subnets reach S3 or DynamoDB through NAT with no endpoint.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved. service_name is often built from data.aws_region.",
+     "default_behavior": "vpc_endpoint_type defaults to Gateway.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_vpc_endpoint --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Interface endpoints use a different service_name suffix."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "aws_vpc_endpoint gateway types for S3 and DynamoDB",
+    "aws_globalaccelerator_accelerator",
+    "placement groups"
+   ],
+   "team_questions": [
+    "Which AWS networking features did you evaluate, and which did you reject?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF04-BP03": {
+   "assessability": "partial",
+   "assessability_rationale": "Dedicated links and VPNs are declared in config, but whether they are needed depends on hybrid requirements.",
+   "checks": [
+    {
+     "id": "PERF04-BP03-C1",
+     "intent": "Hybrid connectivity is provisioned via Direct Connect or VPN.",
+     "resource_types": [
+      "aws_dx_connection",
+      "aws_dx_gateway",
+      "aws_vpn_connection",
+      "aws_vpn_gateway"
+     ],
+     "companion_resources": [
+      "aws_ec2_transit_gateway",
+      "aws_customer_gateway"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_vpn_connection",
+       "attribute_path": "type",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Link resource present (evidence only).",
+     "fail_rule": "Not applicable when there is no hybrid need.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": null,
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_vpn_connection --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Many workloads have no hybrid need."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "aws_dx_connection and aws_dx_gateway",
+    "aws_vpn_connection",
+    "aws_ec2_transit_gateway"
+   ],
+   "team_questions": [
+    "Do you need predictable bandwidth or latency to on-premises, and which link provides it?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF04-BP04": {
+   "assessability": "static",
+   "assessability_rationale": "Load balancer spread and registration are declared in config.",
+   "checks": [
+    {
+     "id": "PERF04-BP04-C1",
+     "intent": "Application and network load balancers span at least two subnets in different AZs.",
+     "resource_types": [
+      "aws_lb"
+     ],
+     "companion_resources": [
+      "aws_subnet"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_lb",
+       "attribute_path": "subnets",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "subnets or subnet_mapping has 2 or more distinct-AZ subnets.",
+     "fail_rule": "Single subnet.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved. Subnet AZs need resolving.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_lb --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "NLB cross_zone defaults to off."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "PERF04-BP04-C2",
+     "intent": "Auto Scaling groups and ECS services serving traffic register with a target group.",
+     "resource_types": [
+      "aws_autoscaling_group",
+      "aws_ecs_service",
+      "aws_autoscaling_attachment"
+     ],
+     "companion_resources": [
+      "aws_lb_target_group_attachment"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "target_group_arns",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_ecs_service",
+       "attribute_path": "load_balancer",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "target_group_arns, traffic_source or load_balancer block present.",
+     "fail_rule": "Several instances serve traffic but none is registered.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_autoscaling_group --format markdown"
+     },
+     "aws_config_rules": [
+      "autoscaling-group-elb-healthcheck-required"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Worker groups legitimately lack a load balancer."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "elb-cross-zone-load-balancing-enabled",
+     "autoscaling-group-elb-healthcheck-required"
+    ]
+   }
+  },
+  "PERF04-BP05": {
+   "assessability": "static",
+   "assessability_rationale": "Protocol choices (HTTP/2, HTTP/3) are explicit attributes.",
+   "checks": [
+    {
+     "id": "PERF04-BP05-C1",
+     "intent": "Application load balancers keep HTTP/2 enabled.",
+     "resource_types": [
+      "aws_lb"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_lb",
+       "attribute_path": "enable_http2",
+       "operator": "not_equals",
+       "value": false
+      }
+     ],
+     "pass_rule": "enable_http2 omitted or true.",
+     "fail_rule": "enable_http2 = false on an application LB.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "true when omitted.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_lb --where enable_http2=false --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Applies to application type only."
+     ],
+     "severity": "low"
+    },
+    {
+     "id": "PERF04-BP05-C2",
+     "intent": "CloudFront distributions allow HTTP/2 or newer.",
+     "resource_types": [
+      "aws_cloudfront_distribution"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudfront_distribution",
+       "attribute_path": "http_version",
+       "operator": "in",
+       "value": [
+        "http2",
+        "http2and3",
+        "http3"
+       ]
+      }
+     ],
+     "pass_rule": "http_version is http2 or newer.",
+     "fail_rule": "http_version = http1.1.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "http2 when omitted.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_cloudfront_distribution --where http_version=http1.1 --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF04-BP06": {
+   "assessability": "partial",
+   "assessability_rationale": "Region and edge placement are visible, but the right location depends on user and data geography.",
+   "checks": [
+    {
+     "id": "PERF04-BP06-C1",
+     "intent": "Edge delivery used for geographically spread users.",
+     "resource_types": [
+      "aws_cloudfront_distribution",
+      "aws_globalaccelerator_accelerator"
+     ],
+     "companion_resources": [
+      "aws_route53_record"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudfront_distribution",
+       "attribute_path": "price_class",
+       "operator": "not_equals",
+       "value": "PriceClass_100"
+      }
+     ],
+     "pass_rule": "Edge service present with matching reach (evidence only).",
+     "fail_rule": "Global audience served from one region with no edge layer.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "price_class defaults to PriceClass_All.",
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_cloudfront_distribution --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Audience location is not in Terraform."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "provider region",
+    "aws_cloudfront_distribution price_class",
+    "aws_globalaccelerator_accelerator",
+    "multi-region replicas"
+   ],
+   "team_questions": [
+    "Where are your users and data, and why is the workload in this region?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF04-BP07": {
+   "assessability": "process",
+   "assessability_rationale": "Tuning network configuration against measurements is an operating practice.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which network metrics do you review, and what changes did they drive?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF05-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Telemetry resources show monitoring is set up, but whether it covers the critical paths needs a human view.",
+   "checks": [
+    {
+     "id": "PERF05-BP01-C1",
+     "intent": "Tracing or synthetic monitoring covers critical paths.",
+     "resource_types": [
+      "aws_xray_sampling_rule",
+      "aws_synthetics_canary",
+      "aws_lambda_function",
+      "aws_api_gateway_stage"
+     ],
+     "companion_resources": [
+      "aws_cloudwatch_dashboard"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_api_gateway_stage",
+       "attribute_path": "xray_tracing_enabled",
+       "operator": "truthy",
+       "value": null
+      },
+      {
+       "resource_type": "aws_lambda_function",
+       "attribute_path": "tracing_config.mode",
+       "operator": "equals",
+       "value": "Active"
+      }
+     ],
+     "pass_rule": "Tracing enabled on request-path resources (evidence only).",
+     "fail_rule": "No tracing or canaries on a public API.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "Tracing off when omitted.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_api_gateway_stage --where xray_tracing_enabled!=true --format markdown"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Third-party APM is invisible to Terraform."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "aws_cloudwatch_dashboard",
+    "tracing_config on functions",
+    "aws_synthetics_canary",
+    "aws_cloudwatch_metric_alarm"
+   ],
+   "team_questions": [
+    "Which user journeys or components are most performance-critical, and how are they monitored?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF05-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Performance testing is an activity done with tools and traffic, not a config setting.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "How and how often do you load test, and against what target?",
+    "Is the test environment production-like?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "PERF05-BP03": {
+   "assessability": "partial",
+   "assessability_rationale": "Alarm actions that trigger scaling or runbooks show automation exists, but remediation quality is runtime.",
+   "checks": [
+    {
+     "id": "PERF05-BP03-C1",
+     "intent": "Performance alarms trigger automated actions beyond notification.",
+     "resource_types": [
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "companion_resources": [
+      "aws_autoscaling_policy",
+      "aws_cloudwatch_event_rule",
+      "aws_ssm_association"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "alarm_actions",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "alarm_actions references a scaling policy, automation or Lambda (evidence only).",
+     "fail_rule": "All alarms only notify, or have no actions.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved. Action ARNs from variables hide the target type.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_cloudwatch_metric_alarm --format markdown"
+     },
+     "aws_config_rules": [
+      "cloudwatch-alarm-action-check"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "An SNS topic may feed a Lambda defined elsewhere."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "alarm_actions pointing to scaling policies or automation",
+    "aws_cloudwatch_event_rule remediation targets",
+    "aws_ssm_association"
+   ],
+   "team_questions": [
+    "Which performance problems fix themselves, and which need a person?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "cloudwatch-alarm-action-check"
+    ]
+   }
+  },
+  "PERF05-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Versions and update settings are visible, but how current is current depends on the vendor's lifecycle.",
+   "checks": [
+    {
+     "id": "PERF05-BP04-C1",
+     "intent": "Managed data stores take minor version upgrades automatically.",
+     "resource_types": [
+      "aws_db_instance",
+      "aws_elasticache_replication_group"
+     ],
+     "companion_resources": [
+      "aws_rds_cluster_instance"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "auto_minor_version_upgrade",
+       "operator": "not_equals",
+       "value": false
+      },
+      {
+       "resource_type": "aws_elasticache_replication_group",
+       "attribute_path": "auto_minor_version_upgrade",
+       "operator": "not_equals",
+       "value": false
+      }
+     ],
+     "pass_rule": "auto_minor_version_upgrade omitted or true.",
+     "fail_rule": "Explicitly false.",
+     "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
+     "default_behavior": "true when omitted.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db <db> --kind resource --type aws_db_instance --where auto_minor_version_upgrade=false --format markdown"
+     },
+     "aws_config_rules": [
+      "rds-automatic-minor-version-upgrade-enabled"
+     ],
+     "prowler_checks": [
+      "rds_instance_minor_version_upgrade_enabled"
+     ],
+     "traps": [
+      "Teams pin versions on purpose; confirm there is a patch cadence."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "runtime on aws_lambda_function",
+    "engine_version and auto_minor_version_upgrade",
+    "EKS cluster version",
+    "AMI sources"
+   ],
+   "team_questions": [
+    "How do you learn about and adopt new instance types, runtimes and service features?"
+   ],
+   "external_mappings": {
+    "prowler": [
+     "rds_instance_minor_version_upgrade_enabled"
+    ],
+    "aws_config": [
+     "rds-automatic-minor-version-upgrade-enabled"
+    ]
+   }
+  },
+  "PERF05-BP05": {
+   "assessability": "process",
+   "assessability_rationale": "Regular metric reviews are a team habit, not visible in config.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "How often do you review performance metrics, who attends, and what gets changed afterwards?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  }
+ }
+}
