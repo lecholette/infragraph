@@ -48,7 +48,8 @@ _RAW_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(?:pass|pwd|creds?)(?![A-Za-z0-9])", 
 # action literals (`"secretsmanager:GetSecretValue"`) can't carry a value: blanked. ARN literals can: only the
 # service and resource-type segments are masked, the rest is still checked.
 _IAM_ACTION_RE = re.compile(r"\"(?:secretsmanager|sts|ssm|kms|iam|s3|ec2|logs):[A-Za-z0-9*]+\"")
-_ARN_SEGMENT_RE = re.compile(r"(?<=arn:)([^\"]*?)(secretsmanager|:secret:)", re.IGNORECASE)
+_ARN_TOKEN_RE = re.compile(r"\"arn:[^\"\s]*\"")
+_ARN_SEGMENT_RE = re.compile(r"secretsmanager|:secret:", re.IGNORECASE)
 _SENSITIVE_FN_RE = re.compile(r"(?<![A-Za-z0-9_])sensitive\s*\(")
 _PLAIN_FLAG_RE = re.compile(r"^(?:\$\{)?\s*(?:true|false)\s*\}?$")
 _DEP_OUTPUT_RE = re.compile(r"\bdependency\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.([A-Za-z_][A-Za-z0-9_]*)")
@@ -606,10 +607,10 @@ class _Scrubber:
         literals, heredoc bodies and object keys included, looks secret, it references nothing secret and it
         has no sensitive() call. No parsing: a substring match on the whole text, erring toward redacting."""
         probe = _IAM_ACTION_RE.sub('""', text)
-        while (masked := _ARN_SEGMENT_RE.sub(lambda m: m.group(1) + ":x:", probe)) != probe:
-            probe = masked
-        # reference names are not values; whether a referenced value is secret is _secret_expr's call
-        for ref in extract_refs_with_meta(text if "${" in text else "${" + text + "}").refs:
+        probe = _ARN_TOKEN_RE.sub(lambda m: _ARN_SEGMENT_RE.sub(":x:", m.group(0)), probe)
+        # reference names are not values; whether a referenced value is secret is _secret_expr's call.
+        # Only text that is an expression has references: plain text is never parsed as one.
+        for ref in extract_refs_with_meta(text).refs if "${" in text else ():
             probe = re.sub(r"(?<![\w.])" + re.escape(ref) + r"(?![\w])", "ref", probe)
         return (
             SENSITIVE_KEY_RE.search(probe) is not None

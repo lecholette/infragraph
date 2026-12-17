@@ -129,3 +129,18 @@ def test_bare_keys_heredoc_and_directives_are_redacted_and_iam_policy_kept(tmp_p
     for lit in ("LIT_PASS", "LIT_PWD", "LIT_CREDS", "LIT_TPLPASS", "LIT_HDPASS", "LIT_DIRX"):
         assert lit not in blob + shown, lit
     assert "secretsmanager:GetSecretValue" in blob and "Deny" in blob
+
+
+def test_plain_text_is_never_parsed_for_reference_names_and_arn_masking_stays_inside_arns(tmp_path):
+    from infragraph_slicer import sensitivity
+
+    scrub = sensitivity._Scrubber.__new__(sensitivity._Scrubber)
+    scrub._secret_expr = lambda text: False  # type: ignore[method-assign]
+    # a plain heredoc that looks like a reference must not mask its own secret word
+    assert scrub._redact_raw("aws_secret.password\nLIT_HD\n")
+    # ARN masking only inside a complete quoted ARN token: a keyword after it is still caught
+    assert scrub._redact_raw('${jsonencode({R = "arn:aws:secretsmanager:*:*:secret:x", P = "password=LIT"})}')
+    # a whitespace-split pseudo-ARN does not mask the keyword
+    assert scrub._redact_raw('${"arn:aws: password=LIT"}')
+    # a real secretsmanager ARN and a reference name with "secret" in it stay verbatim
+    assert not scrub._redact_raw('${jsonencode({R = "arn:aws:secretsmanager:us-east-1:1:secret:x", S = aws_secretsmanager_secret.i.arn})}')
