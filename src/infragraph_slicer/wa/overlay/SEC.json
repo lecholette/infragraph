@@ -36,7 +36,15 @@
           "scope": "org",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_organizations_organization"
+              ],
+              "display": "query --type aws_organizations_organization",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "ACCOUNT_PART_OF_ORGANIZATIONS"
@@ -140,7 +148,15 @@
           "scope": "org",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_organizations_policy --count"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_organizations_policy"
+              ],
+              "display": "query --type aws_organizations_policy",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "SECURITYHUB_ENABLED"
@@ -231,7 +247,15 @@
           "scope": "account",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_iam_user_login_profile --count"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_iam_user_login_profile"
+              ],
+              "display": "query --type aws_iam_user_login_profile",
+              "rows": "inventory"
+            }
           },
           "aws_config_rules": [
             "IAM_PASSWORD_POLICY",
@@ -307,7 +331,15 @@
             "rule_ids": [
               "CLI004"
             ],
-            "query": "infragraph-slicer query --db g.db --type aws_iam_access_key --count"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_iam_access_key"
+              ],
+              "display": "query --type aws_iam_access_key",
+              "rows": "inventory"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -347,7 +379,17 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_instance",
+                "--where",
+                "iam_instance_profile?"
+              ],
+              "display": "query --type aws_instance --where 'iam_instance_profile?'",
+              "rows": "compliant"
+            }
           },
           "aws_config_rules": [
             "EC2_INSTANCE_PROFILE_ATTACHED"
@@ -411,7 +453,17 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_lambda_function --where 'environment.variables?' --count"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_lambda_function",
+                "--where",
+                "environment.variables?"
+              ],
+              "display": "query --type aws_lambda_function --where 'environment.variables?'",
+              "rows": "inventory"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [
@@ -448,7 +500,18 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_db_instance",
+                "--where",
+                "password?"
+              ],
+              "display": "query --type aws_db_instance --where 'password?'",
+              "rows": "violations",
+              "unset": "compliant"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -507,7 +570,15 @@
           "scope": "account",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_ssoadmin_permission_set"
+              ],
+              "display": "query --type aws_ssoadmin_permission_set",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -557,7 +628,15 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_secretsmanager_secret_rotation --count"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_secretsmanager_secret_rotation"
+              ],
+              "display": "query --type aws_secretsmanager_secret_rotation",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "SECRETSMANAGER_ROTATION_ENABLED_CHECK",
@@ -626,7 +705,14 @@
               "EXP004",
               "EXP005"
             ],
-            "query": "infragraph-slicer exposure --db g.db --min-severity high"
+            "query": {
+              "command": "exposure",
+              "args": [
+                "--min-severity",
+                "high"
+              ],
+              "display": "exposure --min-severity high"
+            }
           },
           "aws_config_rules": [
             "IAM_POLICY_NO_STATEMENTS_WITH_ADMIN_ACCESS",
@@ -666,7 +752,14 @@
             "rule_ids": [
               "EXP005"
             ],
-            "query": null
+            "query": {
+              "command": "exposure",
+              "args": [
+                "--min-severity",
+                "high"
+              ],
+              "display": "exposure --min-severity high"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -724,7 +817,15 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_iam_user_policy* --count"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_iam_user_policy*"
+              ],
+              "display": "query --type 'aws_iam_user_policy*'",
+              "rows": "inventory"
+            }
           },
           "aws_config_rules": [
             "IAM_GROUP_HAS_USERS_CHECK",
@@ -796,7 +897,14 @@
               "EXP003",
               "EXP006"
             ],
-            "query": "infragraph-slicer exposure --db g.db --min-severity high"
+            "query": {
+              "command": "exposure",
+              "args": [
+                "--min-severity",
+                "high"
+              ],
+              "display": "exposure --min-severity high"
+            }
           },
           "aws_config_rules": [
             "S3_BUCKET_PUBLIC_READ_PROHIBITED",
@@ -832,7 +940,15 @@
           "scope": "region",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_accessanalyzer_analyzer --count"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_accessanalyzer_analyzer"
+              ],
+              "display": "query --type aws_accessanalyzer_analyzer",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -889,7 +1005,18 @@
           "scope": "org",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_ram_resource_share --where allow_external_principals!=false"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_ram_resource_share",
+                "--where",
+                "allow_external_principals!=false"
+              ],
+              "display": "query --type aws_ram_resource_share --where 'allow_external_principals!=false'",
+              "rows": "violations",
+              "unset": "violation"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -943,7 +1070,14 @@
               "EXP003",
               "EXP006"
             ],
-            "query": "infragraph-slicer exposure --db g.db --min-severity high"
+            "query": {
+              "command": "exposure",
+              "args": [
+                "--min-severity",
+                "high"
+              ],
+              "display": "exposure --min-severity high"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -1005,7 +1139,18 @@
             "rule_ids": [
               "HRD007"
             ],
-            "query": "infragraph-slicer query --db g.db --type aws_cloudtrail --where is_multi_region_trail!=true"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_cloudtrail",
+                "--where",
+                "is_multi_region_trail!=true"
+              ],
+              "display": "query --type aws_cloudtrail --where 'is_multi_region_trail!=true'",
+              "rows": "violations",
+              "unset": "violation"
+            }
           },
           "aws_config_rules": [
             "MULTI_REGION_CLOUD_TRAIL_ENABLED",
@@ -1045,7 +1190,16 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_flow_log --count"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_flow_log"
+              ],
+              "display": "query --type aws_flow_log",
+              "rows": "evidence",
+              "absent": "fail"
+            }
           },
           "aws_config_rules": [
             "VPC_FLOW_LOGS_ENABLED"
@@ -1080,7 +1234,18 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_lb --where access_logs.enabled!=true"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_lb",
+                "--where",
+                "access_logs.enabled!=true"
+              ],
+              "display": "query --type aws_lb --where 'access_logs.enabled!=true'",
+              "rows": "violations",
+              "unset": "violation"
+            }
           },
           "aws_config_rules": [
             "ELB_LOGGING_ENABLED"
@@ -1129,7 +1294,17 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_api_gateway_stage",
+                "--where",
+                "access_log_settings?"
+              ],
+              "display": "query --type aws_api_gateway_stage --where 'access_log_settings?'",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "API_GW_EXECUTION_LOGGING_ENABLED",
@@ -1219,7 +1394,15 @@
           "scope": "region",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_guardduty_detector --count"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_guardduty_detector"
+              ],
+              "display": "query --type aws_guardduty_detector",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "GUARDDUTY_ENABLED_CENTRALIZED",
@@ -1297,7 +1480,18 @@
               "HRD003",
               "EXP001"
             ],
-            "query": "infragraph-slicer query --db g.db --type aws_db_instance --where publicly_accessible=true"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_db_instance",
+                "--where",
+                "publicly_accessible=true"
+              ],
+              "display": "query --type aws_db_instance --where publicly_accessible=true",
+              "rows": "violations",
+              "unset": "compliant"
+            }
           },
           "aws_config_rules": [
             "RDS_INSTANCE_PUBLIC_ACCESS_CHECK",
@@ -1337,7 +1531,15 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_lambda_function"
+              ],
+              "display": "query --type aws_lambda_function",
+              "rows": "inventory"
+            }
           },
           "aws_config_rules": [
             "LAMBDA_INSIDE_VPC"
@@ -1449,7 +1651,14 @@
               "EXP001",
               "EXP007"
             ],
-            "query": "infragraph-slicer exposure --db g.db --min-severity medium"
+            "query": {
+              "command": "exposure",
+              "args": [
+                "--min-severity",
+                "medium"
+              ],
+              "display": "exposure --min-severity medium"
+            }
           },
           "aws_config_rules": [
             "RESTRICTED_INCOMING_TRAFFIC",
@@ -1488,7 +1697,15 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_default_security_group"
+              ],
+              "display": "query --type aws_default_security_group",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "VPC_DEFAULT_SECURITY_GROUP_CLOSED"
@@ -1553,7 +1770,15 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_wafv2_web_acl_association --count"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_wafv2_web_acl_association"
+              ],
+              "display": "query --type aws_wafv2_web_acl_association",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "ALB_WAF_ENABLED",
@@ -1649,7 +1874,15 @@
           "scope": "region",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_shield_protection"
+              ],
+              "display": "query --type aws_shield_protection",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "GUARDDUTY_ENABLED_CENTRALIZED",
@@ -1708,7 +1941,18 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_ecr_repository --where image_scanning_configuration.scan_on_push!=true"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_ecr_repository",
+                "--where",
+                "image_scanning_configuration.scan_on_push!=true"
+              ],
+              "display": "query --type aws_ecr_repository --where 'image_scanning_configuration.scan_on_push!=true'",
+              "rows": "violations",
+              "unset": "violation"
+            }
           },
           "aws_config_rules": [
             "ECR_PRIVATE_IMAGE_SCANNING_ENABLED",
@@ -1747,7 +1991,18 @@
             "rule_ids": [
               "HRD004"
             ],
-            "query": "infragraph-slicer query --db g.db --type aws_instance --where 'metadata_options.http_tokens!=required'"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_instance",
+                "--where",
+                "metadata_options.http_tokens!=required"
+              ],
+              "display": "query --type aws_instance --where 'metadata_options.http_tokens!=required'",
+              "rows": "violations",
+              "unset": "violation"
+            }
           },
           "aws_config_rules": [
             "EC2_IMDSV2_CHECK"
@@ -1814,7 +2069,18 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_ecr_repository",
+                "--where",
+                "image_tag_mutability!=IMMUTABLE"
+              ],
+              "display": "query --type aws_ecr_repository --where 'image_tag_mutability!=IMMUTABLE'",
+              "rows": "violations",
+              "unset": "violation"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -1869,7 +2135,8 @@
             "rule_ids": [
               "EXP001"
             ],
-            "query": null
+            "query": null,
+            "query_reason": "Needs security group rule analysis per instance; the exposure rules cover the network paths."
           },
           "aws_config_rules": [
             "EC2_INSTANCE_MANAGED_BY_SSM",
@@ -1924,7 +2191,15 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_lambda_code_signing_config"
+              ],
+              "display": "query --type aws_lambda_code_signing_config",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -1975,7 +2250,15 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_ssm_association"
+              ],
+              "display": "query --type aws_ssm_association",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "EC2_MANAGEDINSTANCE_ASSOCIATION_COMPLIANCE_STATUS_CHECK",
@@ -2044,7 +2327,8 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": null,
+            "query_reason": "Data classification tags follow an organization-defined scheme; no single attribute test expresses it."
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -2093,7 +2377,15 @@
           "scope": "region",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_macie2_account"
+              ],
+              "display": "query --type aws_macie2_account",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -2141,7 +2433,15 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_s3_bucket_lifecycle_configuration"
+              ],
+              "display": "query --type aws_s3_bucket_lifecycle_configuration",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "CW_LOGGROUP_RETENTION_PERIOD_CHECK"
@@ -2191,7 +2491,18 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_kms_key --where enable_key_rotation!=true"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_kms_key",
+                "--where",
+                "enable_key_rotation!=true"
+              ],
+              "display": "query --type aws_kms_key --where 'enable_key_rotation!=true'",
+              "rows": "violations",
+              "unset": "violation"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [
@@ -2227,7 +2538,14 @@
             "rule_ids": [
               "HRD008"
             ],
-            "query": "infragraph-slicer exposure --db g.db --min-severity medium"
+            "query": {
+              "command": "exposure",
+              "args": [
+                "--min-severity",
+                "medium"
+              ],
+              "display": "exposure --min-severity medium"
+            }
           },
           "aws_config_rules": [
             "IAM_CUSTOMER_POLICY_BLOCKED_KMS_ACTIONS",
@@ -2314,7 +2632,18 @@
             "rule_ids": [
               "HRD002"
             ],
-            "query": "infragraph-slicer query --db g.db --type aws_db_instance --where storage_encrypted!=true"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_db_instance",
+                "--where",
+                "storage_encrypted!=true"
+              ],
+              "display": "query --type aws_db_instance --where 'storage_encrypted!=true'",
+              "rows": "violations",
+              "unset": "violation"
+            }
           },
           "aws_config_rules": [
             "RDS_STORAGE_ENCRYPTED",
@@ -2426,7 +2755,15 @@
             "rule_ids": [
               "HRD006"
             ],
-            "query": "infragraph-slicer query --db g.db --type aws_s3_bucket_server_side_encryption_configuration --count"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_s3_bucket_server_side_encryption_configuration"
+              ],
+              "display": "query --type aws_s3_bucket_server_side_encryption_configuration",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "S3_BUCKET_SERVER_SIDE_ENCRYPTION_ENABLED",
@@ -2507,7 +2844,18 @@
               "HRD001",
               "EXP002"
             ],
-            "query": "infragraph-slicer query --db g.db --type aws_s3_bucket_public_access_block --where block_public_policy!=true"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_s3_bucket_public_access_block",
+                "--where",
+                "block_public_policy!=true"
+              ],
+              "display": "query --type aws_s3_bucket_public_access_block --where 'block_public_policy!=true'",
+              "rows": "violations",
+              "unset": "violation"
+            }
           },
           "aws_config_rules": [
             "S3_BUCKET_LEVEL_PUBLIC_ACCESS_PROHIBITED",
@@ -2548,7 +2896,18 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_s3_bucket",
+                "--where",
+                "versioning.enabled!=true"
+              ],
+              "display": "query --type aws_s3_bucket --where 'versioning.enabled!=true'",
+              "rows": "violations",
+              "unset": "violation"
+            }
           },
           "aws_config_rules": [
             "S3_BUCKET_VERSIONING_ENABLED"
@@ -2618,7 +2977,15 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_acm_certificate"
+              ],
+              "display": "query --type aws_acm_certificate",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [
             "ACM_CERTIFICATE_EXPIRATION_CHECK",
@@ -2695,7 +3062,18 @@
             "rule_ids": [
               "HRD005"
             ],
-            "query": "infragraph-slicer query --db g.db --type aws_lb_listener --where protocol=HTTP"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_lb_listener",
+                "--where",
+                "protocol=HTTP"
+              ],
+              "display": "query --type aws_lb_listener --where protocol=HTTP",
+              "rows": "violations",
+              "unset": "unknown"
+            }
           },
           "aws_config_rules": [
             "ELB_TLS_HTTPS_LISTENERS_ONLY",
@@ -2733,7 +3111,15 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_s3_bucket_policy"
+              ],
+              "display": "query --type aws_s3_bucket_policy",
+              "rows": "inventory"
+            }
           },
           "aws_config_rules": [
             "S3_BUCKET_SSL_REQUESTS_ONLY"
@@ -2781,7 +3167,18 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_cloudfront_distribution",
+                "--where",
+                "default_cache_behavior.viewer_protocol_policy=allow-all"
+              ],
+              "display": "query --type aws_cloudfront_distribution --where default_cache_behavior.viewer_protocol_policy=allow-all",
+              "rows": "violations",
+              "unset": "unknown"
+            }
           },
           "aws_config_rules": [
             "OPENSEARCH_HTTPS_REQUIRED",
@@ -2857,7 +3254,18 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_api_gateway_method --where authorization=NONE"
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_api_gateway_method",
+                "--where",
+                "authorization=NONE"
+              ],
+              "display": "query --type aws_api_gateway_method --where authorization=NONE",
+              "rows": "violations",
+              "unset": "unknown"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [
@@ -2908,7 +3316,15 @@
           "scope": "account",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_account_alternate_contact"
+              ],
+              "display": "query --type aws_account_alternate_contact",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [
@@ -3083,7 +3499,15 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_codeartifact_repository"
+              ],
+              "display": "query --type aws_codeartifact_repository",
+              "rows": "evidence"
+            }
           },
           "aws_config_rules": [],
           "prowler_checks": [],
@@ -3131,7 +3555,18 @@
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
-            "query": null
+            "query": {
+              "command": "query",
+              "args": [
+                "--type",
+                "aws_codebuild_project",
+                "--where",
+                "environment.privileged_mode=true"
+              ],
+              "display": "query --type aws_codebuild_project --where environment.privileged_mode=true",
+              "rows": "violations",
+              "unset": "compliant"
+            }
           },
           "aws_config_rules": [
             "CODEBUILD_PROJECT_ENVVAR_AWSCRED_CHECK",

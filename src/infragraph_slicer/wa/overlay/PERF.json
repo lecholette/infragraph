@@ -59,7 +59,15 @@
      "scope": "account",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_cloudwatch_metric_alarm --count --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_metric_alarm"
+       ],
+       "display": "query --type aws_cloudwatch_metric_alarm",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -128,7 +136,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_cloudwatch_metric_alarm --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_metric_alarm"
+       ],
+       "display": "query --type aws_cloudwatch_metric_alarm",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [
       "cloudwatch-alarm-action-check"
@@ -201,7 +217,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_ecs_cluster --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_ecs_cluster"
+       ],
+       "display": "query --type aws_ecs_cluster",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [
       "ecs-container-insights-enabled"
@@ -243,7 +267,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_instance --where monitoring!=true --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_instance",
+        "--where",
+        "monitoring!=true"
+       ],
+       "display": "query --type aws_instance --where 'monitoring!=true'",
+       "rows": "violations",
+       "unset": "violation"
+      }
      },
      "aws_config_rules": [
       "ec2-instance-detailed-monitoring-enabled"
@@ -284,7 +319,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_lambda_function --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_lambda_function"
+       ],
+       "display": "query --type aws_lambda_function",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -335,7 +378,15 @@
      "scope": "account",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_instance --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_instance"
+       ],
+       "display": "query --type aws_instance",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -394,7 +445,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_autoscaling_group --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_autoscaling_group"
+       ],
+       "display": "query --type aws_autoscaling_group",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -440,7 +499,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_appautoscaling_target --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_appautoscaling_target"
+       ],
+       "display": "query --type aws_appautoscaling_target",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [
       "dynamodb-autoscaling-enabled"
@@ -492,7 +559,17 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_instance --where instance_type~g* --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_instance",
+        "--where",
+        "instance_type~g*"
+       ],
+       "display": "query --type aws_instance --where 'instance_type~g*'",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -563,7 +640,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_db_instance --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_db_instance"
+       ],
+       "display": "query --type aws_db_instance",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -620,7 +705,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_db_instance --where performance_insights_enabled!=true --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_db_instance",
+        "--where",
+        "performance_insights_enabled!=true"
+       ],
+       "display": "query --type aws_db_instance --where 'performance_insights_enabled!=true'",
+       "rows": "violations",
+       "unset": "violation"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -661,7 +757,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_db_instance --where monitoring_interval=0 --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_db_instance",
+        "--where",
+        "monitoring_interval=0"
+       ],
+       "display": "query --type aws_db_instance --where monitoring_interval=0",
+       "rows": "violations",
+       "unset": "violation"
+      }
      },
      "aws_config_rules": [
       "rds-enhanced-monitoring-enabled"
@@ -696,7 +803,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_dynamodb_table --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_dynamodb_table"
+       ],
+       "display": "query --type aws_dynamodb_table",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -749,7 +864,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_db_proxy --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_db_proxy"
+       ],
+       "display": "query --type aws_db_proxy",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -806,7 +929,15 @@
      "scope": "account",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_elasticache_replication_group --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_elasticache_replication_group"
+       ],
+       "display": "query --type aws_elasticache_replication_group",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -878,7 +1009,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_vpc_endpoint --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_vpc_endpoint"
+       ],
+       "display": "query --type aws_vpc_endpoint",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -933,7 +1072,15 @@
      "scope": "account",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_vpn_connection --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_vpn_connection"
+       ],
+       "display": "query --type aws_vpn_connection",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -984,7 +1131,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_lb --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_lb"
+       ],
+       "display": "query --type aws_lb",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -1025,7 +1180,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_autoscaling_group --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_autoscaling_group"
+       ],
+       "display": "query --type aws_autoscaling_group",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [
       "autoscaling-group-elb-healthcheck-required"
@@ -1073,7 +1236,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_lb --where enable_http2=false --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_lb",
+        "--where",
+        "enable_http2=false"
+       ],
+       "display": "query --type aws_lb --where enable_http2=false",
+       "rows": "violations",
+       "unset": "compliant"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -1108,7 +1282,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_cloudfront_distribution --where http_version=http1.1 --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudfront_distribution",
+        "--where",
+        "http_version=http1.1"
+       ],
+       "display": "query --type aws_cloudfront_distribution --where http_version=http1.1",
+       "rows": "violations",
+       "unset": "compliant"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -1152,7 +1337,15 @@
      "scope": "account",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_cloudfront_distribution --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudfront_distribution"
+       ],
+       "display": "query --type aws_cloudfront_distribution",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -1226,7 +1419,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_api_gateway_stage --where xray_tracing_enabled!=true --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_api_gateway_stage",
+        "--where",
+        "xray_tracing_enabled!=true"
+       ],
+       "display": "query --type aws_api_gateway_stage --where 'xray_tracing_enabled!=true'",
+       "rows": "violations",
+       "unset": "violation"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -1294,7 +1498,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_cloudwatch_metric_alarm --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_metric_alarm"
+       ],
+       "display": "query --type aws_cloudwatch_metric_alarm",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [
       "cloudwatch-alarm-action-check"
@@ -1356,7 +1568,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db <db> --kind resource --type aws_db_instance --where auto_minor_version_upgrade=false --format markdown"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_db_instance",
+        "--where",
+        "auto_minor_version_upgrade=false"
+       ],
+       "display": "query --type aws_db_instance --where auto_minor_version_upgrade=false",
+       "rows": "violations",
+       "unset": "compliant"
+      }
      },
      "aws_config_rules": [
       "rds-automatic-minor-version-upgrade-enabled"

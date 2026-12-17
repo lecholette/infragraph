@@ -45,7 +45,27 @@
         "unknown_when": {"type": "string"},
         "default_behavior": {"type": ["string", "null"]},
         "scope": {"type": "string"},
-        "infragraph": {"type": "object"},
+        "infragraph": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "rule_ids": {"$ref": "#/$defs/strlist"},
+            "query_reason": {"type": "string"},
+            "query": {
+              "type": ["object", "null"],
+              "required": ["command", "args", "display"],
+              "additionalProperties": false,
+              "properties": {
+                "command": {"enum": ["query", "exposure"]},
+                "args": {"$ref": "#/$defs/strlist"},
+                "display": {"type": "string"},
+                "rows": {"enum": ["evidence", "violations", "compliant", "inventory"]},
+                "unset": {"enum": ["violation", "compliant", "unknown"]},
+                "absent": {"enum": ["fail"]}
+              }
+            }
+          }
+        },
         "aws_config_rules": {"$ref": "#/$defs/strlist"},
         "prowler_checks": {"$ref": "#/$defs/strlist"},
         "traps": {"$ref": "#/$defs/strlist"},

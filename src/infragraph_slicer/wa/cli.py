@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+from typing import Any
 
+from .. import progress
 from ..safe_text import safe_inline
+from . import audit as audit_mod
 from .context import (
     ASSESSABILITY,
     Selector,
@@ -15,7 +18,7 @@ from .context import (
     render,
     render_drift,
 )
-from .lens import WAError, load_lens
+from .lens import LensResult, WAError, load_lens
 
 
 def _common(p: argparse.ArgumentParser) -> None:
@@ -40,6 +43,19 @@ def add_wa_parser(subparsers: argparse._SubParsersAction) -> None:
     c.add_argument("--no-docs", action="store_true", help="skip per-BP risk page fetches")
     c.add_argument("--format", choices=("markdown", "json"), default="markdown")
     _common(c)
+    a = sub.add_parser("audit", help="run the overlay checks against a synced graph and report verdicts")
+    a.add_argument("--db", required=True)
+    a.add_argument("--pillar", action="append", default=[], help="SEC, REL, OPS, PERF, COST, SUS")
+    a.add_argument("--question", action="append", default=[], help="e.g. SEC08")
+    a.add_argument("--bp", action="append", default=[], help="e.g. SEC08-BP02 (repeatable)")
+    a.add_argument("--assessability", choices=("static", "partial", "all"), default="all",
+                   help="all also lists process BPs with their team questions")
+    a.add_argument("--account-id", action="append", default=[], dest="account_id", metavar="ID",
+                   help="account you own (repeatable); exposure checks treat it as internal")
+    a.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    a.add_argument("--no-docs", action="store_true", help="skip per-BP risk page fetches")
+    a.add_argument("--quiet", action="store_true", help="no progress output on stderr")
+    _common(a)
     d = sub.add_parser("drift", help="compare overlay ids with the current lens")
     _common(d)
 
@@ -47,11 +63,13 @@ def add_wa_parser(subparsers: argparse._SubParsersAction) -> None:
 def run_wa(args: argparse.Namespace) -> int:
     cmd = getattr(args, "wa_command", None)
     if cmd is None:
-        print("usage: infragraph-slicer wa {context,drift}", file=sys.stderr)
+        print("usage: infragraph-slicer wa {context,audit,drift}", file=sys.stderr)
         return 2
     try:
         res = load_lens(args.lens, offline=args.offline, refresh=args.refresh)
         overlay = load_overlay()
+        if cmd == "audit":
+            return _run_audit(args, res, overlay)
         if cmd == "drift":
             report = compute_drift(res.lens, overlay)
             sys.stdout.write(render_drift(report))
@@ -70,3 +88,21 @@ def run_wa(args: argparse.Namespace) -> int:
     except WAError as exc:
         print(f"error: {safe_inline(exc)}", file=sys.stderr)
         return 2
+
+
+def _run_audit(args: argparse.Namespace, res: LensResult, overlay: dict[str, dict[str, Any]]) -> int:
+    from .. import cli as cli_mod  # lazy: cli imports this module
+
+    conn, root = cli_mod._load_db(args.db)  # the one freshness check for the whole run
+    if conn is None:
+        return 2
+    try:
+        sel = Selector(args.pillar, args.question, args.bp)
+        with progress.session(quiet=args.quiet):
+            report = audit_mod.build_audit(
+                res, sel, conn=conn, root=root, assessability=args.assessability, accounts=args.account_id,
+                overlay=overlay, docs=not args.no_docs, offline=args.offline, refresh=args.refresh)
+        sys.stdout.write(audit_mod.render(report, args.format))
+        return 0
+    finally:
+        conn.close()

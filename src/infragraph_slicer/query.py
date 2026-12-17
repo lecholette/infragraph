@@ -565,13 +565,14 @@ class Rows(list[Row]):
         self.notes: set[str] = set()
 
 
-def query(conn: sqlite3.Connection, spec: QuerySpec) -> Rows:
+def query(conn: sqlite3.Connection, spec: QuerySpec, graph: _Graph | None = None) -> Rows:
+    """`graph` lets a caller that runs many queries (wa audit) build the graph once."""
     if spec.kind is not None and spec.kind not in KINDS:
         raise QueryError(f"unknown --kind {spec.kind!r}; choose from {', '.join(KINDS)}")
     conds = [parse_where(w) for w in spec.where]
     if spec.depth < 1:
         raise QueryError(f"--depth must be at least 1, got {spec.depth}")
-    graph = _Graph(conn)
+    graph = graph or _Graph(conn)
     reach: dict[str, Reached] | None = None
     if spec.refs_to is not None:
         reach = _reach(conn, graph.by_id, _check_id(conn, spec.refs_to), True, spec.depth, _want_indexes(spec.refs_to))
@@ -639,6 +640,30 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> Rows:
                 )
             )
     return rows
+
+
+def attribute_states(graph: _Graph, address: str, attr: str) -> list[tuple[str, str]]:
+    """What one attribute of one entity holds: ("value", text), ("unresolved", reason) or ("unset", "").
+
+    Values are the stored ones (secrets were already scrubbed at sync); this decides nothing about secrecy."""
+    _node, ents, ent = _find_entity(graph, address)
+    e = ent or (ents[0] if ents else None)
+    if e is None:
+        return [("unset", "")]
+    segs = split_attr(attr)
+    if segs[0] not in e.node.attrs:
+        return [("unset", "")]
+    out: list[tuple[str, str]] = []
+    for cand in _candidates(graph, e, e.node.attrs[segs[0]], segs[1:]):
+        if cand.unresolved:
+            out.append(("unresolved", str(cand.reason)))
+            continue
+        for v in cand.values:
+            items = v if isinstance(v, list) else [v]
+            for item in items:
+                text = _norm(item)
+                out.append(("unset", "") if item is None and not isinstance(v, list) else ("value", text if text is not None else "<structure>"))
+    return out or [("unset", "")]
 
 
 # ---------------------------------------------------------------- render

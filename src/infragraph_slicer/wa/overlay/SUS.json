@@ -45,7 +45,15 @@
      "scope": "account",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_cloudwatch_dashboard --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_dashboard"
+       ],
+       "display": "query --type aws_cloudwatch_dashboard",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -97,7 +105,17 @@
      "scope": "region",
      "infragraph": {
       "rule_ids": [],
-      "query": null
+      "query": {
+       "command": "query",
+       "args": [
+        "--kind",
+        "provider",
+        "--name",
+        "provider.aws*"
+       ],
+       "display": "query --kind provider --name 'provider.aws*'",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -159,7 +177,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_autoscaling_group --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_autoscaling_group"
+       ],
+       "display": "query --type aws_autoscaling_group",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -195,7 +221,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_dynamodb_table --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_dynamodb_table"
+       ],
+       "display": "query --type aws_dynamodb_table",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -244,7 +278,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_autoscaling_schedule --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_autoscaling_schedule"
+       ],
+       "display": "query --type aws_autoscaling_schedule",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -310,7 +352,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_autoscaling_group --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_autoscaling_group"
+       ],
+       "display": "query --type aws_autoscaling_group",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -359,7 +409,15 @@
      "scope": "account",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_computeoptimizer_enrollment_status --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_computeoptimizer_enrollment_status"
+       ],
+       "display": "query --type aws_computeoptimizer_enrollment_status",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -410,7 +468,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_sqs_queue --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_sqs_queue"
+       ],
+       "display": "query --type aws_sqs_queue",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -473,7 +539,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_lambda_function --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_lambda_function"
+       ],
+       "display": "query --type aws_lambda_function",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -505,7 +579,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_instance --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_instance"
+       ],
+       "display": "query --type aws_instance",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -538,7 +620,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_db_instance --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_db_instance"
+       ],
+       "display": "query --type aws_db_instance",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -581,7 +671,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_cloudwatch_log_group --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_log_group"
+       ],
+       "display": "query --type aws_cloudwatch_log_group",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -614,7 +712,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_s3_bucket --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_s3_bucket"
+       ],
+       "display": "query --type aws_s3_bucket",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -649,7 +755,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_dynamodb_table --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_dynamodb_table"
+       ],
+       "display": "query --type aws_dynamodb_table",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -693,7 +807,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db DB --kind resource --type aws_cloudfront_distribution --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudfront_distribution"
+       ],
+       "display": "query --type aws_cloudfront_distribution",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],

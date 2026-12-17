@@ -28,7 +28,17 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_log_group --where 'retention_in_days?' --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_log_group",
+        "--where",
+        "retention_in_days?"
+       ],
+       "display": "query --type aws_cloudwatch_log_group --where 'retention_in_days?'",
+       "rows": "compliant"
+      }
      },
      "aws_config_rules": [
       "CW_LOGGROUP_RETENTION_PERIOD_CHECK"
@@ -75,7 +85,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": null
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_ecs_account_setting_default"
+       ],
+       "display": "query --type aws_ecs_account_setting_default",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [
       "ECS_CONTAINER_INSIGHTS_ENABLED"
@@ -138,7 +156,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_synthetics_canary --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_synthetics_canary"
+       ],
+       "display": "query --type aws_synthetics_canary",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -194,7 +220,17 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm --where 'namespace~AWS/*' --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_metric_alarm",
+        "--where",
+        "namespace~AWS/*"
+       ],
+       "display": "query --type aws_cloudwatch_metric_alarm --where 'namespace~AWS/*'",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [
       "CLOUDWATCH_ALARM_ACTION_CHECK"
@@ -245,7 +281,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_lambda_function --where 'tracing_config.mode!=Active' --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_lambda_function",
+        "--where",
+        "tracing_config.mode!=Active"
+       ],
+       "display": "query --type aws_lambda_function --where 'tracing_config.mode!=Active'",
+       "rows": "violations",
+       "unset": "violation"
+      }
      },
      "aws_config_rules": [
       "API_GW_XRAY_ENABLED"
@@ -277,7 +324,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_api_gateway_stage --where 'xray_tracing_enabled!=true' --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_api_gateway_stage",
+        "--where",
+        "xray_tracing_enabled!=true"
+       ],
+       "display": "query --type aws_api_gateway_stage --where 'xray_tracing_enabled!=true'",
+       "rows": "violations",
+       "unset": "violation"
+      }
      },
      "aws_config_rules": [
       "API_GW_XRAY_ENABLED"
@@ -342,7 +400,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_dashboard --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_dashboard"
+       ],
+       "display": "query --type aws_cloudwatch_dashboard",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -410,7 +476,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_log_metric_filter --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_log_metric_filter"
+       ],
+       "display": "query --type aws_cloudwatch_log_metric_filter",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -476,7 +550,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_devopsguru_resource_collection --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_devopsguru_resource_collection"
+       ],
+       "display": "query --type aws_devopsguru_resource_collection",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -525,7 +607,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_codepipeline --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_codepipeline"
+       ],
+       "display": "query --type aws_codepipeline",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -602,7 +692,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_codepipeline --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_codepipeline"
+       ],
+       "display": "query --type aws_codepipeline",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -660,7 +758,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_ssm_patch_baseline --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_ssm_patch_baseline"
+       ],
+       "display": "query --type aws_ssm_patch_baseline",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [
       "EC2_MANAGEDINSTANCE_PATCH_COMPLIANCE_STATUS_CHECK"
@@ -696,7 +802,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_db_instance --where auto_minor_version_upgrade=false --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_db_instance",
+        "--where",
+        "auto_minor_version_upgrade=false"
+       ],
+       "display": "query --type aws_db_instance --where auto_minor_version_upgrade=false",
+       "rows": "violations",
+       "unset": "compliant"
+      }
      },
      "aws_config_rules": [
       "RDS_AUTOMATIC_MINOR_VERSION_UPGRADE_ENABLED"
@@ -770,7 +887,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_codedeploy_deployment_group --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_codedeploy_deployment_group"
+       ],
+       "display": "query --type aws_codedeploy_deployment_group",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -823,7 +948,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_ecs_service --where 'deployment_circuit_breaker.rollback!=true' --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_ecs_service",
+        "--where",
+        "deployment_circuit_breaker.rollback!=true"
+       ],
+       "display": "query --type aws_ecs_service --where 'deployment_circuit_breaker.rollback!=true'",
+       "rows": "violations",
+       "unset": "violation"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -861,7 +997,18 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_codedeploy_deployment_group --where 'auto_rollback_configuration.enabled!=true' --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_codedeploy_deployment_group",
+        "--where",
+        "auto_rollback_configuration.enabled!=true"
+       ],
+       "display": "query --type aws_codedeploy_deployment_group --where 'auto_rollback_configuration.enabled!=true'",
+       "rows": "violations",
+       "unset": "violation"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -920,7 +1067,17 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_ssm_document --where document_type=Automation --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_ssm_document",
+        "--where",
+        "document_type=Automation"
+       ],
+       "display": "query --type aws_ssm_document --where document_type=Automation",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -1016,7 +1173,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_metric_alarm"
+       ],
+       "display": "query --type aws_cloudwatch_metric_alarm",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [
       "CLOUDWATCH_ALARM_ACTION_CHECK"
@@ -1055,7 +1220,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm --format json"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_metric_alarm"
+       ],
+       "display": "query --type aws_cloudwatch_metric_alarm",
+       "rows": "inventory"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -1103,7 +1276,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_event_target --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_cloudwatch_event_target"
+       ],
+       "display": "query --type aws_cloudwatch_event_target",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -1159,7 +1340,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_sns_topic_subscription --count"
+      "query": {
+       "command": "query",
+       "args": [
+        "--type",
+        "aws_sns_topic_subscription"
+       ],
+       "display": "query --type aws_sns_topic_subscription",
+       "rows": "evidence"
+      }
      },
      "aws_config_rules": [],
      "prowler_checks": [],

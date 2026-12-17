@@ -182,6 +182,32 @@ def _list(label: str, items: list[str]) -> str:
     return f"  {label}: " + "; ".join(safe_inline(i) for i in items) if items else ""
 
 
+def _check_detail(c: dict[str, Any]) -> list[str]:
+    """The overlay fields a reader needs to judge a check by hand: scope, default, query, traps."""
+    infra = c.get("infragraph") or {}
+    q = infra.get("query")
+    out = []
+    bits = []
+    if c.get("scope"):
+        bits.append(f"scope: {safe_inline(c['scope'])}")
+    if c.get("companion_resources"):
+        bits.append("companions: " + ",".join(safe_inline(x) for x in c["companion_resources"]))
+    if c.get("default_behavior"):
+        bits.append(f"default: {safe_inline(c['default_behavior'])}")
+    if bits:
+        out.append("    " + " | ".join(bits))
+    if q:
+        meaning = {"evidence": "rows are evidence", "violations": "rows are violators",
+                   "compliant": "rows are compliant", "inventory": "rows are for review"}.get(q.get("rows", ""), "")
+        omitted = f", omitted attribute: {q['unset']}" if q.get("unset") else ""
+        out.append(f"    query: {safe_inline(q.get('display', ''))} ({meaning}{omitted})".replace(" ()", ""))
+    elif infra.get("query_reason"):
+        out.append(f"    query: none ({safe_inline(infra['query_reason'])})")
+    for t in c.get("traps", []):
+        out.append(f"    trap: {safe_inline(t)}")
+    return out
+
+
 def render_markdown(ctx: dict[str, Any]) -> str:
     p = ctx["provenance"]
     lines = [
@@ -219,6 +245,7 @@ def render_markdown(ctx: dict[str, Any]) -> str:
                     if c.get(k):
                         parts.append(f"{k.split('_')[0]}: {safe_inline(c[k])}")
                 lines.append(" | ".join(parts))
+                lines += _check_detail(c)
             if b.get("hints"):
                 lines.append(_list("hints", b["hints"]))
             if b.get("team_questions"):
