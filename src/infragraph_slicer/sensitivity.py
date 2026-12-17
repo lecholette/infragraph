@@ -24,6 +24,7 @@ a scrubbed value keeps no text at all.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
@@ -123,6 +124,7 @@ def _strings(value: Any) -> list[str]:
     return out
 
 
+@lru_cache(maxsize=1 << 17)
 def mask_strings(body: str) -> str:
     """`body` with the inside of every string literal blanked (length and quotes kept)."""
     out: list[str] = []
@@ -154,6 +156,13 @@ def mask_strings(body: str) -> str:
 
 def split_template(text: str) -> tuple[list[str], bool]:
     """(`${...}` bodies of `text`, text sits outside them). A `$${` is an escaped literal."""
+    bodies, outside = _split_template(text)
+    return list(bodies), outside
+
+
+@lru_cache(maxsize=1 << 17)
+def _split_template(text: str) -> tuple[tuple[str, ...], bool]:
+    """Pure in `text`; module bodies repeat once per Terragrunt stack."""
     bodies: list[str] = []
     outside = False
     index = 0
@@ -170,11 +179,16 @@ def split_template(text: str) -> tuple[list[str], bool]:
         end = values._template_end(text, start)  # pyright: ignore[reportPrivateUsage]
         bodies.append(text[start + 2 : end])
         index = end + 1
-    return bodies, outside
+    return tuple(bodies), outside
 
 
 def expression_bodies(text: str) -> list[str]:
     """Every expression body of `text`, including the ones inside templates nested in string literals."""
+    return list(_expression_bodies(text))
+
+
+@lru_cache(maxsize=1 << 17)
+def _expression_bodies(text: str) -> tuple[str, ...]:
     out: list[str] = []
     for body in split_template(text)[0]:
         out.append(body)
@@ -193,9 +207,9 @@ def expression_bodies(text: str) -> list[str]:
                     j += 1
             literal = body[i + 1 : j]
             if "${" in literal:
-                out.extend(expression_bodies(literal))
+                out.extend(_expression_bodies(literal))
             i = j + 1
-    return out
+    return tuple(out)
 
 
 _GET_ENV_RE = re.compile(r"(?<![A-Za-z0-9_.])get_env\s*\(\s*\"([^\"]*)\"")
@@ -326,8 +340,13 @@ def accessed_paths(body: str) -> list[tuple[str, list[str | None]]]:
     `local.cfg["db_password"]`, `local.cfg.token`, `lookup(local.cfg, "api_token", "")` and
     `local.nested.creds["secret_key"]` select ["db_password"], ["token"], ["api_token"], ["creds", "secret_key"];
     an index that is not a string literal selects None; a bare reference selects nothing (the whole value)."""
+    return [(ref, list(keys)) for ref, keys in _accessed_paths(body)]
+
+
+@lru_cache(maxsize=1 << 17)
+def _accessed_paths(body: str) -> tuple[tuple[str, tuple[str | None, ...]], ...]:
     masked = mask_strings(body)
-    found: list[tuple[str, list[str | None]]] = []
+    found: list[tuple[str, tuple[str | None, ...]]] = []
     for root in _ACCESS_ROOT_RE.finditer(masked):
         pos = root.end()
         keys: list[str | None] = []
@@ -341,8 +360,8 @@ def accessed_paths(body: str) -> list[tuple[str, list[str | None]]]:
             lookup = _LOOKUP_KEY_RE.match(body, pos)
             if lookup is not None:
                 keys.append(lookup.group(1))
-        found.append((root.group(1), keys))
-    return found
+        found.append((root.group(1), tuple(keys)))
+    return tuple(found)
 
 
 @dataclass

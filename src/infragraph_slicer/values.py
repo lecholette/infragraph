@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+from functools import lru_cache
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -230,6 +231,7 @@ def qualified_ref(ref: str, module_path: str) -> str:
     return join_id(module_path, f"module.{parts[1]}.output.{parts[2]}")
 
 
+@lru_cache(maxsize=1 << 17)
 def _template_end(text: str, start: int) -> int:
     depth = 1
     in_quote = False

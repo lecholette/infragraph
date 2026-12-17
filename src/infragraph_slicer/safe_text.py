@@ -36,8 +36,8 @@ def _is_invisible(code: int) -> bool:
 
 
 def strip_invisible(value: str) -> str:
-    if value.isascii():
-        return value  # no ASCII character is in an invisible range or category
+    if value.isascii() and value.isprintable():
+        return value  # no printable ASCII character is in an invisible range or category
     return "".join(ch for ch in value if not _is_invisible(ord(ch)))
 
 

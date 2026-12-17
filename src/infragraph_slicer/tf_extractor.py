@@ -17,7 +17,7 @@ import hcl2
 from lark.exceptions import LarkError
 
 from infragraph_slicer import __version__
-from infragraph_slicer import cli_extractor, confine, plan_ingest, sensitivity, store, tg_source, values
+from infragraph_slicer import cli_extractor, confine, plan_ingest, progress, sensitivity, store, tg_source, values
 from infragraph_slicer.refs import extract_refs_with_meta
 from infragraph_slicer.store import (
     DiagnosticRecord,
@@ -790,7 +790,10 @@ def _sync_stacks(
     overrides: dict[str, tuple[Path, frozenset[str]]] = {}
     allowed: list[Path] = []
     changed = 0
-    for stack_dir in stack_dirs:
+    total_stacks = len(stack_dirs)
+    progress.phase("terragrunt evaluate", f"{total_stacks} stacks")
+    for index, stack_dir in enumerate(stack_dirs, 1):
+        progress.step("terragrunt evaluate", index - 1, total_stacks, "stacks")
         rel = terragrunt.rel_posix(stack_dir, run.root)
         sid = run.stack_id(rel)
         hcl_rel = terragrunt.rel_posix(stack_dir / terragrunt.STACK_FILE, run.root)
@@ -820,6 +823,7 @@ def _sync_stacks(
                 overrides[sid] = (resolved, ov)
         if overlay:
             items.append((stack_dir.resolve(), sid, ()))
+    progress.step("terragrunt evaluate", total_stacks, total_stacks, "stacks")
     return items, changed, overrides, allowed
 
 
@@ -843,7 +847,11 @@ def _discover_and_parse(
         confine.add_extra_roots(extra_allowed)
         initial.extend(items)
     queue: deque[tuple[Path, str, tuple[Path, ...]]] = deque(initial)
+    progress.phase("parse", "module directories")
+    scanned = 0
     while queue:
+        progress.step("parse", scanned, None, f"directories scanned, {len(queue)} queued")
+        scanned += 1
         dir_path, prefix, stack = queue.popleft()
         if dir_path in stack or (dir_path, prefix) in walked:
             continue
@@ -1028,6 +1036,7 @@ def sync_root(
     ]
     _cleanup_sidecars(work_path)
     try:
+        progress.phase("discover")
         registry = load_registry_modules(root_path)
         ledger, previous_stacks, previous_files = _previous_snapshot(final_path, registry)
         stack_dirs, stack_files = terragrunt.discover_stack_dirs(root_path)
@@ -1040,11 +1049,14 @@ def sync_root(
         seen, parsed, skipped = _discover_and_parse(col, root_path, registry, ledger, previous_stacks, run, stack_dirs)
         raw_nodes = sorted(col.nodes.values(), key=lambda n: n.id)
         tfvars_raw = _root_tfvars(root_path)
+        progress.phase("resolve", f"{len(raw_nodes)} nodes")
         edges, derived = resolve_graph(raw_nodes, root_path)  # references become edges before values are scrubbed
         # phase 2: the sensitivity closure over the whole graph
+        progress.phase("sensitivity")
         closure = sensitivity.compute(raw_nodes, tfvars_raw)
         del raw_nodes, tfvars_raw
         # phase 3: persist only what survived
+        progress.phase("persist")
         _cleanup_sidecars(work_path)
         conn = store.connect(work_path)
         try:
