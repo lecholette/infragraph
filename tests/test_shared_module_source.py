@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 from infragraph_slicer import store, values
@@ -148,6 +149,12 @@ def test_nested_shared_dirs(tmp_path: Path) -> None:
     assert not any(i.startswith("module.n2") for i in ids)
 
 
+def _stored_diags(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM diagnostics WHERE code = 'MODULE_NOT_FOUND'"
+    ).fetchall()
+
+
 def test_shared_dir_diagnostics_are_per_call(tmp_path: Path) -> None:
     root = tmp_path / "r"
     _write(root / "main.tf", _call("a", "./m", "s") + _call("b", "./m", "l"))
@@ -158,15 +165,16 @@ def test_shared_dir_diagnostics_are_per_call(tmp_path: Path) -> None:
     db, _ = _sync(root, tmp_path)
     conn = store.connect(db)
     try:
-        rows = [d for d in store.load_diagnostics(conn) if d["code"] == "MODULE_NOT_FOUND"]
+        rows = _stored_diags(conn)
         assert {d["module_path"] for d in rows} == {"module.a", "module.b"}
+        assert len([d for d in store.load_diagnostics(conn) if d["code"] == "MODULE_NOT_FOUND"]) == 1
     finally:
         conn.close()
     _write(root / "main.tf", _call("a", "./m", "s"))
     sync_root(root, db)
     conn = store.connect(db)
     try:
-        rows = [d for d in store.load_diagnostics(conn) if d["code"] == "MODULE_NOT_FOUND"]
+        rows = _stored_diags(conn)
         assert {d["module_path"] for d in rows} == {"module.a"}
     finally:
         conn.close()

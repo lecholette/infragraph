@@ -338,7 +338,10 @@ def load_edges(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def load_diagnostics(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    rows = conn.execute("SELECT * FROM diagnostics").fetchall()
+    rows = conn.execute(
+        "SELECT * FROM diagnostics WHERE rowid IN "
+        "(SELECT MIN(rowid) FROM diagnostics GROUP BY file, line, code, message)"
+    ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -351,7 +354,11 @@ def count_nodes(conn: sqlite3.Connection) -> int:
 
 
 def count_diagnostics(conn: sqlite3.Connection) -> int:
-    return int(conn.execute("SELECT COUNT(*) FROM diagnostics").fetchone()[0])
+    row = conn.execute(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT file, line, code, message "
+        "FROM diagnostics)"
+    ).fetchone()
+    return int(row[0])
 
 
 def node_exists(conn: sqlite3.Connection, node_id: str) -> bool:
