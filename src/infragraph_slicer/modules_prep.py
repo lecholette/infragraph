@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from infragraph_slicer import store, tg_source
+from infragraph_slicer import progress, store, tg_source
 from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 
 REPO_NOT_PROVIDED = "REPO_NOT_PROVIDED"
@@ -653,6 +653,7 @@ def run(args: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
 
+    progress.phase("discover", "stacks and remote module sources")
     disc = discover(live, out, Path(args.scan_db).expanduser().resolve() if args.scan_db else None, args.rescan)
     print(
         f"discovery: {disc.counts.get('stacks', 0)} stacks, {disc.counts.get('remote', 0)} with a remote module source "
@@ -703,6 +704,7 @@ def run(args: argparse.Namespace) -> int:
     try:
         before: tuple[int, int, int, int] | None = None
         for _round in range(MAX_NESTED_ROUNDS + 1):
+            progress.phase("resolve", f"refs and module closure, round {_round + 1}")
             for key, need in sorted(needs.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
                 settle(key)
                 if key in resolved:
@@ -710,7 +712,8 @@ def run(args: argparse.Namespace) -> int:
                     plan.refs.add(key[1] or "")
                     for sub, group in need.pairs.items():
                         plan.root_stacks.setdefault(sub, set()).update(group)
-            for (identity, commit), plan in sorted(plans.items()):
+            for n_plan, ((identity, commit), plan) in enumerate(sorted(plans.items()), 1):
+                progress.step("closure", n_plan, len(plans), f"{identity}@{commit[:12]}")
                 clone = clone_objs[identity]
                 reader = readers.get(identity) or readers.setdefault(identity, BlobReader(clone.path))
                 extend_closure(plan, clone.tree(commit), reader)
@@ -778,7 +781,9 @@ def run(args: argparse.Namespace) -> int:
     mappings: dict[str, str] = {}
     written = 0
     if not args.dry_run:
-        for row in commit_rows:
+        progress.phase("materialize", f"{len(commit_rows)} commits")
+        for n_row, row in enumerate(commit_rows, 1):
+            progress.step("checkout", n_row, len(commit_rows), str(row["repo"]))
             plan = row.pop("_plan")
             dest = Path(row["dest"])
             if row["reused"]:
@@ -909,6 +914,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
             "module_sources.args for `sync`."
         ),
     )
+    p.add_argument("--quiet", action="store_true", help="no progress output on stderr")
     p.add_argument("--live", required=True, help="the Terragrunt live repository root")
     p.add_argument(
         "--repo", action="append", default=[], metavar="URL=CLONE",
@@ -930,7 +936,8 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def cmd(args: argparse.Namespace) -> int:
     try:
-        return run(args)
+        with progress.session(quiet=getattr(args, "quiet", False)):
+            return run(args)
     except PrepError as exc:
         print(f"prepare-modules: {safe_inline(exc, 500)}", file=sys.stderr)
         return 2

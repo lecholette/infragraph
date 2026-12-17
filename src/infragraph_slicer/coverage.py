@@ -11,7 +11,7 @@ import sqlite3
 from collections import Counter
 from typing import Any
 
-from infragraph_slicer import deploy, iam, store, terragrunt, tg_source, values
+from infragraph_slicer import deploy, iam, progress, store, terragrunt, tg_source, values
 from infragraph_slicer.query import Entity, _computed_by, _flatten, _raw_text, _strip_expr, entities_of  # pyright: ignore[reportPrivateUsage]
 from infragraph_slicer.exposure import _Graph  # pyright: ignore[reportPrivateUsage]
 from infragraph_slicer.refs import extract_refs
@@ -374,7 +374,9 @@ def stack_deployments(conn: sqlite3.Connection, graph: _Graph | None = None, onl
     stacks = _Stacks(conn, graph.by_id)
     tf = _provider_entries(graph, stacks)
     out: dict[str, dict[str, Any]] = {}
-    for sid in stacks.path_of:
+    total = len(stacks.path_of)
+    for n, sid in enumerate(stacks.path_of, 1):
+        progress.step("deployments", n, total)
         if only is not None and sid != only:
             continue
         node = graph.by_id.get(sid)
@@ -399,6 +401,7 @@ def _pct(part: int, whole: int) -> float:
 
 
 def build_coverage(conn: sqlite3.Connection, stack_glob: str | None = None) -> dict[str, Any]:
+    progress.phase("coverage: load graph")
     graph = _Graph(conn)
     stacks = _Stacks(conn, graph.by_id)
     edge_line: dict[tuple[str, str], int] = {}
@@ -410,8 +413,11 @@ def build_coverage(conn: sqlite3.Connection, stack_glob: str | None = None) -> d
     rows: dict[str, dict[str, Any]] = {sid: _new_stack_row() for sid in stacks.path_of}
     notes: set[str] = set()
     attr_details: dict[str, Counter[str]] = {c: Counter() for c in CAUSES}
+    progress.phase("coverage: scan attributes", f"{len(graph.nodes)} nodes")
     policies, attr_examples = _scan_attributes(graph, stacks, rows, edge_line, notes, attr_details)
+    progress.phase("coverage: diagnostics")
     diags = _scan_diagnostics(conn, stacks, rows)
+    progress.phase("coverage: deployments", f"{len(stacks.path_of)} stacks")
     deployments = stack_deployments(conn, graph)
     incomplete = store.incomplete_codes(conn)
 

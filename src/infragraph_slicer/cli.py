@@ -242,6 +242,7 @@ def _add_coverage_parser(subparsers: argparse._SubParsersAction) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     c.add_argument("--db", required=True)
+    _add_quiet_argument(c)
     c.add_argument("--format", choices=("markdown", "json", "text"), default="markdown")
     c.add_argument("--stack", default=None, metavar="GLOB", help="only stacks whose relative path matches GLOB in the per-stack table")
     c.add_argument("--top", type=int, default=10, help="causes shown in detail (markdown/text)")
@@ -253,7 +254,8 @@ def _cmd_coverage(args: argparse.Namespace) -> int:
     if conn is None:
         return 2
     try:
-        payload = coverage_mod.build_coverage(conn, args.stack)
+        with progress.session(quiet=args.quiet):
+            payload = coverage_mod.build_coverage(conn, args.stack)
         if args.format == "json":
             print(coverage_mod.render_coverage_json(payload), end="")
         else:
