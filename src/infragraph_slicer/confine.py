@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
+MAX_AUTHORIZED_BYTES = 256 * 1024 * 1024  # plan/state JSON the user named on the command line
 MAX_SYNC_FILES = 20_000
 MAX_SYNC_BYTES = 256 * 1024 * 1024
 
@@ -130,7 +131,9 @@ def read_confined(
     boundary: Path,
     budget: SyncBudget | None = None,
     extra_roots: "tuple[Path, ...] | list[Path]" = (),
+    max_bytes: int | None = None,
 ) -> ConfinedRead:
+    limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
     real = Path(os.path.realpath(path))
     real_boundary = Path(os.path.realpath(boundary))
     if not any(_inside(real, root) for root in (real_boundary, *(Path(os.path.realpath(r)) for r in extra_roots))):
@@ -141,8 +144,8 @@ def read_confined(
         return ConfinedRead(None, FILE_UNREADABLE, f"{path.name}: {exc.strerror or exc}")
     if not stat.S_ISREG(info.st_mode):
         return ConfinedRead(None, FILE_NOT_REGULAR, f"{path.name}: not a regular file")
-    if info.st_size > MAX_FILE_BYTES:
-        return ConfinedRead(None, FILE_TOO_LARGE, f"{path.name}: {info.st_size} bytes exceeds {MAX_FILE_BYTES}")
+    if info.st_size > limit:
+        return ConfinedRead(None, FILE_TOO_LARGE, f"{path.name}: {info.st_size} bytes exceeds {limit}")
     if budget is not None and not budget.charge(info.st_size):
         return ConfinedRead(None, SYNC_BUDGET_EXCEEDED, f"{path.name}: sync file/byte budget exhausted")
     try:
@@ -153,21 +156,32 @@ def read_confined(
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return ConfinedRead(None, FILE_NOT_REGULAR, f"{path.name}: not a regular file")
         with os.fdopen(fd, "rb", closefd=False) as handle:
-            data = handle.read(MAX_FILE_BYTES + 1)
+            data = handle.read(limit + 1)
     except OSError as exc:
         return ConfinedRead(None, FILE_UNREADABLE, f"{path.name}: {exc.strerror or exc}")
     finally:
         os.close(fd)
-    if len(data) > MAX_FILE_BYTES:
-        return ConfinedRead(None, FILE_TOO_LARGE, f"{path.name}: exceeds {MAX_FILE_BYTES} bytes")
+    if len(data) > limit:
+        return ConfinedRead(None, FILE_TOO_LARGE, f"{path.name}: exceeds {limit} bytes")
     return ConfinedRead(data)
 
 
-def read_sync(path: Path) -> ConfinedRead:
-    """Read under the active sync context (boundary and budget); records refusals."""
+def read_authorized(path: Path, max_bytes: int | None = None) -> ConfinedRead:
+    """Read a file the user named explicitly on the command line (a plan or state JSON).
+
+    It may live anywhere, since the user authorized exactly this path; it must still be a regular
+    file within the size limit (no FIFO, device or directory)."""
+    real = Path(os.path.realpath(path))
+    return read_confined(path, real.parent, None, (), MAX_AUTHORIZED_BYTES if max_bytes is None else max_bytes)
+
+
+def read_sync(path: Path, boundary: Path | None = None) -> ConfinedRead:
+    """Read under the active sync context (boundary and budget); one charge per file per sync.
+
+    Outside a sync the file is read against `boundary` (default: its enclosing repository)."""
     ctx = current()
     if ctx is None:
-        return read_confined(path, sync_boundary(path.parent))
+        return read_confined(path, boundary or sync_boundary(path.parent), None, ())
     key = Path(os.path.realpath(path))
     hit = ctx.reads.get(key)
     if hit is None:

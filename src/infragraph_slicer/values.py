@@ -1200,6 +1200,11 @@ class InstanceExpansion:
     possible: str = ""
     zero: bool = False
     truncated: bool = False
+    opaque: bool = False  # the keys derive from a secret: shown as one stable opaque label
+
+
+OPAQUE_LABEL = "<redacted:1>"
+_SECRET_REASONS = frozenset({"redacted value", "redacted variable", "sensitive variable"})
 
 
 def _instance_kind(node: NodeRecord) -> str:
@@ -1287,6 +1292,12 @@ def expand_instances(
         result = failed("unknown for_each key")
     if kind == "count" and not result.unresolved:
         result = _normalise_count(result)
+    if result.unresolved and kind == "for_each" and result.reason in _SECRET_REASONS:
+        # keys derived from a secret never appear: one stable opaque label, the set itself unknown
+        return InstanceExpansion(
+            kind=kind, labels=(OPAQUE_LABEL,), envs=((OPAQUE_LABEL, unknown_iter_env(kind, result.reason)),),
+            unresolved=True, possible="instance keys derive from a sensitive value", opaque=True,
+        )
     if result.unresolved:
         env = unknown_iter_env(kind, result.reason)
         return InstanceExpansion(
@@ -1327,6 +1338,8 @@ def instance_labels(
     if not _instance_kind(node):
         return None
     expansion = expand_instances(node, resolver)
+    if expansion.opaque:
+        return [f"[{json.dumps(OPAQUE_LABEL)}]"]
     if expansion.unresolved:
         return "unknown"
     labels = (

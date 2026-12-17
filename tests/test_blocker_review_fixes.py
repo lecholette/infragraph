@@ -150,9 +150,9 @@ def test_parse_error_never_quotes_source(tmp_path: Path, capsys: pytest.CaptureF
     import sqlite3
 
     conn = sqlite3.connect(db)
-    rows = conn.execute("SELECT code, message FROM diagnostics WHERE code = 'PARSE_ERROR'").fetchall()
+    rows = conn.execute("SELECT line, message FROM diagnostics WHERE code = 'PARSE_ERROR'").fetchall()
     conn.close()
-    assert rows and "line 2" in rows[0][1]  # still locatable without quoting the text
+    assert rows and rows[0][0] == 2  # locatable by file:line; the message is fixed text, never source
 
 
 def test_non_utf8_tf_is_a_diagnostic(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

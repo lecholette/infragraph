@@ -4,30 +4,21 @@ from __future__ import annotations
 
 import difflib
 import json
-import re
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from infragraph_slicer import confine, iam, store, values
+from infragraph_slicer import iam, store, values
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.safe_text import (
-    fenced_source,
     safe_inline,
     safe_json_dumps,
     strip_invisible,
 )
-from infragraph_slicer.tf_extractor import REDACTED, SENSITIVE_KEY_RE
 
 UNRESOLVED_CODES = ("UNRESOLVED_REF", "DYNAMIC_REF")
-INCOMING_BODY_KINDS = ("output", "variable")
-INCOMING_MAX_LINES = 15
-
-_ASSIGN_RE = re.compile(
-    r'^(\s*)((?:[A-Za-z_][A-Za-z0-9_.-]*)|(?:"[^"]*"))(\s*=\s*)(.*)$'
-)
 
 
 class AnchorError(Exception):
@@ -130,7 +121,6 @@ class SliceNode:
     file: str
     start_line: int
     end_line: int
-    source: str
     role: str = "target"
     instances: list[str] | str | None = None
 
@@ -145,7 +135,6 @@ class SliceRef:
     node_file: str
     node_start: int
     node_end: int
-    source: str | None
     included: bool
     instances: list[str] | str | None = None
 
@@ -281,95 +270,9 @@ def resolve_anchor(conn: sqlite3.Connection, anchor: str) -> list[str]:
     raise AnchorError(anchor, _suggest(anchor, ids))
 
 
-def _sensitive_var_names(nodes: list[_Node]) -> set[str]:
-    return {
-        node.name
-        for node in nodes
-        if node.kind == "variable" and node.attrs.get("sensitive") is True
-    }
-
-
-_SENSITIVE_CALL_RE = re.compile(r"(?<![A-Za-z0-9_])sensitive\s*\(")
-
-
-def _redact_line(
-    line: str,
-    force_keys: frozenset[str],
-    sensitive_ref_re: re.Pattern[str] | None,
-) -> str:
-    match = _ASSIGN_RE.match(line)
-    if not match:
-        return line
-    indent, key, sep, rhs = match.groups()
-    key_plain = key[1:-1] if key.startswith('"') and key.endswith('"') else key
-    ref_hit = sensitive_ref_re is not None and bool(sensitive_ref_re.search(rhs))
-    if (
-        SENSITIVE_KEY_RE.search(key_plain)
-        or key_plain in force_keys
-        or ref_hit
-        or _SENSITIVE_CALL_RE.search(rhs)
-    ):
-        return f'{indent}{key}{sep}"{REDACTED}"'
-    return line
-
-
-def _redact_text(
-    text: str,
-    force_keys: frozenset[str],
-    sensitive_ref_re: re.Pattern[str] | None,
-) -> str:
-    return "\n".join(
-        _redact_line(line, force_keys, sensitive_ref_re) for line in text.splitlines()
-    )
-
-
-def _sensitive_ref_re(names: set[str]) -> re.Pattern[str] | None:
-    if not names:
-        return None
-    alternatives = "|".join(re.escape(name) for name in sorted(names))
-    return re.compile(
-        r"(?:\bvar\.|\bmodule\.[A-Za-z0-9_]+\.var\.)(?:" + alternatives + r")\b"
-    )
-
-
-def _read_file_lines(root: Path, cache: dict[str, list[str]], rel: str) -> list[str]:
-    if rel not in cache:
-        text = confine.read_text_confined(root / rel)
-        cache[rel] = text.splitlines() if text is not None else []
-    return cache[rel]
-
-
-def _cli_source(node: _Node) -> str:
-    service = str(node.attrs.get("service", ""))
-    operation = str(node.attrs.get("operation", ""))
-    raw_args = node.attrs.get("args", [])
-    args = [str(item) for item in raw_args] if isinstance(raw_args, list) else []
-    return " ".join(["aws", service, operation, *args]).strip()
-
-
-def _read_block(
-    root: Path,
-    cache: dict[str, list[str]],
-    node: _Node,
-    sensitive_ref: re.Pattern[str] | None,
-    sensitive_ids: frozenset[str] = frozenset(),
-) -> str:
-    if node.kind == "cli_call":
-        return _cli_source(node)
-    lines = _read_file_lines(root, cache, node.file)
-    start = max(1, node.start_line)
-    text = "\n".join(lines[start - 1 : node.end_line])
-    sensitive_var = node.kind == "variable" and node.attrs.get("sensitive") is True
-    force_keys = frozenset({"default"}) if sensitive_var else frozenset()
-    if node.kind == "module":  # inputs bound to a sensitive child variable
-        force_keys = frozenset(
-            key for key in node.attrs if f"{node.id}.var.{key}" in sensitive_ids
-        )
-    # whatever was redacted at sync (for_each feeding a sensitive input, a sensitive output's value)
-    force_keys |= frozenset(
-        key for key, value in node.attrs.items() if isinstance(value, str) and value.startswith("<redacted>")
-    )
-    return _redact_text(text, force_keys, sensitive_ref)
+def node_cost(node: _Node) -> int:
+    """Budget cost of listing a node: its citation (id and file:lines). No source text is ever sliced."""
+    return token_cost(f"{node.id} {node.file}:{node.start_line}-{node.end_line}")
 
 
 def _resolve_anchors(conn: sqlite3.Connection, anchors: list[str]) -> list[str]:
@@ -397,21 +300,11 @@ class _SliceBuilder:
     def __init__(
         self,
         conn: sqlite3.Connection,
-        root_path: Path,
         resolved: list[str],
         max_tokens: int,
     ) -> None:
         self.node_map = _node_map(conn)
-        self.root_path = root_path
         self.resolved = resolved
-        sensitive_ref = _sensitive_ref_re(_sensitive_var_names(list(self.node_map.values())))
-        self.file_cache: dict[str, list[str]] = {}
-        self.source_cache: dict[str, str] = {}
-        self.sensitive_ref = sensitive_ref
-        self.sensitive_ids = frozenset(
-            n.id for n in self.node_map.values()
-            if n.kind == "variable" and n.attrs.get("sensitive") is True
-        )
         self.max_tokens = max_tokens
         self.remaining = max_tokens
         self.targets: list[TargetSlice] = []
@@ -425,20 +318,8 @@ class _SliceBuilder:
         edges = [_Edge.from_row(row) for row in store.load_edges(conn)]
         self.out_adj, self.in_adj = _build_adjacency(edges)
 
-    def source_for(self, node_id: str) -> str:
-        if node_id not in self.source_cache:
-            self.source_cache[node_id] = _read_block(
-                self.root_path,
-                self.file_cache,
-                self.node_map[node_id],
-                self.sensitive_ref,
-                self.sensitive_ids,
-            )
-        return self.source_cache[node_id]
-
     def init_targets(self) -> None:
-        target_sources = {node_id: self.source_for(node_id) for node_id in self.resolved}
-        required = sum(token_cost(text) for text in target_sources.values())
+        required = sum(node_cost(self.node_map[node_id]) for node_id in self.resolved)
         if required > self.max_tokens:
             raise BudgetOverflow(required, self.max_tokens)
         self.remaining = self.max_tokens - required
@@ -454,7 +335,6 @@ class _SliceBuilder:
                         file=node.file,
                         start_line=node.start_line,
                         end_line=node.end_line,
-                        source=target_sources[node_id],
                     )
                 )
             )
@@ -471,28 +351,17 @@ class _SliceBuilder:
             node_end=neighbor.end_line,
         )
 
-    def _neighbor_body(self, neighbor: _Node, use: bool) -> str | None:
-        if use:
-            return self.source_for(neighbor.id)
-        span = neighbor.end_line - neighbor.start_line + 1
-        if neighbor.kind in INCOMING_BODY_KINDS and span <= INCOMING_MAX_LINES:
-            return self.source_for(neighbor.id)
-        return None
-
-    def _include(
-        self, neighbor: _Node, use: bool
-    ) -> tuple[bool, str | None, bool]:
-        """Return (newly_included, source, included)."""
-        body = self._neighbor_body(neighbor, use)
-        cost = token_cost(body) if body is not None else 0
+    def _include(self, neighbor: _Node) -> tuple[bool, bool]:
+        """Return (newly_included, included)."""
+        cost = node_cost(neighbor)
         if cost <= self.remaining:
             self.remaining -= cost
             self.included_ids.add(neighbor.id)
-            return True, body, True
+            return True, True
         if neighbor.id not in self.dropped_set:
             self.dropped_set.add(neighbor.id)
             self.dropped.append(neighbor.id)
-        return False, None, False
+        return False, False
 
     def add_ref(
         self, target_idx: int, edge: _Edge, neighbor_id: str, use: bool
@@ -507,10 +376,10 @@ class _SliceBuilder:
         refs = self.targets[target_idx].uses if use else self.targets[target_idx].used_by
         base = self._ref_base(edge, neighbor)
         if neighbor_id in self.included_ids:
-            refs.append(SliceRef(source=None, included=True, **base))
+            refs.append(SliceRef(included=True, **base))
             return False
-        newly, body, included = self._include(neighbor, use)
-        refs.append(SliceRef(source=body, included=included, **base))
+        newly, included = self._include(neighbor)
+        refs.append(SliceRef(included=included, **base))
         return newly
 
     def _expand_parent(self, parent_id: str, target_idx: int) -> list[tuple[str, int]]:
@@ -746,7 +615,7 @@ def build_slice(
 ) -> SliceResult:
     """Build a bounded slice rooted at the given anchors."""
     resolved = _resolve_anchors(conn, anchors)
-    builder = _SliceBuilder(conn, Path(root), resolved, max_tokens)
+    builder = _SliceBuilder(conn, resolved, max_tokens)
     builder.init_targets()
     builder.expand(depth)
     builder.attach_instances()
@@ -772,8 +641,6 @@ def _ref_payload(ref: SliceRef) -> dict[str, Any]:
         "lines": [ref.node_start, ref.node_end],
         "included": ref.included,
     }
-    if ref.source is not None:
-        payload["source"] = ref.source
     if ref.instances is not None:
         payload["instances"] = ref.instances
     return payload
@@ -789,7 +656,6 @@ def _target_payload(target: TargetSlice) -> dict[str, Any]:
         "file": node.file,
         "line": node.start_line,
         "lines": [node.start_line, node.end_line],
-        "source": node.source,
         "uses": [_ref_payload(ref) for ref in target.uses],
         "used_by": [_ref_payload(ref) for ref in target.used_by],
     }
@@ -827,11 +693,6 @@ def _xml_safe(text: str) -> str:
     )
 
 
-def _cdata(text: str) -> str:
-    safe = _xml_safe(text).replace("]]>", "]]]]><![CDATA[>")
-    return "<![CDATA[" + safe + "]]>"
-
-
 def _xml_instances_attr(instances: list[str] | str | None) -> str:
     if instances is None:
         return ""
@@ -849,13 +710,7 @@ def _xml_ref_lines(ref: SliceRef, indent: str) -> list[str]:
         f'included="{"true" if ref.included else "false"}"'
         f"{_xml_instances_attr(ref.instances)}"
     )
-    if ref.source is None:
-        return [f"{indent}<node {attrs} />"]
-    return [
-        f"{indent}<node {attrs}>",
-        f"{indent}  <source>{_cdata(ref.source)}</source>",
-        f"{indent}</node>",
-    ]
+    return [f"{indent}<node {attrs} />"]
 
 
 def _xml_target_lines(target: TargetSlice) -> list[str]:
@@ -864,7 +719,6 @@ def _xml_target_lines(target: TargetSlice) -> list[str]:
         f'  <target id="{_xml_attr(node.id)}" file="{_xml_attr(node.file)}" '
         f'lines="{node.start_line}-{node.end_line}"'
         f"{_xml_instances_attr(node.instances)}>",
-        f"    <source>{_cdata(node.source)}</source>",
         "    <uses>",
     ]
     for ref in target.uses:
@@ -980,24 +834,16 @@ def _md_ref_lines(refs: list[SliceRef], title: str) -> list[str]:
             f"included={str(ref.included).lower()}"
             f"{_md_instances_suffix(ref.instances)}"
         )
-        if ref.source is not None:
-            fence, source = fenced_source(ref.source)
-            lines.extend(["", f"{fence}hcl", source, fence, ""])
     return lines
 
 
 def _md_target_lines(target: TargetSlice) -> list[str]:
     node = target.node
-    fence, source = fenced_source(node.source)
     lines = [
         "",
         f"## Target `{safe_inline(node.id)}` "
         f"({safe_inline(node.file)}:{node.start_line}-{node.end_line})"
         f"{_md_instances_suffix(node.instances)}",
-        "",
-        f"{fence}hcl",
-        source,
-        fence,
     ]
     lines.extend(_md_ref_lines(target.uses, "Uses"))
     lines.extend(_md_ref_lines(target.used_by, "Used by"))

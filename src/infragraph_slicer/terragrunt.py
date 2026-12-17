@@ -255,7 +255,9 @@ class TgRun:
                 data = hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
                 result = ParsedHcl(path, read.digest(), data, None, text)
             except Exception as exc:  # noqa: BLE001 - untrusted input must never raise
-                result = ParsedHcl(path, read.digest(), None, str(exc).splitlines()[0][:300] if str(exc) else "parse error", text)
+                from infragraph_slicer.tf_extractor import safe_parse_message
+
+                result = ParsedHcl(path, read.digest(), None, safe_parse_message(exc), text)  # fixed text, never source
         self._parsed[path] = result
         return result
 
