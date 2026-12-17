@@ -29,8 +29,8 @@ terragrunt or terraform, never fetches a module and never calls a cloud API.
   code): provider name, alias, region, allowed/forbidden account ids, `assume_role.role_arn` and the keys
   of `default_tags`; anything else is ignored and an unresolvable value is `UNRESOLVED`.
   `remote_state` records the backend and the allowlisted keys bucket, key, region, dynamodb_table,
-  encrypt and workspace_key_prefix (resolved, `UNRESOLVED`, or `<redacted>` when the expression touches
-  `sensitive()` or a secret-looking name).
+  encrypt and workspace_key_prefix (resolved, `UNRESOLVED`, or `<redacted>` when the sensitivity closure finds
+  the value derived from `sensitive()`, a secret-looking name or a secret-named map key; provenance itself holds locations only).
 - Provenance: `show` on a stack (and the `inputs_provenance` / `source_provenance` JSON fields on its
   query row) says, per input and for `terraform.source`, which file and line wrote each contributing
   literal, following includes (merge order: the winning definition), locals, `include.x.locals.y`,

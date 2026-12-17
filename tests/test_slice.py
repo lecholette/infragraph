@@ -25,7 +25,7 @@ def target_cost_of(db: Path, node_id: str) -> int:
     conn = store.connect(db)
     try:
         node = slicer_mod._node_map(conn)[node_id]
-        return slicer_mod.node_cost(node)
+        return slicer_mod.token_cost(slicer_mod.render_body(node))
     finally:
         conn.close()
 
@@ -45,19 +45,18 @@ def test_slice_db_instance_includes_sg_and_subnet_group(tmp_path, capsys):
     target = root.find("target")
     assert target is not None
     assert target.get("id") == "aws_db_instance.main"
-    # a slice cites file:lines and graph edges; it never carries source text
-    assert target.find("source") is None
+    # the body is rebuilt from the stored attributes (no source file is read)
+    target_source = target.findtext("source") or ""
+    assert "publicly_accessible" in target_source
     assert target.get("file") == "main.tf" and "-" in (target.get("lines") or "")
-    assert "publicly_accessible" not in out
     uses = {node.get("id"): node for node in target.findall("./uses/node")}
     assert "aws_security_group.db" in uses
     assert "aws_db_subnet_group.main" in uses
-    assert uses["aws_security_group.db"].find("source") is None
+    assert "0.0.0.0/0" in (uses["aws_security_group.db"].findtext("source") or "")
     assert uses["aws_security_group.db"].get("edge_line")
-    assert "0.0.0.0/0" not in out
 
 
-def test_slice_never_carries_source_in_any_format(tmp_path, capsys):
+def test_slice_never_carries_a_secret_in_any_format(tmp_path, capsys):
     root = _copy_fixture("open_sg_rds", tmp_path)
     main_tf = root / "main.tf"
     main_tf.write_text(
@@ -85,8 +84,7 @@ def test_slice_never_carries_source_in_any_format(tmp_path, capsys):
         out = capsys.readouterr().out
         assert "hunter2-secret" not in out
         assert "example-not-a-real-password" not in out
-        assert "password" not in out.lower().replace("db_password", "")  # no attribute text at all
-        assert "<source" not in out and "```" not in out
+        assert "<redacted>" in out  # the body is there, with the secret scrubbed at sync
 
 
 def test_sensitive_variable_default_is_redacted(tmp_path, capsys):
@@ -105,7 +103,7 @@ def test_sensitive_variable_default_is_redacted(tmp_path, capsys):
     assert main(["slice", "--db", str(db), "var.db_password"]) == 0
     out = capsys.readouterr().out
     assert "top-secret-value" not in out
-    assert "<source" not in out
+    assert "<redacted>" in out
 
 
 def test_file_line_anchor_resolves_to_resource(tmp_path, capsys):
@@ -169,7 +167,7 @@ def test_budget_drops_neighbors_but_keeps_target(tmp_path, capsys):
         == 0
     )
     full = json.loads(capsys.readouterr().out)
-    assert "source" not in full["targets"][0]
+    assert "source" in full["targets"][0]
     target_cost = target_cost_of(db, "aws_db_instance.main")
     assert (
         main(

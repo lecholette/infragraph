@@ -4,21 +4,25 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from infragraph_slicer import iam, store, values
+from infragraph_slicer import iam, store, terragrunt, values
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.safe_text import (
+    fenced_source,
     safe_inline,
     safe_json_dumps,
     strip_invisible,
 )
 
 UNRESOLVED_CODES = ("UNRESOLVED_REF", "DYNAMIC_REF")
+INCOMING_BODY_KINDS = ("output", "variable")
+INCOMING_MAX_LINES = 15
 
 
 class AnchorError(Exception):
@@ -121,6 +125,7 @@ class SliceNode:
     file: str
     start_line: int
     end_line: int
+    source: str
     role: str = "target"
     instances: list[str] | str | None = None
 
@@ -135,6 +140,7 @@ class SliceRef:
     node_file: str
     node_start: int
     node_end: int
+    source: str | None
     included: bool
     instances: list[str] | str | None = None
 
@@ -270,9 +276,50 @@ def resolve_anchor(conn: sqlite3.Connection, anchor: str) -> list[str]:
     raise AnchorError(anchor, _suggest(anchor, ids))
 
 
-def node_cost(node: _Node) -> int:
-    """Budget cost of listing a node: its citation (id and file:lines). No source text is ever sliced."""
-    return token_cost(f"{node.id} {node.file}:{node.start_line}-{node.end_line}")
+def _cli_source(node: _Node) -> str:
+    service = str(node.attrs.get("service", ""))
+    operation = str(node.attrs.get("operation", ""))
+    raw_args = node.attrs.get("args", [])
+    args = [str(item) for item in raw_args] if isinstance(raw_args, list) else []
+    return " ".join(["aws", service, operation, *args]).strip()
+
+
+def _expr_text(raw: Any) -> str:
+    """One stored attribute as source-like text. Stored attributes were already scrubbed by the sensitivity
+    closure at sync, so what is printed here is a literal, a reference-only form or a marker; never a secret."""
+    if isinstance(raw, str):
+        whole = re.fullmatch(r"\$\{(.*)\}", raw, re.DOTALL)
+        return whole.group(1) if whole else json.dumps(raw, ensure_ascii=False)
+    return json.dumps(raw, ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":"))
+
+
+def _body_lines(attrs: dict[str, Any], indent: str) -> list[str]:
+    lines: list[str] = []
+    for key, value in attrs.items():
+        if str(key).startswith("__"):
+            continue
+        if isinstance(value, dict) and value:
+            lines.append(f"{indent}{key} {{")
+            lines.extend(_body_lines(value, indent + "  "))
+            lines.append(f"{indent}}}")
+        elif isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+            for item in value:
+                lines.append(f"{indent}{key} {{")
+                lines.extend(_body_lines(item, indent + "  "))
+                lines.append(f"{indent}}}")
+        else:
+            lines.append(f"{indent}{key} = {_expr_text(value)}")
+    return lines
+
+
+def render_body(node: _Node) -> str:
+    """A node's body rebuilt from its stored attributes: `key = value`, or `key = <expression>` where the
+    value is an expression. No source file is read, so nothing the sync scrubbed can come back."""
+    if node.kind == "cli_call":
+        return _cli_source(node)
+    attrs = {k: v for k, v in node.attrs.items() if k != terragrunt.STACK_KEY}
+    label = f"{node.type} " if node.type and node.type != node.kind else ""
+    return "\n".join([f'{node.kind} {label}"{node.name}" {{', *_body_lines(attrs, "  "), "}"])
 
 
 def _resolve_anchors(conn: sqlite3.Connection, anchors: list[str]) -> list[str]:
@@ -305,6 +352,7 @@ class _SliceBuilder:
     ) -> None:
         self.node_map = _node_map(conn)
         self.resolved = resolved
+        self.source_cache: dict[str, str] = {}
         self.max_tokens = max_tokens
         self.remaining = max_tokens
         self.targets: list[TargetSlice] = []
@@ -318,8 +366,14 @@ class _SliceBuilder:
         edges = [_Edge.from_row(row) for row in store.load_edges(conn)]
         self.out_adj, self.in_adj = _build_adjacency(edges)
 
+    def source_for(self, node_id: str) -> str:
+        if node_id not in self.source_cache:
+            self.source_cache[node_id] = render_body(self.node_map[node_id])
+        return self.source_cache[node_id]
+
     def init_targets(self) -> None:
-        required = sum(node_cost(self.node_map[node_id]) for node_id in self.resolved)
+        target_sources = {node_id: self.source_for(node_id) for node_id in self.resolved}
+        required = sum(token_cost(text) for text in target_sources.values())
         if required > self.max_tokens:
             raise BudgetOverflow(required, self.max_tokens)
         self.remaining = self.max_tokens - required
@@ -335,6 +389,7 @@ class _SliceBuilder:
                         file=node.file,
                         start_line=node.start_line,
                         end_line=node.end_line,
+                        source=target_sources[node_id],
                     )
                 )
             )
@@ -351,17 +406,28 @@ class _SliceBuilder:
             node_end=neighbor.end_line,
         )
 
-    def _include(self, neighbor: _Node) -> tuple[bool, bool]:
-        """Return (newly_included, included)."""
-        cost = node_cost(neighbor)
+    def _neighbor_body(self, neighbor: _Node, use: bool) -> str | None:
+        if use:
+            return self.source_for(neighbor.id)
+        span = neighbor.end_line - neighbor.start_line + 1
+        if neighbor.kind in INCOMING_BODY_KINDS and span <= INCOMING_MAX_LINES:
+            return self.source_for(neighbor.id)
+        return None
+
+    def _include(
+        self, neighbor: _Node, use: bool
+    ) -> tuple[bool, str | None, bool]:
+        """Return (newly_included, source, included)."""
+        body = self._neighbor_body(neighbor, use)
+        cost = token_cost(body) if body is not None else 0
         if cost <= self.remaining:
             self.remaining -= cost
             self.included_ids.add(neighbor.id)
-            return True, True
+            return True, body, True
         if neighbor.id not in self.dropped_set:
             self.dropped_set.add(neighbor.id)
             self.dropped.append(neighbor.id)
-        return False, False
+        return False, None, False
 
     def add_ref(
         self, target_idx: int, edge: _Edge, neighbor_id: str, use: bool
@@ -376,10 +442,10 @@ class _SliceBuilder:
         refs = self.targets[target_idx].uses if use else self.targets[target_idx].used_by
         base = self._ref_base(edge, neighbor)
         if neighbor_id in self.included_ids:
-            refs.append(SliceRef(included=True, **base))
+            refs.append(SliceRef(source=None, included=True, **base))
             return False
-        newly, included = self._include(neighbor)
-        refs.append(SliceRef(included=included, **base))
+        newly, body, included = self._include(neighbor, use)
+        refs.append(SliceRef(source=body, included=included, **base))
         return newly
 
     def _expand_parent(self, parent_id: str, target_idx: int) -> list[tuple[str, int]]:
@@ -641,6 +707,8 @@ def _ref_payload(ref: SliceRef) -> dict[str, Any]:
         "lines": [ref.node_start, ref.node_end],
         "included": ref.included,
     }
+    if ref.source is not None:
+        payload["source"] = ref.source
     if ref.instances is not None:
         payload["instances"] = ref.instances
     return payload
@@ -656,6 +724,7 @@ def _target_payload(target: TargetSlice) -> dict[str, Any]:
         "file": node.file,
         "line": node.start_line,
         "lines": [node.start_line, node.end_line],
+        "source": node.source,
         "uses": [_ref_payload(ref) for ref in target.uses],
         "used_by": [_ref_payload(ref) for ref in target.used_by],
     }
@@ -693,6 +762,11 @@ def _xml_safe(text: str) -> str:
     )
 
 
+def _cdata(text: str) -> str:
+    safe = _xml_safe(text).replace("]]>", "]]]]><![CDATA[>")
+    return "<![CDATA[" + safe + "]]>"
+
+
 def _xml_instances_attr(instances: list[str] | str | None) -> str:
     if instances is None:
         return ""
@@ -710,7 +784,13 @@ def _xml_ref_lines(ref: SliceRef, indent: str) -> list[str]:
         f'included="{"true" if ref.included else "false"}"'
         f"{_xml_instances_attr(ref.instances)}"
     )
-    return [f"{indent}<node {attrs} />"]
+    if ref.source is None:
+        return [f"{indent}<node {attrs} />"]
+    return [
+        f"{indent}<node {attrs}>",
+        f"{indent}  <source>{_cdata(ref.source)}</source>",
+        f"{indent}</node>",
+    ]
 
 
 def _xml_target_lines(target: TargetSlice) -> list[str]:
@@ -719,6 +799,7 @@ def _xml_target_lines(target: TargetSlice) -> list[str]:
         f'  <target id="{_xml_attr(node.id)}" file="{_xml_attr(node.file)}" '
         f'lines="{node.start_line}-{node.end_line}"'
         f"{_xml_instances_attr(node.instances)}>",
+        f"    <source>{_cdata(node.source)}</source>",
         "    <uses>",
     ]
     for ref in target.uses:
@@ -834,16 +915,24 @@ def _md_ref_lines(refs: list[SliceRef], title: str) -> list[str]:
             f"included={str(ref.included).lower()}"
             f"{_md_instances_suffix(ref.instances)}"
         )
+        if ref.source is not None:
+            fence, source = fenced_source(ref.source)
+            lines.extend(["", f"{fence}hcl", source, fence, ""])
     return lines
 
 
 def _md_target_lines(target: TargetSlice) -> list[str]:
     node = target.node
+    fence, source = fenced_source(node.source)
     lines = [
         "",
         f"## Target `{safe_inline(node.id)}` "
         f"({safe_inline(node.file)}:{node.start_line}-{node.end_line})"
         f"{_md_instances_suffix(node.instances)}",
+        "",
+        f"{fence}hcl",
+        source,
+        fence,
     ]
     lines.extend(_md_ref_lines(target.uses, "Uses"))
     lines.extend(_md_ref_lines(target.used_by, "Used by"))

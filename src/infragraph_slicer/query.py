@@ -805,28 +805,49 @@ def _stack_inputs(graph: _Graph, e: Entity, raw: Any) -> list[dict[str, Any]]:
     return list(found.values())
 
 
-def _attr_line(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolution) -> dict[str, Any]:
-    line = _attr_base(graph, e, path, raw, res)
+RAW_LIMIT = 250
+
+
+def _strip_expr(raw: Any) -> str:
+    if isinstance(raw, str):
+        m = re.fullmatch(r"\$\{(.*)\}", raw, re.DOTALL)
+        return m.group(1) if m else raw
+    return json.dumps(raw, default=str, separators=(",", ":"))
+
+
+def _raw_text(raw: Any, full: bool) -> tuple[str, bool]:
+    """The stored expression of an attribute and whether it was cut. What is stored was already run through
+    the sensitivity closure at sync (a secret is a marker, a reference to one keeps the reference only), so
+    this only shortens it."""
+    text = _strip_expr(raw)
+    if full or len(text) <= RAW_LIMIT:
+        return text, False
+    return text[:RAW_LIMIT] + f"... [truncated, {len(text) - RAW_LIMIT} more chars; use --full-raw]", True
+
+
+def _attr_line(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolution, full_raw: bool = False) -> dict[str, Any]:
+    line = _attr_base(graph, e, path, raw, res, full_raw)
     inputs = _stack_inputs(graph, e, raw)
     if inputs:
         line["stack_inputs"] = inputs  # the stack inputs this value comes from, with where each was written
     return line
 
 
-def _attr_base(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolution) -> dict[str, Any]:
+def _attr_base(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolution, full_raw: bool = False) -> dict[str, Any]:
     if res.unresolved:
         by = _computed_by(graph, e, raw) if res.reason == "unknown value" else ""
         reason = f"known after apply, from {by}" if by else res.reason
-        return {"path": path, "unresolved": reason, "refs": extract_refs(raw)}
+        text, cut = _raw_text(raw, full_raw)
+        return {"path": path, "unresolved": reason, "refs": extract_refs(raw), "raw": text, **({"raw_truncated": True} if cut else {})}
     if len(res.values) == 1:
         return {"path": path, "value": res.values[0]}
     return {"path": path, "possible_values": list(res.values)}
 
 
-def _entity_attrs(graph: _Graph, e: Entity) -> list[dict[str, Any]]:
+def _entity_attrs(graph: _Graph, e: Entity, full_raw: bool = False) -> list[dict[str, Any]]:
     out: list[tuple[str, Any, values.Resolution]] = []
     _flatten(graph, e, e.node.attrs, "", out)
-    return [_attr_line(graph, e, path, raw, res) for path, raw, res in out]
+    return [_attr_line(graph, e, path, raw, res, full_raw) for path, raw, res in out]
 
 
 def _find_entity(graph: _Graph, address: str) -> tuple[NodeRecord, list[Entity], Entity | None]:
@@ -856,7 +877,7 @@ def _module_chain(graph: _Graph, node: NodeRecord) -> list[dict[str, Any]]:
     return chain
 
 
-def show(conn: sqlite3.Connection, address: str) -> dict[str, Any]:
+def show(conn: sqlite3.Connection, address: str, full_raw: bool = False) -> dict[str, Any]:
     graph = _Graph(conn)
     if address not in graph.by_id and base_id(address) not in graph.by_id:
         ident = base_id(address)
@@ -891,15 +912,15 @@ def show(conn: sqlite3.Connection, address: str) -> dict[str, Any]:
         payload["instances"] = [e.address for e in ents]
         if ents and ents[0].truncated:
             payload["truncated"] = ents[0].truncated
-        attrs = _entity_attrs(graph, ents[0]) if ents else []
+        attrs = _entity_attrs(graph, ents[0], full_raw) if ents else []
         for other in ents[1:]:
-            theirs = {a["path"]: a for a in _entity_attrs(graph, other)}
+            theirs = {a["path"]: a for a in _entity_attrs(graph, other, full_raw)}
             for a in attrs:
                 if theirs.get(a["path"]) != a:
                     a["varies"] = True
         payload["attributes"] = attrs
     else:
-        payload["attributes"] = _entity_attrs(graph, ent)
+        payload["attributes"] = _entity_attrs(graph, ent, full_raw)
         if ent.repeated:
             payload["instance"] = ent.address
         if ent.possible:
@@ -939,7 +960,9 @@ def _fmt_attr(a: dict[str, Any]) -> str:
     path = safe_inline(a["path"])
     if "unresolved" in a:
         refs = a.get("refs") or []
-        text = f"{path} = UNRESOLVED ({safe_inline(a['unresolved'])})" + (f" via {', '.join(safe_inline(r) for r in refs)}" if refs else "")
+        text = f"{path} = UNRESOLVED ({safe_inline(a['unresolved'])})" + (f": {safe_inline(a['raw'], limit=1 << 30)}" if "raw" in a else "")  # already bounded when it was cut
+        if refs:
+            text += f"  [via {', '.join(safe_inline(r) for r in refs)}]"
     elif "possible_values" in a:
         vals = " | ".join(safe_inline(_fmt_value(v)) for v in a["possible_values"])
         text = f"{path} = one of: {vals}"

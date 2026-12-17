@@ -1302,6 +1302,7 @@ PROVIDER_FIELDS = ("alias", "region", "allowed_account_ids", "forbidden_account_
 MAX_GENERATE_CONTENTS = 200_000
 MAX_PROVENANCE_INPUTS = 300
 _HEREDOC_BODY_RE = re.compile(r"^<<-?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\r?\n(.*?)\r?\n?[ \t]*\1[ \t]*$", re.DOTALL)
+_WHOLE_EXPR_RE = re.compile(r"^\$\{.*\}$", re.DOTALL)
 _REASON_CLEAN_RE = re.compile(r"[^A-Za-z0-9 _.:()=-]")
 
 
@@ -1337,10 +1338,10 @@ def _safe_scalar(value: Any) -> Any:
     return _unresolved_text("not a scalar value")
 
 
-def _meta_value(ev: "Evaluator", tracer: tg_provenance.Tracer, fc: FileCtx, env: dict[str, Any], raw: Any, line: int, path: tuple[str, ...], select: str | None = None) -> Any:
-    """One metadata value: evaluated, scrubbed, and redacted whenever the expression touches something secret."""
-    if tracer.trace(Origin(fc, raw, path, select), "metadata").tainted:
-        return sensitivity.REDACTED
+def _meta_value(ev: "Evaluator", tracer: tg_provenance.Tracer, fc: FileCtx, env: dict[str, Any], raw: Any, line: int, path: tuple[str, ...], derive: dict[str, Any], slot: str, select: str | None = None) -> Any:
+    """One metadata value, evaluated and scrubbed of credentials. What it was derived from goes to `derive[slot]`
+    for the sensitivity closure to judge; whether it is secret is not decided here."""
+    derive[slot] = tracer.trace(Origin(fc, raw, path, select), "metadata").derivation()
     value = ev.ev(raw, env, line)
     if select is not None and isinstance(value, dict):
         value = value.get(select, values.Unknown(f"{select} is not set"))
@@ -1360,6 +1361,8 @@ def _providers_of(
         return [], "contents is not a literal string"
     match = _HEREDOC_BODY_RE.match(raw.strip())
     text = match.group(2) if match else raw
+    if _WHOLE_EXPR_RE.match(text.strip()):
+        return [], "contents is an expression this tool does not evaluate"  # file(...), templatefile(...), local.x
     if "provider" not in text:
         # plain text without the word holds no provider block; text that is (or splices in) an expression could hold any
         return ([], "") if "${" not in text and "%{" not in text else ([], "contents is an expression this tool does not evaluate")
@@ -1378,17 +1381,21 @@ def _providers_of(
             if str(name).startswith("__") or not isinstance(body, dict):
                 continue
             entry: dict[str, Any] = {"name": str(name).strip('"'), "generate": label, "file": fc.rel, "line": line}
+            derive: dict[str, Any] = {}
             for field_name in PROVIDER_FIELDS:
                 if field_name in body:
-                    entry[field_name] = _meta_value(ev, tracer, fc, env, body[field_name], line, ("generate", field_name))
+                    entry[field_name] = _meta_value(ev, tracer, fc, env, body[field_name], line, ("generate", field_name), derive, field_name)
             role = body.get("assume_role")
-            arns = [
-                {"role_arn": _meta_value(ev, tracer, fc, env, item["role_arn"], line, ("generate", "role_arn"))}
-                for item in (role if isinstance(role, list) else [role])
-                if isinstance(item, dict) and "role_arn" in item
-            ]
+            arns: list[dict[str, Any]] = []
+            arn_derive: list[dict[str, Any]] = []
+            for item in role if isinstance(role, list) else [role]:
+                if isinstance(item, dict) and "role_arn" in item:
+                    one: dict[str, Any] = {}
+                    arns.append({"role_arn": _meta_value(ev, tracer, fc, env, item["role_arn"], line, ("generate", "role_arn"), one, "role_arn")})
+                    arn_derive.append(one["role_arn"])
             if arns:  # one block keeps its object form; several are all listed
                 entry["assume_role"] = arns[0] if len(arns) == 1 else arns
+                derive["assume_role.role_arn" if len(arns) == 1 else "assume_role"] = tg_provenance.merge_derivations(arn_derive)
             tags = body.get("default_tags")
             for item in tags if isinstance(tags, list) else [tags]:
                 if isinstance(item, dict) and "tags" in item:
@@ -1399,29 +1406,37 @@ def _providers_of(
                         else _unresolved_text("tags are an expression")
                     )
                     break
+            if derive:
+                entry[sensitivity.DERIVE_KEY] = derive
             out.append(entry)
     return out, ""
 
 
 def _remote_state_meta(cfg: CfgResult, tracer: tg_provenance.Tracer) -> dict[str, Any] | None:
-    """backend plus the allowlisted, non-secret config keys, each resolved or UNRESOLVED (or redacted)."""
+    """backend plus the allowlisted config keys, each resolved or UNRESOLVED. The derivation of every value is
+    attached for the sensitivity closure, which redacts the ones that come from a secret."""
     state = cfg.remote_state
     if not state:
         return None
-    sensitive_keys: set[str] = set()
-    backend_secret = False
+    derive: dict[str, list[dict[str, Any]]] = {}
     for origin in cfg.remote_origins:
         block = origin.raw if isinstance(origin.raw, dict) else {}
-        backend_secret = backend_secret or tracer.trace(Origin(origin.fc, block.get("backend"), ("remote_state", "backend")), "remote_state").tainted
+        derive.setdefault("backend", []).append(
+            tracer.trace(Origin(origin.fc, block.get("backend"), ("remote_state", "backend")), "remote_state").derivation()
+        )
         raw_cfg = block.get("config")
         for key in REMOTE_STATE_KEYS:
             if isinstance(raw_cfg, dict):
-                if key in raw_cfg and tracer.trace(Origin(origin.fc, raw_cfg[key], ("remote_state", "config", key)), "remote_state").tainted:
-                    sensitive_keys.add(key)
-            elif raw_cfg is not None and tracer.trace(Origin(origin.fc, raw_cfg, ("remote_state", "config"), key), "remote_state").tainted:
-                sensitive_keys.add(key)
+                if key in raw_cfg:
+                    derive.setdefault(f"config.{key}", []).append(
+                        tracer.trace(Origin(origin.fc, raw_cfg[key], ("remote_state", "config", key)), "remote_state").derivation()
+                    )
+            elif raw_cfg is not None:
+                derive.setdefault(f"config.{key}", []).append(
+                    tracer.trace(Origin(origin.fc, raw_cfg, ("remote_state", "config"), key), "remote_state").derivation()
+                )
     backend = state.get("backend")
-    out: dict[str, Any] = {"backend": sensitivity.REDACTED if backend_secret else (backend if isinstance(backend, str) else "UNRESOLVED")}
+    out: dict[str, Any] = {"backend": backend if isinstance(backend, str) else "UNRESOLVED"}
     config = state.get("config")
     if isinstance(config, values.Unknown):
         out["config_unresolved"] = config.reason
@@ -1429,12 +1444,13 @@ def _remote_state_meta(cfg: CfgResult, tracer: tg_provenance.Tracer) -> dict[str
         shown: dict[str, Any] = {}
         for key in REMOTE_STATE_KEYS:
             if key in config:
-                shown[key] = sensitivity.REDACTED if key in sensitive_keys else _safe_scalar(config[key])
+                shown[key] = _safe_scalar(config[key])
         if shown:
             out["config"] = shown
     if cfg.remote_origins:
         last = cfg.remote_origins[-1]
         out.update({"file": last.fc.rel, "line": last.fc.line(last.path)})
+    out[sensitivity.DERIVE_KEY] = {path: tg_provenance.merge_derivations(recs) for path, recs in derive.items()}
     return out
 
 
@@ -1454,15 +1470,15 @@ def _first_unknown(value: Any) -> str:
     return ""
 
 
-def _traced(tracer: tg_provenance.Tracer, origins: list[Origin], label: str) -> tuple[dict[str, Any], bool]:
-    """(provenance entry, expression touches a secret) for a value defined by `origins` (last one wins)."""
+def _traced(tracer: tg_provenance.Tracer, origins: list[Origin], label: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(provenance entry: locations only, derivation record) for a value defined by `origins` (last one wins)."""
     entry: dict[str, Any] = {}
     sources: list[dict[str, Any]] = []
     unresolved = ""
-    sensitive = False
+    records: list[dict[str, Any]] = []
     for origin in origins:
         tr = tracer.trace(origin, label)
-        sensitive = sensitive or tr.tainted
+        records.append(tr.derivation())
         unresolved = unresolved or tr.unresolved
         for src in tr.sources:
             if src not in sources:
@@ -1472,15 +1488,15 @@ def _traced(tracer: tg_provenance.Tracer, origins: list[Origin], label: str) -> 
     entry["sources"] = sources[: tg_provenance.MAX_SOURCES]
     if unresolved:
         entry["unresolved"] = unresolved
-    return entry, sensitive
+    return entry, tg_provenance.merge_derivations(records)
 
 
 def input_provenance(
     tracer: tg_provenance.Tracer, cfg: CfgResult, hcl_rel: str, inputs_line: int, unbound: set[str], overrides: dict[str, str]
-) -> tuple[list[dict[str, Any]], set[str]]:
-    """Per resolved stack input: where its effective value was written. Plus the inputs whose expression is secret."""
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Per resolved stack input: where its effective value was written (locations only), plus what each was derived from."""
     entries: list[dict[str, Any]] = []
-    tainted: set[str] = set()
+    derived: dict[str, Any] = {}
     inputs = cfg.inputs if isinstance(cfg.inputs, dict) else {}
     for index, key in enumerate(sorted(inputs, key=str)):
         name = str(key)
@@ -1493,15 +1509,14 @@ def input_provenance(
         elif not origins:
             entry.update({"file": hcl_rel, "line": inputs_line, "sources": [], "unresolved": "definition not located"})
         else:
-            traced, sensitive = _traced(tracer, origins, f"inputs.{name}")
+            traced, record = _traced(tracer, origins, f"inputs.{name}")
             entry.update(traced)
-            if sensitive:
-                tainted.add(name)
+            derived[f"inputs.{name}"] = record
         reason = overrides.get(name) or overrides.get("*") or _first_unknown(inputs[key])
         if reason and not entry.get("unresolved"):
             entry["unresolved"] = reason
         entries.append(entry)
-    return entries, tainted
+    return entries, derived
 
 
 def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
@@ -1528,12 +1543,14 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
     # -- source
     src = cfg.source
     if cfg.source_origin is not None and isinstance(src, (str, values.Unknown)):
-        prov, secret = _traced(tracer, [cfg.source_origin], "terraform.source")
+        prov, record = _traced(tracer, [cfg.source_origin], "terraform.source")
         if isinstance(src, values.Unknown) and not prov.get("unresolved"):
             prov["unresolved"] = src.reason
         meta["source_provenance"] = prov
-        if secret and isinstance(src, str):
-            src = values.Unknown("source derives from a sensitive value")
+        # the source decides which module is read and what diagnostics quote, so it cannot wait for the closure:
+        # the closure's own test is asked here, and nothing is decided in this module
+        if sensitivity.derivation_state(record) != "ok" and isinstance(src, str):
+            src = values.Unknown("source derives from a sensitive or uninspected value")
     if isinstance(src, values.Unknown):
         remote = True
         source_text = f"unresolved:{src.reason}"
@@ -1624,8 +1641,6 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
         for key, value in inputs.items():
             if declared is not None and key not in declared:
                 unbound.append(str(key))
-            elif declared is None:
-                bound[str(key)] = sensitivity.REDACTED  # the module is unknown, so is which inputs are secret
             else:
                 bound[str(key)] = serialize(value)
     elif isinstance(inputs, values.Unknown) and declared is not None:
@@ -1651,13 +1666,12 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
             overridden.update(item.names)
     if isinstance(inputs, dict):
         overrides_map = {"*" if item.names is None else var: item.reason for item in cfg.overrides for var in (item.names or {"*"})}
-        prov_entries, tainted = input_provenance(
+        prov_entries, derived = input_provenance(
             tracer, cfg, hcl_rel, _line_of(text, r"^\s*inputs\s*="), set(unbound), overrides_map
         )
         meta["inputs_provenance"] = prov_entries
-        for secret_input in tainted:
-            if secret_input in bound and secret_input not in overridden:
-                bound[secret_input] = sensitivity.REDACTED  # derived from sensitive(...) or a secret-looking name: never kept
+        # the closure decides which inputs are secret from what each was derived from (overridden ones are UNRESOLVED already)
+        meta[sensitivity.DERIVE_KEY] = {slot: rec for slot, rec in derived.items() if slot[7:] in bound and slot[7:] not in overridden}
     else:
         meta["inputs_provenance"] = []
         if isinstance(inputs, values.Unknown):

@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Callable, cast
 
 from infragraph_slicer import values
 from infragraph_slicer.refs import extract_refs_with_meta
@@ -100,27 +100,60 @@ def redact_keeping_refs(value: Any) -> str:
     return REDACTED + "".join(parts)
 
 
-def keep_references_only(text: str) -> str:
-    """A string that references a secret, without the literal text spliced around its interpolations.
-
-    `"${var.secret}-LITERAL"` keeps `${var.secret}`: once interpolated, the text beside a secret can be a
-    value derived from it, so only the `${...}` expressions survive (references and the literals inside an
-    expression, which findings read, stay). A string that is one whole expression is unchanged."""
-    if "${" not in text:
-        return text
-    out: list[str] = []
+def _template_pieces(text: str) -> list[tuple[int, int]]:
+    """(start, end) of every top-level `${...}` of `text`, end inclusive of the closing brace."""
+    found: list[tuple[int, int]] = []
     index = 0
     while True:
         start = text.find("${", index)
         if start < 0:
-            break
+            return found
         if start > 0 and text[start - 1] == "$":  # `$${` is an escaped literal, not an interpolation
             index = start + 2
             continue
         end = values._template_end(text, start)  # pyright: ignore[reportPrivateUsage]
-        out.append(text[start : end + 1])
+        found.append((start, end))
         index = end + 1
+
+
+def _reduce_nested(body: str, secret: Callable[[str], bool] | None) -> str:
+    """An expression body with every string literal that holds an interpolation cut down to its interpolations.
+
+    `jsonencode({a = "pre-${var.s}-post"})` becomes `jsonencode({a = "${var.s}"})`: the text around a nested
+    template can be derived from the secret it interpolates, exactly as at the top level. When `secret` is
+    given, a literal whose interpolations are all non-secret keeps its text."""
+    out: list[str] = []
+    i, n = 0, len(body)
+    while i < n:
+        if body[i] != '"':
+            out.append(body[i])
+            i += 1
+            continue
+        j = i + 1
+        while j < n and body[j] != '"':
+            if body[j] == "\\":
+                j += 2
+            elif body[j] in "$%" and body.startswith("{", j + 1):
+                j = values._template_end(body, j) + 1  # pyright: ignore[reportPrivateUsage]
+            else:
+                j += 1
+        literal = body[i + 1 : j]
+        reduce = "${" in literal and (secret is None or any(secret(inner) for inner in expression_bodies(literal)))
+        out.append('"' + (keep_references_only(literal, secret) if reduce else literal) + '"')
+        i = j + 1
     return "".join(out)
+
+
+def keep_references_only(text: str, secret: Callable[[str], bool] | None = None) -> str:
+    """A string that references a secret, without the literal text spliced around its interpolations.
+
+    `"${var.secret}-LITERAL"` keeps `${var.secret}`: once interpolated, the text beside a secret can be a
+    value derived from it, so only the `${...}` expressions survive. Inside an expression the same rule
+    applies to nested templates (`jsonencode`, `format`, `join` arguments); the references and the
+    non-secret structure around them stay."""
+    if "${" not in text:
+        return text
+    return "".join("${" + _reduce_nested(text[start + 2 : end], secret) + "}" for start, end in _template_pieces(text))
 
 
 def _strings(value: Any) -> list[str]:
@@ -135,6 +168,160 @@ def _strings(value: Any) -> list[str]:
             if isinstance(key, str):
                 out.append(key)
             out.extend(_strings(item))
+    return out
+
+
+def mask_strings(body: str) -> str:
+    """`body` with the inside of every string literal blanked (length and quotes kept)."""
+    out: list[str] = []
+    i, n = 0, len(body)
+    while i < n:
+        c = body[i]
+        if c != '"':
+            out.append(c)
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+        while i < n and body[i] != '"':
+            if body[i] == "\\" and i + 1 < n:
+                out.append("  ")
+                i += 2
+            elif body[i] in "$%" and body.startswith("{", i + 1):
+                end = values._template_end(body, i)  # pyright: ignore[reportPrivateUsage]
+                out.append(" " * (end + 1 - i))
+                i = end + 1
+            else:
+                out.append(" ")
+                i += 1
+        if i < n:
+            out.append('"')
+            i += 1
+    return "".join(out)
+
+
+def split_template(text: str) -> tuple[list[str], bool]:
+    """(`${...}` bodies of `text`, text sits outside them). A `$${` is an escaped literal."""
+    bodies: list[str] = []
+    outside = False
+    index = 0
+    while index < len(text):
+        start = text.find("${", index)
+        if start < 0:
+            outside = outside or bool(text[index:].strip())
+            break
+        if start > 0 and text[start - 1] == "$":
+            outside = True
+            index = start + 2
+            continue
+        outside = outside or bool(text[index:start].strip())
+        end = values._template_end(text, start)  # pyright: ignore[reportPrivateUsage]
+        bodies.append(text[start + 2 : end])
+        index = end + 1
+    return bodies, outside
+
+
+def expression_bodies(text: str) -> list[str]:
+    """Every expression body of `text`, including the ones inside templates nested in string literals."""
+    out: list[str] = []
+    for body in split_template(text)[0]:
+        out.append(body)
+        i, n = 0, len(body)
+        while i < n:
+            if body[i] != '"':
+                i += 1
+                continue
+            j = i + 1
+            while j < n and body[j] != '"':
+                if body[j] == "\\":
+                    j += 2
+                elif body[j] in "$%" and body.startswith("{", j + 1):
+                    j = values._template_end(body, j) + 1  # pyright: ignore[reportPrivateUsage]
+                else:
+                    j += 1
+            literal = body[i + 1 : j]
+            if "${" in literal:
+                out.extend(expression_bodies(literal))
+            i = j + 1
+    return out
+
+
+_GET_ENV_RE = re.compile(r"(?<![A-Za-z0-9_.])get_env\s*\(\s*\"([^\"]*)\"")
+_KEY_LITERAL_RE = re.compile(
+    r"\[\s*\"([^\"]*)\"\s*\]|(?<![A-Za-z0-9_.])(?:lookup|try|can|element|get|index)\s*\([^\"()]*,\s*\"([^\"]*)\""
+)
+_ACCESS_ROOT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(data\.[A-Za-z_]\w*\.[A-Za-z_]\w*|module\.[A-Za-z_]\w*\.[A-Za-z_]\w*"
+    r"|(?:var|local|output)\.[A-Za-z_]\w*|[A-Za-z_]\w*\.[A-Za-z_]\w*)"
+)
+_ACCESS_SUFFIX_RE = re.compile(r"\s*(?:\.\s*([A-Za-z_][A-Za-z0-9_-]*)|\[\s*\"([^\"]*)\"\s*\]|\[[^\]\"]*\])")
+_LOOKUP_PRE_RE = re.compile(r"(?:lookup|try|can|element|get|index)\s*\(\s*$")
+_LOOKUP_KEY_RE = re.compile(r"\s*,\s*\"([^\"]*)\"")
+
+
+def expression_is_secret(raw: Any) -> bool:
+    """Text-only test of an expression: `sensitive(...)`, a secret-looking identifier or attribute name,
+    `get_env("..._TOKEN")`, or a secret-named map key reached by index or lookup (`m["db_password"]`)."""
+    if has_sensitive_call(raw):
+        return True
+    for text in _strings(raw):
+        for body in expression_bodies(text):
+            if SENSITIVE_KEY_RE.search(mask_strings(body)):
+                return True
+            if any(key_is_secret(name, "x") for name in _GET_ENV_RE.findall(body)):
+                return True
+            for found in _KEY_LITERAL_RE.finditer(body):
+                if key_is_secret(found.group(1) or found.group(2) or "", "x"):
+                    return True
+    return False
+
+
+def derivation_state(record: Any) -> str:
+    """`secret`, `unresolved` or `ok` for what a value was derived from.
+
+    A derivation is the evaluator's account of what a value came from: the expressions it passed through
+    (`exprs`), the map keys and names it selected (`keys`), and whether the walk was cut short
+    (`incomplete`). The evaluator records; this decides. A walk that was cut short and shows no secret
+    is UNRESOLVED: a value is never kept on the strength of an inspection that did not finish."""
+    if not isinstance(record, dict):
+        return "unresolved"
+    rec = cast("dict[str, Any]", record)
+    if any(expression_is_secret(e) for e in rec.get("exprs") or ()) or any(key_is_secret(k, "x") for k in rec.get("keys") or ()):
+        return "secret"
+    return "unresolved" if rec.get("incomplete") else "ok"
+
+
+DERIVE_KEY = "__derive__"
+UNRESOLVED_TRACE = "UNRESOLVED (derivation could not be fully inspected)"
+
+
+def _put_path(obj: dict[str, Any], path: str, value: Any) -> None:
+    parts = path.split(".")
+    for part in parts[:-1]:
+        nxt = obj.get(part)
+        if not isinstance(nxt, dict):
+            return
+        obj = cast("dict[str, Any]", nxt)
+    if parts[-1] in obj:
+        obj[parts[-1]] = value
+
+
+def apply_derivations(value: Any) -> Any:
+    """Metadata with every recorded derivation decided: a slot derived from a secret becomes the marker, one
+    that was not fully inspected becomes UNRESOLVED, and the records themselves are dropped."""
+    if isinstance(value, list):
+        return [apply_derivations(item) for item in cast("list[Any]", value)]
+    if not isinstance(value, dict):
+        return value
+    src = cast("dict[str, Any]", value)
+    out: dict[str, Any] = {k: apply_derivations(v) for k, v in src.items() if k != DERIVE_KEY}
+    records = src.get(DERIVE_KEY)
+    for path, record in (cast("dict[str, Any]", records).items() if isinstance(records, dict) else ()):
+        if path.startswith("inputs."):
+            continue  # a stack input is an attribute of the node: decided with the rest of the node
+        state = derivation_state(record)
+        if state != "ok":
+            _put_path(out, path, REDACTED if state == "secret" else UNRESOLVED_TRACE)
     return out
 
 
@@ -153,6 +340,57 @@ def scrub_plain(value: Any) -> Any:
     if isinstance(value, list):
         return [scrub_plain(item) for item in value]
     return value
+
+
+def _has_secret_key(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(
+            key not in META_KEYS and (key_is_secret(key, item) or _has_secret_key(item))
+            for key, item in cast("dict[Any, Any]", value).items()
+        )
+    if isinstance(value, list):
+        return any(_has_secret_key(item) for item in cast("list[Any]", value))
+    return False
+
+
+def _selected_has_secret(value: Any, keys: list[str | None]) -> bool:
+    """Whether what `keys` select out of `value` (a map held by a local or variable) can hold a secret-named key."""
+    cur = value
+    for key in keys:
+        if isinstance(cur, list) and len(cast("list[Any]", cur)) == 1:
+            cur = cast("list[Any]", cur)[0]
+        if key is None or not isinstance(cur, dict):
+            break  # an index the closure cannot follow: the whole remainder is what is selected
+        mapping = cast("dict[Any, Any]", cur)
+        if key not in mapping:
+            return False
+        cur = mapping[key]
+    return _has_secret_key(cur)
+
+
+def accessed_paths(body: str) -> list[tuple[str, list[str | None]]]:
+    """(reference, keys selected from it) for each reference in an expression body.
+
+    `local.cfg["db_password"]`, `local.cfg.token`, `lookup(local.cfg, "api_token", "")` and
+    `local.nested.creds["secret_key"]` select ["db_password"], ["token"], ["api_token"], ["creds", "secret_key"];
+    an index that is not a string literal selects None; a bare reference selects nothing (the whole value)."""
+    masked = mask_strings(body)
+    found: list[tuple[str, list[str | None]]] = []
+    for root in _ACCESS_ROOT_RE.finditer(masked):
+        pos = root.end()
+        keys: list[str | None] = []
+        while True:
+            hit = _ACCESS_SUFFIX_RE.match(body, pos)
+            if hit is None:
+                break
+            keys.append(hit.group(1) if hit.group(1) is not None else hit.group(2))
+            pos = hit.end()
+        if not keys and _LOOKUP_PRE_RE.search(masked[: root.start()]):
+            lookup = _LOOKUP_KEY_RE.match(body, pos)
+            if lookup is not None:
+                keys.append(lookup.group(1))
+        found.append((root.group(1), keys))
+    return found
 
 
 @dataclass
@@ -182,6 +420,8 @@ class _Solver:
         self.opaque: set[str] = set()
         self._refs: dict[tuple[str, str], list[str]] = {}
         self._calls: dict[tuple[str, str], bool] = {}
+        self._access: dict[tuple[str, str], bool] = {}
+        self.unresolved: dict[str, set[str]] = {}  # stack node id -> inputs whose derivation was not fully inspected
         self.stack_by_path: dict[str, str] = {
             str(n.attrs[STACK_KEY].get("path")): n.id
             for n in nodes
@@ -207,6 +447,20 @@ class _Solver:
                         if f"{n.id}.var.{attr}" not in self.ids:
                             self._mark(n.id, attr, whole=True)
         for n in nodes:
+            meta = n.attrs.get(STACK_KEY) if n.kind == "module" else None
+            records = meta.get(DERIVE_KEY) if isinstance(meta, dict) else None
+            for slot, record in (records.items() if isinstance(records, dict) else ()):
+                if not str(slot).startswith("inputs.") or str(slot)[7:] not in n.attrs:
+                    continue
+                attr, state = str(slot)[7:], derivation_state(record)
+                if state == "secret":
+                    self._mark(n.id, attr, whole=True)
+                    if f"{n.id}.var.{attr}" in self.ids:
+                        self.secret.add(f"{n.id}.var.{attr}")
+                        self.origin.add(f"{n.id}.var.{attr}")
+                elif state == "unresolved":
+                    self.unresolved.setdefault(n.id, set()).add(attr)
+        for n in nodes:
             if n.kind in ("variable", "output") and n.attrs.get("sensitive") is True:
                 self.secret.add(n.id)
                 if n.kind == "variable":
@@ -231,11 +485,38 @@ class _Solver:
             hit = self._refs[key] = out
         return hit
 
+    def accesses_secret(self, value: Any, prefix: str) -> bool:
+        """An expression that reaches a secret by key: `local.cfg["db_password"]`, `lookup(local.cfg, "api_token", x)`,
+        `try(local.cfg.token, x)`, or a whole map (`values(local.cfg)`, `merge(...)`, `element(...)`) that holds a
+        secret-named key. Such a value is derived from the secret, whatever the map itself is called."""
+        for text in _strings(value):
+            if "${" not in text:
+                continue
+            for body in expression_bodies(text):
+                for ref, keys in accessed_paths(body):
+                    node_id = resolve_ref(ref, prefix, self.ids)
+                    if node_id is None:
+                        continue
+                    if any(key_is_secret(k, "x") for k in keys if k is not None):
+                        return True
+                    node = self.by_id[node_id]
+                    attr = _NAMED_VALUE_ATTR.get(node.kind)
+                    if attr is not None and _selected_has_secret(node.attrs.get(attr), keys):
+                        return True
+        return False
+
     def calls_sensitive(self, node: NodeRecord, attr: str) -> bool:
         key = (node.id, attr)
         hit = self._calls.get(key)
         if hit is None:
             hit = self._calls[key] = has_sensitive_call(node.attrs.get(attr))
+        return hit
+
+    def accesses(self, node: NodeRecord, attr: str) -> bool:
+        key = (node.id, attr)
+        hit = self._access.get(key)
+        if hit is None:
+            hit = self._access[key] = self.accesses_secret(node.attrs.get(attr), node.module_path)
         return hit
 
     def _mark(self, node_id: str, attr: str, whole: bool = False) -> bool:
@@ -266,7 +547,11 @@ class _Solver:
             if node.kind == "variable":
                 continue
             for attr in self._flow_attrs(node):
-                hit = self.calls_sensitive(node, attr) or any(r in self.secret for r in self.refs(node, attr))
+                hit = (
+                    self.calls_sensitive(node, attr)
+                    or any(r in self.secret for r in self.refs(node, attr))
+                    or self.accesses(node, attr)
+                )
                 if not hit:
                     continue
                 changed |= self._mark(node.id, attr, whole=attr in ("for_each", "count"))
@@ -356,7 +641,7 @@ class _Scrubber:
         self.keys = 0
 
     def _secret_expr(self, value: Any) -> bool:
-        return has_sensitive_call(value) or any(
+        return has_sensitive_call(value) or self.solver.accesses_secret(value, self.node.module_path) or any(
             r in self.solver.secret
             for r in (
                 resolve_ref(ref, self.node.module_path, self.solver.ids)
@@ -382,7 +667,7 @@ class _Scrubber:
         if isinstance(value, str) and has_sensitive_call(value):
             return redact_keeping_refs(value)  # sensitive(...) wraps a literal: never keep the text
         if isinstance(value, str) and self._secret_expr(value):
-            return keep_references_only(value)
+            return keep_references_only(value, lambda body: self._secret_expr("${" + body + "}"))
         # A string that references no secret holds none; one that does keeps its references (below).
         return value
 
@@ -403,9 +688,11 @@ def _scrub_node(solver: _Solver, node: NodeRecord) -> NodeRecord:
         if attr in META_KEYS:
             continue
         if attr == STACK_KEY:
-            attrs[attr] = scrub_plain(value)  # evaluated metadata: no expressions, heuristic only
+            attrs[attr] = scrub_plain(apply_derivations(value))  # evaluated metadata, its derivations decided here
         elif attr in forced:
             attrs[attr] = REDACTED
+        elif attr in solver.unresolved.get(node.id, ()):
+            attrs[attr] = '${tg_unresolved("derivation could not be fully inspected")}'
         elif key_is_secret(attr, value) or _named_secret(node, attr, value):
             attrs[attr] = redact_keeping_refs(value)  # secret-looking key, or a variable/local/output NAME
         else:

@@ -159,6 +159,7 @@ def _add_query_parser(subparsers: argparse._SubParsersAction) -> None:
     s.add_argument("--db", required=True)
     s.add_argument("address")
     s.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    s.add_argument("--full-raw", action="store_true", help="print unresolved expressions in full (default: cut at 250 characters)")
 
 
 def _query_error(exc: query_mod.QueryError) -> int:
@@ -196,7 +197,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
         return 2
     try:
         address = terragrunt.translate_alias(conn, args.address) or args.address
-        print(query_mod.render_show(query_mod.show(conn, address), args.format), end="")
+        print(query_mod.render_show(query_mod.show(conn, address, args.full_raw), args.format), end="")
         return 0
     except query_mod.QueryError as exc:
         return _query_error(exc)

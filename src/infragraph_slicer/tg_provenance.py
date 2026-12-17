@@ -3,9 +3,11 @@
 Static and text-only. A stack input (or `terraform.source`) is traced from the expression that defines it
 through `local.x`, `include.<name>.locals.x`, `read_terragrunt_config(...).locals.x` and string interpolation
 down to the literals, and each literal is reported as `file:line` (relative to the sync root) with the chain
-of steps that led to it. Only locations and identifiers are produced, never a value, so nothing here can
-carry a secret; separately the trace says whether the expression touches something secret-looking
-(`sensitive(...)`, a name like `db_password`, `get_env("..._TOKEN")`) so the caller can redact the value.
+of steps that led to it. Only locations and identifiers are produced, never a value.
+
+The tracer decides nothing about secrets. It also records what the value was derived from (the expressions
+it passed through, the names and keys it selected, whether the walk was cut short) as a derivation record;
+`sensitivity` is the only module that reads that record and decides what is secret.
 """
 
 from __future__ import annotations
@@ -193,44 +195,16 @@ def locate(text: str) -> dict[tuple[str, ...], int]:
 
 # ------------------------------------------------------------------ expression scanning
 
-_SECRET_WORD_RE = sensitivity.SENSITIVE_KEY_RE
 _REF_SUFFIX_RE = re.compile(r"\s*\.\s*(locals|inputs)\b(?:\s*\.\s*([A-Za-z_][A-Za-z0-9_-]*)|\s*\[\s*\"([^\"]+)\"\s*\])?")
 _LOCAL_RE = re.compile(r"(?<![A-Za-z0-9_.])local\s*\.\s*([A-Za-z_][A-Za-z0-9_-]*)")
 _INCLUDE_RE = re.compile(r"(?<![A-Za-z0-9_.])include\s*\.\s*([A-Za-z_][A-Za-z0-9_-]*)((?:\s*\.\s*[A-Za-z_][A-Za-z0-9_-]*)*)")
 _DEP_RE = re.compile(r"(?<![A-Za-z0-9_.])dependency\s*\.\s*([A-Za-z_][A-Za-z0-9_-]*)\s*\.\s*outputs\s*\.\s*([A-Za-z_][A-Za-z0-9_-]*)")
 _READ_RE = re.compile(r"(?<![A-Za-z0-9_.])read_terragrunt_config\s*\(")
-_GET_ENV_RE = re.compile(r"(?<![A-Za-z0-9_.])get_env\s*\(\s*\"([^\"]*)\"")
-_KEY_LITERAL_RE = re.compile(r"\[\s*\"([^\"]*)\"\s*\]|(?<![A-Za-z0-9_.])(?:lookup|try|can)\s*\([^\"()]*,\s*\"([^\"]*)\"")
 _LITERAL_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])(?:true|false|null|[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_])")
 
 
-def _mask_strings(body: str) -> str:
-    """`body` with the inside of every string literal blanked (length and quotes kept)."""
-    out: list[str] = []
-    i, n = 0, len(body)
-    while i < n:
-        c = body[i]
-        if c != '"':
-            out.append(c)
-            i += 1
-            continue
-        out.append(c)
-        i += 1
-        while i < n and body[i] != '"':
-            if body[i] == "\\" and i + 1 < n:
-                out.append("  ")
-                i += 2
-            elif body[i] in "$%" and body.startswith("{", i + 1):
-                end = values._template_end(body, i)  # pyright: ignore[reportPrivateUsage]
-                out.append(" " * (end + 1 - i))
-                i = end + 1
-            else:
-                out.append(" ")
-                i += 1
-        if i < n:
-            out.append('"')
-            i += 1
-    return "".join(out)
+_mask_strings = sensitivity.mask_strings
+split_template = sensitivity.split_template
 
 
 def _paren_arg(body: str, masked: str, open_index: int) -> tuple[str, int] | None:
@@ -245,46 +219,6 @@ def _paren_arg(body: str, masked: str, open_index: int) -> tuple[str, int] | Non
             if depth == 0:
                 return body[open_index + 1 : i], i + 1
     return None
-
-
-def split_template(text: str) -> tuple[list[str], bool]:
-    """(`${...}` bodies of `text`, text sits outside them). A `$${` is an escaped literal."""
-    bodies: list[str] = []
-    outside = False
-    index = 0
-    while index < len(text):
-        start = text.find("${", index)
-        if start < 0:
-            outside = outside or bool(text[index:].strip())
-            break
-        if start > 0 and text[start - 1] == "$":
-            outside = True
-            index = start + 2
-            continue
-        outside = outside or bool(text[index:start].strip())
-        end = values._template_end(text, start)  # pyright: ignore[reportPrivateUsage]
-        bodies.append(text[start + 2 : end])
-        index = end + 1
-    return bodies, outside
-
-
-def expression_touches_secret(raw: Any) -> bool:
-    """`sensitive(...)`, a secret-looking identifier in a reference, or `get_env("..._TOKEN")`."""
-    if sensitivity.has_sensitive_call(raw):
-        return True
-    for text in sensitivity._strings(raw):  # pyright: ignore[reportPrivateUsage]
-        bodies, _ = split_template(text)
-        for body in bodies:
-            masked = _mask_strings(body)
-            if _SECRET_WORD_RE.search(masked):
-                return True
-            if any(_SECRET_WORD_RE.search(name) for name in _GET_ENV_RE.findall(body)):
-                return True
-            # a secret-named map key reached by string index or lookup: `local.cfg["db_password"]`, `lookup(m, "api_token", "")`
-            for found in _KEY_LITERAL_RE.finditer(body):
-                if _SECRET_WORD_RE.search(found.group(1) or found.group(2) or ""):
-                    return True
-    return False
 
 
 # ------------------------------------------------------------------ file context
@@ -331,17 +265,14 @@ class Origin:
 class Trace:
     sources: list[dict[str, Any]] = field(default_factory=list)
     unresolved: str = ""
-    sensitive: bool = False
-    exhausted: bool = False  # a budget ran out: part of the expression was never inspected
+    incomplete: bool = False  # part of the expression was never inspected (budget, or a step that could not be followed)
+    exprs: list[str] = field(default_factory=list)  # every expression text the value passed through
+    keys: list[str] = field(default_factory=list)  # every name or map key the walk selected
     steps: int = 0
     _seen: set[tuple[Any, ...]] = field(default_factory=set)
+    _exprs_seen: set[str] = field(default_factory=set)
     visited: set[tuple[Any, ...]] = field(default_factory=set)  # (file, local, select) already followed
     soft_miss: bool = False  # a map expression lacked the selected key (fine while another map has it)
-
-    @property
-    def tainted(self) -> bool:
-        """Secret-looking, or not fully inspected: a trace that ran out of budget fails closed."""
-        return self.sensitive or self.exhausted
 
     def add(self, file: str, line: int, kind: str, via: list[str]) -> None:
         key = (file, line, kind)
@@ -350,12 +281,33 @@ class Trace:
         self._seen.add(key)
         if len(self.sources) >= MAX_SOURCES:
             self.unresolved = self.unresolved or f"more than {MAX_SOURCES} contributing locations"
-            self.exhausted = True
             return
         self.sources.append({"file": file, "line": line, "kind": kind, **({"via": list(via)} if via else {})})
 
     def fail(self, reason: str) -> None:
         self.unresolved = self.unresolved or reason
+
+    def note_expr(self, text: str) -> None:
+        if text not in self._exprs_seen:
+            self._exprs_seen.add(text)
+            self.exprs.append(text)
+
+    def note_key(self, key: str) -> None:
+        if key not in self.keys:
+            self.keys.append(key)
+
+    def derivation(self) -> dict[str, Any]:
+        """What the value was derived from, for `sensitivity` to judge. Never persisted: the closure drops it."""
+        return {"exprs": list(self.exprs), "keys": list(self.keys), "incomplete": self.incomplete}
+
+
+def merge_derivations(records: list[dict[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {"exprs": [], "keys": [], "incomplete": False}
+    for rec in records:
+        out["exprs"].extend(e for e in rec["exprs"] if e not in out["exprs"])
+        out["keys"].extend(k for k in rec["keys"] if k not in out["keys"])
+        out["incomplete"] = out["incomplete"] or rec["incomplete"]
+    return out
 
 
 class Tracer:
@@ -383,7 +335,7 @@ class Tracer:
             self._expr(origin.fc, origin.raw, origin.path, origin.select, [], tr, 0)
         except RecursionError:
             tr.fail("expression nesting too deep to trace")
-            tr.exhausted = True
+            tr.incomplete = True
         if not tr.sources and not tr.unresolved:
             tr.add(origin.fc.rel, origin.line, "expression", [])  # (also when no map expression held the key)
         for src in tr.sources:
@@ -396,18 +348,17 @@ class Tracer:
         tr.steps += 1
         if tr.steps > MAX_STEPS or depth > MAX_DEPTH:
             tr.fail("expression too large or too deep to trace")
-            tr.exhausted = True
+            tr.incomplete = True
             return
-        if expression_touches_secret(raw) and not isinstance(raw, dict):
-            tr.sensitive = True
+        if isinstance(raw, str):
+            tr.note_expr(raw)
         if isinstance(raw, dict):
             for key, item in raw.items():
                 if str(key).startswith("__"):
                     continue
                 if select is not None and key != select:
                     continue
-                if select is not None and sensitivity.key_is_secret(key, "x"):
-                    tr.sensitive = True
+                tr.note_key(str(key))  # a key the value is read from; the closure decides whether it names a secret
                 self._expr(fc, item, (*path, str(key)), None, via, tr, depth + 1)
             return
         if isinstance(raw, list):
@@ -471,13 +422,18 @@ class Tracer:
             if any(a <= m.start() < b for a, b in consumed):
                 continue
             name = m.group(1)
-            if _SECRET_WORD_RE.search(name):
-                tr.sensitive = True
+            tr.note_key(name)
             lraw = fc.locals_raw.get(name)
             if lraw is None:
                 tr.fail(f"local.{name} is not defined in {fc.rel}")
                 continue
-            key = (fc.path, name, select)
+            if select is None and isinstance(lraw, dict):
+                # `local.cfg["region"]` / `lookup(local.cfg, "region", x)` read one key of a map; anything else reads it whole
+                first = next((keys[0] for ref, keys in sensitivity.accessed_paths(body) if ref == f"local.{name}" and keys), None)
+                pick = first if isinstance(first, str) and first in lraw else None
+            else:
+                pick = select
+            key = (fc.path, name, pick)
             if key in tr.visited:
                 continue
             tr.visited.add(key)
@@ -497,14 +453,13 @@ class Tracer:
                 for target, label in targets:
                     self._named(target, kind, wanted, [*via, step, label], tr, depth, soft=not (suffix.group(2) or suffix.group(3)))
             else:
-                self._expr(fc, lraw, ("locals", name), select, [*via, step], tr, depth + 1)
+                self._expr(fc, lraw, ("locals", name), pick, [*via, step], tr, depth + 1)
         for m in _DEP_RE.finditer(masked):
             if any(a <= m.start() < b for a, b in consumed):
                 continue
             name, output = m.group(1), m.group(2)
             spec = self.deps.get(name)
-            if _SECRET_WORD_RE.search(output):
-                tr.sensitive = True
+            tr.note_key(output)
             tr.add(
                 getattr(spec, "file", "") or fc.rel,
                 int(getattr(spec, "line", 0) or line),
@@ -529,8 +484,7 @@ class Tracer:
 
     def _named(self, target: FileCtx, kind: str, name: str, via: list[str], tr: Trace, depth: int, soft: bool = False) -> None:
         """`target.locals.<name>` or `target.inputs.<name>`."""
-        if _SECRET_WORD_RE.search(name):
-            tr.sensitive = True
+        tr.note_key(name)
         if kind == "locals":
             raw = target.locals_raw.get(name)
             if raw is None:

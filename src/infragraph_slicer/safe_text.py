@@ -37,7 +37,7 @@ def strip_invisible(value: str) -> str:
     return "".join(ch for ch in value if not _is_invisible(ord(ch)))
 
 
-def safe_inline(value: Any) -> str:
+def safe_inline(value: Any, limit: int | None = None) -> str:
     text = str(value)
     parts: list[str] = []
     for ch in text:
@@ -57,9 +57,10 @@ def safe_inline(value: Any) -> str:
         else:
             parts.append(ch)
     rendered = "".join(parts)
-    if len(rendered) > MAX_INLINE:
-        extra = len(rendered) - MAX_INLINE
-        rendered = rendered[:MAX_INLINE] + f"…(+{extra} chars)"
+    cap = MAX_INLINE if limit is None else limit
+    if len(rendered) > cap:
+        extra = len(rendered) - cap
+        rendered = rendered[:cap] + f"…(+{extra} chars)"
     return rendered
 
 
