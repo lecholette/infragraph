@@ -889,11 +889,13 @@
           "scope": "org",
           "infragraph": {
             "rule_ids": [],
-            "query": "infragraph-slicer query --db g.db --type aws_ram_resource_share --where allow_external_principals=true"
+            "query": "infragraph-slicer query --db g.db --type aws_ram_resource_share --where allow_external_principals!=false"
           },
           "aws_config_rules": [],
           "prowler_checks": [],
-          "traps": [],
+          "traps": [
+            "allow_external_principals defaults to true, so an omitted attribute is external-sharing; filter with !=false, not =true."
+          ],
           "severity": "medium"
         }
       ],
@@ -927,8 +929,8 @@
             {
               "resource_type": "aws_iam_role",
               "attribute_path": "assume_role_policy",
-              "operator": "contains",
-              "value": "sts:ExternalId"
+              "operator": "matches",
+              "value": "sts:ExternalId|aws:PrincipalOrgID"
             }
           ],
           "pass_rule": "Cross-account trust carries sts:ExternalId or aws:PrincipalOrgID.",
@@ -986,10 +988,16 @@
               "attribute_path": "enable_log_file_validation",
               "operator": "truthy",
               "value": null
+            },
+            {
+              "resource_type": "aws_cloudtrail",
+              "attribute_path": "cloud_watch_logs_group_arn",
+              "operator": "exists",
+              "value": null
             }
           ],
-          "pass_rule": "Trail is multi-region, validated.",
-          "fail_rule": "Trail missing or single-region/unvalidated.",
+          "pass_rule": "Trail is multi-region, log file validation on, and cloud_watch_logs_group_arn set.",
+          "fail_rule": "Trail missing, single-region, unvalidated, or no CloudWatch Logs delivery.",
           "unknown_when": "Org trail managed elsewhere.",
           "default_behavior": "is_multi_region_trail false; enable_log_file_validation false",
           "scope": "account",
@@ -1068,7 +1076,7 @@
           "pass_rule": "access_logs enabled.",
           "fail_rule": "Absent or disabled.",
           "unknown_when": "Unresolved variable.",
-          "default_behavior": "disabled",
+          "default_behavior": "aws_lb access_logs.enabled defaults to false even with a bucket; aws_elb access_logs.enabled defaults to true when the block is present, and no block means no logging",
           "scope": "resource",
           "infragraph": {
             "rule_ids": [],
@@ -1399,6 +1407,36 @@
               "attribute_path": "cidr_ipv4",
               "operator": "not_equals",
               "value": "0.0.0.0/0"
+            },
+            {
+              "resource_type": "aws_vpc_security_group_ingress_rule",
+              "attribute_path": "cidr_ipv6",
+              "operator": "not_equals",
+              "value": "::/0"
+            },
+            {
+              "resource_type": "aws_security_group",
+              "attribute_path": "ingress.ipv6_cidr_blocks",
+              "operator": "not_in",
+              "value": [
+                "::/0"
+              ]
+            },
+            {
+              "resource_type": "aws_security_group_rule",
+              "attribute_path": "cidr_blocks",
+              "operator": "not_in",
+              "value": [
+                "0.0.0.0/0"
+              ]
+            },
+            {
+              "resource_type": "aws_security_group_rule",
+              "attribute_path": "ipv6_cidr_blocks",
+              "operator": "not_in",
+              "value": [
+                "::/0"
+              ]
             }
           ],
           "pass_rule": "No internet ingress except intended public ports (80/443) on edge load balancers.",
@@ -1444,7 +1482,7 @@
             }
           ],
           "pass_rule": "aws_default_security_group declared empty.",
-          "fail_rule": "Default SG with rules.",
+          "fail_rule": "Default SG declared with rules, or the VPC has no aws_default_security_group resource (AWS default SG then keeps its allow-all-from-self rules).",
           "unknown_when": "Not managed.",
           "default_behavior": null,
           "scope": "resource",
@@ -2268,9 +2306,9 @@
             }
           ],
           "pass_rule": "Encryption attribute true.",
-          "fail_rule": "Encryption attribute false or omitted where default is off.",
+          "fail_rule": "Encryption attribute false, or omitted where default is off (aws_db_instance, aws_ebs_volume); EFS fails only when encrypted = false",
           "unknown_when": "Value unresolved.",
-          "default_behavior": "RDS/EBS/EFS: unencrypted unless set (EBS follows account default); DynamoDB and SQS encrypt by default with AWS-owned keys",
+          "default_behavior": "RDS instance and EBS: unencrypted unless set (EBS follows account default); EFS encrypts by default (encrypted defaults to true); DynamoDB and SQS encrypt by default with AWS-owned keys",
           "scope": "resource",
           "infragraph": {
             "rule_ids": [
@@ -2462,7 +2500,7 @@
           "pass_rule": "All four flags true per bucket or at account level.",
           "fail_rule": "Any flag false or no block resource.",
           "unknown_when": "Bucket id unresolved.",
-          "default_behavior": "all false",
+          "default_behavior": "aws_s3_bucket_public_access_block flags each default to false once the resource exists; S3 itself enables all four settings on new buckets by default, so a bucket with no block resource is not proof of exposure",
           "scope": "resource",
           "infragraph": {
             "rule_ids": [
@@ -2481,7 +2519,8 @@
             "s3_bucket_acl_prohibited"
           ],
           "traps": [
-            "Account-level block satisfies the bucket check."
+            "Account-level block satisfies the bucket check.",
+            "The query lists only existing block resources; buckets with no aws_s3_bucket_public_access_block (and no account-level block) are missed. Compare against the aws_s3_bucket inventory."
           ],
           "severity": "high"
         },
@@ -2491,7 +2530,9 @@
           "resource_types": [
             "aws_s3_bucket_versioning"
           ],
-          "companion_resources": [],
+          "companion_resources": [
+            "aws_s3_bucket"
+          ],
           "conditions": [
             {
               "resource_type": "aws_s3_bucket_versioning",
@@ -2501,7 +2542,7 @@
             }
           ],
           "pass_rule": "Versioning Enabled.",
-          "fail_rule": "Absent or Suspended.",
+          "fail_rule": "No aws_s3_bucket_versioning for the bucket, or status Suspended or Disabled.",
           "unknown_when": "Unresolved.",
           "default_behavior": null,
           "scope": "resource",
@@ -2515,7 +2556,9 @@
           "prowler_checks": [
             "s3_bucket_object_versioning"
           ],
-          "traps": [],
+          "traps": [
+            "Legacy inline versioning on aws_s3_bucket (deprecated) also enables versioning; Object Lock buckets require it."
+          ],
           "severity": "low"
         }
       ],
@@ -2644,9 +2687,9 @@
             }
           ],
           "pass_rule": "HTTPS/TLS with current policy or HTTP listener that redirects.",
-          "fail_rule": "HTTP forwarding listener or outdated ssl_policy.",
+          "fail_rule": "HTTP forwarding listener, ssl_policy omitted on an HTTPS/TLS listener (provider default ELBSecurityPolicy-2016-08), or an outdated ssl_policy",
           "unknown_when": "Policy from variable.",
-          "default_behavior": "ssl_policy defaults to a recent AWS default for HTTPS listeners; HTTP has no policy",
+          "default_behavior": "ssl_policy defaults to ELBSecurityPolicy-2016-08 for HTTPS/TLS listeners (an outdated policy that allows TLS 1.0/1.1), so omission fails; HTTP listeners have no policy",
           "scope": "resource",
           "infragraph": {
             "rule_ids": [
@@ -2663,7 +2706,8 @@
             "elbv2_insecure_ssl_ciphers"
           ],
           "traps": [
-            "Default HTTP listener with redirect action is compliant."
+            "Default HTTP listener with redirect action is compliant.",
+            "Do not treat an omitted ssl_policy as pass: not_in matches an absent value but the provider default is itself on the outdated list."
           ],
           "severity": "high"
         },

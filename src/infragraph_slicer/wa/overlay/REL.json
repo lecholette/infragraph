@@ -228,7 +228,7 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_lb --where internal=false"
+      "query": "infragraph-slicer query --db g.db --type aws_lb --where internal!=true"
      },
      "aws_config_rules": [
       "elbv2-multiple-az",
@@ -237,7 +237,8 @@
      "prowler_checks": [],
      "traps": [
       "Count subnets by distinct availability_zone, not by number of subnet ids",
-      "Gateway and network LBs may use subnet_mapping instead of subnets"
+      "Gateway and network LBs may use subnet_mapping instead of subnets",
+      "internal defaults to false, so omitting it means internet-facing; filter with internal!=true, not internal=false."
      ],
      "severity": "high"
     },
@@ -310,16 +311,9 @@
      ],
      "companion_resources": [
       "aws_dx_gateway",
-      "aws_ec2_transit_gateway_vpn_attachment"
+      "aws_ec2_transit_gateway"
      ],
-     "conditions": [
-      {
-       "resource_type": "aws_vpn_connection",
-       "attribute_path": "tunnel2_inside_cidr",
-       "operator": "exists",
-       "value": null
-      }
-     ],
+     "conditions": [],
      "pass_rule": "More than one VPN connection, or a Direct Connect link plus VPN backup",
      "fail_rule": "Exactly one connectivity resource to on-prem",
      "unknown_when": "Hybrid link may be managed in another repo",
@@ -334,7 +328,8 @@
      ],
      "prowler_checks": [],
      "traps": [
-      "A single aws_vpn_connection already has two tunnels; check tunnels are both used and in separate customer gateways or devices"
+      "A single aws_vpn_connection already has two tunnels; check tunnels are both used and in separate customer gateways or devices",
+      "tunnel2_inside_cidr is an optional CIDR override, not a redundancy signal; redundancy means more than one aws_vpn_connection or a Direct Connect plus VPN backup."
      ],
      "severity": "medium"
     }
@@ -505,8 +500,7 @@
       "aws_apigatewayv2_stage"
      ],
      "companion_resources": [
-      "aws_wafv2_web_acl",
-      "aws_wafv2_rate_based_rule"
+      "aws_wafv2_web_acl"
      ],
      "conditions": [
       {
@@ -535,7 +529,8 @@
      "prowler_checks": [],
      "traps": [
       "Account default throttle exists, so absence is a weak signal not a hard failure",
-      "WAF rate rules are an alternative control"
+      "WAF rate rules are an alternative control",
+      "WAF rate limiting is a rate_based_statement inside an aws_wafv2_web_acl rule; there is no aws_wafv2_rate_based_rule resource."
      ],
      "severity": "medium"
     }
@@ -1459,14 +1454,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_backup_vault --where 'kms_key_arn?'"
+      "query": "infragraph-slicer query --db g.db --type aws_backup_vault --format json"
      },
      "aws_config_rules": [
       "backup-recovery-point-encrypted"
      ],
      "prowler_checks": [],
      "traps": [
-      "Absence still encrypts with the AWS managed key; severity is policy-dependent"
+      "Absence still encrypts with the AWS managed key; severity is policy-dependent",
+      "--where 'kms_key_arn?' lists vaults that DO set a key; vaults without it are the findings, so read the attribute per row."
      ],
      "severity": "low"
     },
@@ -1537,10 +1533,10 @@
        "value": null
       }
      ],
-     "pass_rule": "encrypted true",
-     "fail_rule": "encrypted false or absent",
+     "pass_rule": "EBS encrypted true (or account default on); EFS encrypted omitted or true",
+     "fail_rule": "aws_ebs_volume encrypted false or omitted with no aws_ebs_encryption_by_default; aws_efs_file_system encrypted explicitly false",
      "unknown_when": "Account-level EBS default encryption may apply",
-     "default_behavior": "EFS false; EBS false unless account default is on",
+     "default_behavior": "EFS encrypted defaults to true (AWS encrypts all new file systems); EBS volume encrypted defaults to false unless the account default is on",
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
@@ -1594,11 +1590,11 @@
      "pass_rule": "backup_retention_period >= 1 (replicas excluded)",
      "fail_rule": "backup_retention_period = 0",
      "unknown_when": "Value from variable or replicate_source_db set",
-     "default_behavior": "Default 0 when created via API, 1 via console; provider leaves it unset",
+     "default_behavior": "Provider default is 0 (automated backups off) when backup_retention_period is omitted, so omission fails.",
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_db_instance --where backup_retention_period=0"
+      "query": "infragraph-slicer query --db g.db --type aws_db_instance --format json"
      },
      "aws_config_rules": [
       "db-instance-backup-enabled"
@@ -1608,7 +1604,8 @@
      ],
      "traps": [
       "Read replicas legitimately have 0 or inherit",
-      "Aurora backup retention is on aws_rds_cluster"
+      "Aurora backup retention is on aws_rds_cluster",
+      "--where backup_retention_period=0 misses instances that omit it (default 0); read the attribute from each row. Skip instances with replicate_source_db."
      ],
      "severity": "high"
     },
@@ -1861,7 +1858,9 @@
       "aws_db_instance",
       "aws_rds_cluster"
      ],
-     "companion_resources": [],
+     "companion_resources": [
+      "aws_rds_cluster_instance"
+     ],
      "conditions": [
       {
        "resource_type": "aws_db_instance",
@@ -1894,7 +1893,8 @@
      ],
      "traps": [
       "Aurora gets HA from cluster instance count, not multi_az",
-      "Dev or test instances may deliberately be single-AZ"
+      "Dev or test instances may deliberately be single-AZ",
+      "aws_rds_cluster.availability_zones lists storage AZs (RDS assigns 3), not instance placement; count aws_rds_cluster_instance per cluster in distinct AZs."
      ],
      "severity": "high"
     },

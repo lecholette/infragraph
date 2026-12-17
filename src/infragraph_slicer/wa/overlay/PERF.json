@@ -186,12 +186,12 @@
      "conditions": [
       {
        "resource_type": "aws_ecs_cluster",
-       "attribute_path": "setting",
-       "operator": "contains",
-       "value": {
-        "name": "containerInsights",
-        "value": "enabled"
-       }
+       "attribute_path": "setting.value",
+       "operator": "in",
+       "value": [
+        "enabled",
+        "enhanced"
+       ]
       }
      ],
      "pass_rule": "A setting block named containerInsights has value enabled or enhanced.",
@@ -380,8 +380,9 @@
        "attribute_path": "policy_type",
        "operator": "in",
        "value": [
-        "TargetTrackingScaling",
+        "SimpleScaling",
         "StepScaling",
+        "TargetTrackingScaling",
         "PredictiveScaling"
        ]
       }
@@ -389,7 +390,7 @@
      "pass_rule": "ASG with min_size < max_size has a policy referencing it.",
      "fail_rule": "ASG with a size range but no policy.",
      "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved. Policies in other modules may attach by name.",
-     "default_behavior": "No scaling happens without a policy.",
+     "default_behavior": "No scaling happens without a policy; aws_autoscaling_policy policy_type defaults to SimpleScaling when omitted, which still counts",
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
@@ -1100,7 +1101,7 @@
        ]
       }
      ],
-     "pass_rule": "http_version is http2 or newer.",
+     "pass_rule": "http_version omitted (provider default http2) or http2/http2and3/http3.",
      "fail_rule": "http_version = http1.1.",
      "unknown_when": "Attribute value comes from a variable, module input or data source that is not resolved.",
      "default_behavior": "http2 when omitted.",

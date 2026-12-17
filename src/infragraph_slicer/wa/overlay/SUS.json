@@ -27,7 +27,7 @@
      "resource_types": [
       "aws_cloudwatch_dashboard",
       "aws_cur_report_definition",
-      "aws_bcmdata_export"
+      "aws_bcmdataexports_export"
      ],
      "companion_resources": [],
      "conditions": [

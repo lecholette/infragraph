@@ -172,7 +172,7 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_instance --where tags?=false --format json"
+      "query": "infragraph-slicer query --db g.db --type aws_instance --format json"
      },
      "aws_config_rules": [
       "required-tags"
@@ -181,7 +181,8 @@
      "traps": [
       "tags_all is computed and absent from config; check tags plus default_tags.",
       "Module wrappers may merge tags invisibly.",
-      "aws_autoscaling_group needs tag blocks with propagate_at_launch."
+      "aws_autoscaling_group needs tag blocks with propagate_at_launch.",
+      "The query lists every instance; tags is not filterable for 'unset' (A? lists resources that set it), so read each row's tags."
      ],
      "severity": "medium"
     }
@@ -488,7 +489,7 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_log_group --where retention_in_days?=false --format json"
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_log_group --format json"
      },
      "aws_config_rules": [
       "cw-loggroup-retention-period-check"
@@ -498,7 +499,8 @@
      ],
      "traps": [
       "Lambda and other services auto-create log groups outside Terraform with no retention.",
-      "Compliance may require a minimum, not only a maximum."
+      "Compliance may require a minimum, not only a maximum.",
+      "Query returns all log groups: omitted retention_in_days must be counted as failing, and --where cannot select unset attributes (A? selects the ones that set it)."
      ],
      "severity": "medium"
     },
@@ -921,14 +923,15 @@
        "operator": "in",
        "value": [
         "TargetTrackingScaling",
-        "StepScaling"
+        "StepScaling",
+        "PredictiveScaling"
        ]
       }
      ],
      "pass_rule": "Each ASG, ECS service, or DynamoDB table with provisioned capacity has an autoscaling policy or target tracking.",
      "fail_rule": "ASG with fixed min=max and no policy, or provisioned-capacity DynamoDB without appautoscaling.",
      "unknown_when": "Scaling is managed by a platform (EKS Karpenter, Cluster Autoscaler) outside Terraform.",
-     "default_behavior": null,
+     "default_behavior": "aws_appautoscaling_policy policy_type defaults to StepScaling when omitted, which still counts as a policy",
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
@@ -1223,13 +1226,14 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_autoscaling_group --where min_size=max_size --format json"
+      "query": "infragraph-slicer query --db g.db --type aws_autoscaling_group --format json"
      },
      "aws_config_rules": [],
      "prowler_checks": [],
      "traps": [
       "desired_capacity is drift-prone with autoscaling.",
-      "Serverless (Lambda, Fargate) counts as dynamic but has no scaling resource."
+      "Serverless (Lambda, Fargate) counts as dynamic but has no scaling resource.",
+      "--where compares an attribute with a literal, so min_size=max_size cannot be expressed; read min_size and max_size from each row."
      ],
      "severity": "medium"
     },

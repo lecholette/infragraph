@@ -28,7 +28,7 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_log_group--where 'retention_in_days?' --count"
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_log_group --where 'retention_in_days?' --count"
      },
      "aws_config_rules": [
       "CW_LOGGROUP_RETENTION_PERIOD_CHECK"
@@ -194,7 +194,7 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm--where 'namespace~AWS/*' --count"
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm --where 'namespace~AWS/*' --count"
      },
      "aws_config_rules": [
       "CLOUDWATCH_ALARM_ACTION_CHECK"
@@ -245,7 +245,7 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_lambda_function--where 'tracing_config.mode!=Active' --count"
+      "query": "infragraph-slicer query --db g.db --type aws_lambda_function --where 'tracing_config.mode!=Active' --count"
      },
      "aws_config_rules": [
       "API_GW_XRAY_ENABLED"
@@ -277,7 +277,7 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_api_gateway_stage--where 'xray_tracing_enabled!=true' --count"
+      "query": "infragraph-slicer query --db g.db --type aws_api_gateway_stage --where 'xray_tracing_enabled!=true' --count"
      },
      "aws_config_rules": [
       "API_GW_XRAY_ENABLED"
@@ -696,7 +696,7 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_db_instance--where auto_minor_version_upgrade=false --count"
+      "query": "infragraph-slicer query --db g.db --type aws_db_instance --where auto_minor_version_upgrade=false --count"
      },
      "aws_config_rules": [
       "RDS_AUTOMATIC_MINOR_VERSION_UPGRADE_ENABLED"
@@ -823,7 +823,7 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_ecs_service--where 'deployment_circuit_breaker.rollback!=true' --count"
+      "query": "infragraph-slicer query --db g.db --type aws_ecs_service --where 'deployment_circuit_breaker.rollback!=true' --count"
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -861,7 +861,7 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_codedeploy_deployment_group--where 'auto_rollback_configuration.enabled!=true' --count"
+      "query": "infragraph-slicer query --db g.db --type aws_codedeploy_deployment_group --where 'auto_rollback_configuration.enabled!=true' --count"
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -920,7 +920,7 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_ssm_document--where document_type=Automation --count"
+      "query": "infragraph-slicer query --db g.db --type aws_ssm_document --where document_type=Automation --count"
      },
      "aws_config_rules": [],
      "prowler_checks": [],
@@ -1016,14 +1016,15 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm--where 'alarm_actions?' --count"
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm --format json"
      },
      "aws_config_rules": [
       "CLOUDWATCH_ALARM_ACTION_CHECK"
      ],
      "prowler_checks": [],
      "traps": [
-      "A child alarm of a composite may legitimately have no actions."
+      "A child alarm of a composite may legitimately have no actions.",
+      "--where 'alarm_actions?' lists alarms that DO set actions; unset ones are the failures, so read alarm_actions per row."
      ],
      "severity": "medium"
     },
@@ -1054,11 +1055,13 @@
      "scope": "resource",
      "infragraph": {
       "rule_ids": [],
-      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm--where 'treat_missing_data?' --count"
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm --format json"
      },
      "aws_config_rules": [],
      "prowler_checks": [],
-     "traps": [],
+     "traps": [
+      "--where 'treat_missing_data?' lists alarms that set it; unset ones are the findings, so read the attribute per row."
+     ],
      "severity": "low"
     }
    ],
