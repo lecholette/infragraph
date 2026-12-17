@@ -8,11 +8,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, unquote_plus
 
 _FORCED_RE = re.compile(r"^([A-Za-z0-9]+)::(.*)$")
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:/*")
-_SCP_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+@)?([A-Za-z0-9.-]+):(?!//)(.+)$")
+_SCP_RE = re.compile(r"^(?:[^/@\s]+@)?([A-Za-z0-9.-]+):(?!//)(.+)$")
+_PLAIN_REF_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,12 @@ class SourceParts:
     @property
     def ref(self) -> str | None:
         return self.query.get("ref")
+
+    @property
+    def shown_ref(self) -> str | None:
+        """The ref as it may be stored or printed: a ref is a plain name, anything else may smuggle a secret."""
+        ref = self.ref
+        return ref if not ref or _PLAIN_REF_RE.match(ref) else "<redacted>"
 
 
 def _subdir_index(text: str) -> int:
@@ -147,26 +154,33 @@ def display_source(parts: SourceParts) -> str:
     if parts.subdir:
         out += f"//{parts.subdir}"
     if parts.ref:
-        out += f"?ref={parts.ref}"
+        out += f"?ref={parts.shown_ref}"
     return out
 
 
 _USERINFO_RE = re.compile(r"(?<=://)([^/\s@]+)(?=@)")
+_SCP_USERINFO_RE = re.compile(r"^((?:[A-Za-z0-9]+::)?)([^/@\s]+)@(?=[A-Za-z0-9.-]+:(?!//))")
+_SECRET_QUERY_RE = re.compile(r"(?i)(pass|pwd|secret|token|key|credential|auth|sig)")
 
 
 def _userinfo(match: "re.Match[str]") -> str:
     return match.group(1) if match.group(1) == "git" else "<redacted>"
-_SECRET_QUERY_RE = re.compile(r"(?i)(pass|pwd|secret|token|key|credential|auth|sig)")
+
+
+def _scp_userinfo(match: "re.Match[str]") -> str:
+    return match.group(1) + ("git@" if match.group(2) == "git" else "<redacted>@")
 
 
 def scrub_source(text: str) -> str:
     """A source or connection URL with its embedded credentials removed (userinfo and secret-looking query values)."""
-    out = _USERINFO_RE.sub(_userinfo, text) if "://" in text else text
+    out = _USERINFO_RE.sub(_userinfo, text) if "://" in text else _SCP_USERINFO_RE.sub(_scp_userinfo, text)
     if "?" not in out or "://" not in out and "::" not in out:
         return out
     head, _, query = out.partition("?")
     parts = []
     for piece in query.split("&"):
         key, eq, value = piece.partition("=")
-        parts.append(f"{key}=<redacted>" if eq and value and _SECRET_QUERY_RE.search(key) and key != "ref" else piece)
+        name = unquote_plus(key)
+        secret = eq and value and _SECRET_QUERY_RE.search(name) and name != "ref"
+        parts.append(f"{key}=<redacted>" if secret else piece)
     return head + "?" + "&".join(parts)

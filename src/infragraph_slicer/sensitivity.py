@@ -37,7 +37,7 @@ NON_INPUT_ATTRS = frozenset(
 STACK_KEY = "__stack__"
 REDACTED = "<redacted>"
 SENSITIVE_KEY_RE = re.compile(
-    r"(password|passwd|secret|token|private_key|access_key|api_?key|credential|connection_string|external_id|auth_(?:header|key)|(?:^|[_-])(?:pass|pwd)(?:$|[_-]))",
+    r"(password|passwd|secret|token|private_key|access_key|api_?key|passphrase|credential|(?:^|[_-])creds?(?:$|[_-])|connection_string|external_id|auth_(?:header|key)|(?:^|[_-])(?:pass|pwd)(?:$|[_-]))",
     re.IGNORECASE,
 )
 NON_SECRET_KEYS = frozenset({"http_tokens"})
@@ -174,6 +174,14 @@ class _Solver:
                     and d.get("kind") == "dependency"
                     and str(d.get("target")) in self.stack_by_path
                 }
+        for n in nodes:
+            if n.kind == "module" and isinstance(n.attrs.get(STACK_KEY), dict):
+                # a stack input whose variable never reached the graph (budget cut, parse error, replaced file):
+                # nothing says it is not a secret, so it is not kept
+                for attr in n.attrs:
+                    if attr not in NON_INPUT_ATTRS and attr not in _MODULE_NON_FLOW and attr not in META_KEYS:
+                        if f"{n.id}.var.{attr}" not in self.ids:
+                            self._mark(n.id, attr, whole=True)
         for n in nodes:
             if n.kind in ("variable", "output") and n.attrs.get("sensitive") is True:
                 self.secret.add(n.id)

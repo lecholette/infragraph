@@ -59,7 +59,7 @@ class SyncContext:
     budget: SyncBudget = field(default_factory=SyncBudget)
     rejections: dict[str, tuple[str, str]] = field(default_factory=dict)  # rel path -> (code, message)
     notes: dict[str, tuple[str, str]] = field(default_factory=dict)  # non-confinement diagnostics
-    declared_dirs: dict[Path, dict[str, bool]] = field(default_factory=dict)  # module dir -> variable -> sensitive
+    declared_dirs: dict[tuple[Path, frozenset[str]], dict[str, bool]] = field(default_factory=dict)  # (module dir, skipped file names) -> variable -> sensitive
     extra_roots: list[Path] = field(default_factory=list)  # directories the user named on the command line
     reads: dict[Path, "ConfinedRead"] = field(default_factory=dict)  # one charge per file per sync
 
@@ -170,9 +170,9 @@ def read_authorized(path: Path, max_bytes: int | None = None) -> ConfinedRead:
     """Read a file the user named explicitly on the command line (a plan or state JSON).
 
     It may live anywhere, since the user authorized exactly this path; it must still be a regular
-    file within the size limit (no FIFO, device or directory)."""
-    real = Path(os.path.realpath(path))
-    return read_confined(path, real.parent, None, (), MAX_AUTHORIZED_BYTES if max_bytes is None else max_bytes)
+    file within the size limit (no FIFO, device or directory). A symlink that leads out of the named
+    path's own directory is not followed: the user authorized this path, not wherever a link points."""
+    return read_confined(path, Path(os.path.realpath(path.parent)), None, (), MAX_AUTHORIZED_BYTES if max_bytes is None else max_bytes)
 
 
 def read_sync(path: Path, boundary: Path | None = None) -> ConfinedRead:

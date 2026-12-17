@@ -263,18 +263,21 @@ def load_registry_modules(root_path: Path) -> dict[str, tuple[Path, str]]:
     return out
 
 
-def declared_variables(target_dir: Path) -> dict[str, bool]:
+def declared_variables(target_dir: Path, skip: frozenset[str] = frozenset()) -> dict[str, bool]:
     """variable name -> declared `sensitive = true`, from a module directory's top-level .tf files.
+
+`skip` names files that do not take part (a stack directory's own files replace same-named module files).
 
     The one reader of a module's declarations (Terraform module calls and Terragrunt stacks alike):
     confined, read before the caller's node is stored, cached per directory for the sync."""
     ctx = confine.current()
-    if ctx is not None and target_dir in ctx.declared_dirs:
-        return ctx.declared_dirs[target_dir]
+    key = (target_dir, skip)
+    if ctx is not None and key in ctx.declared_dirs:
+        return ctx.declared_dirs[key]
     boundary = ctx.boundary if ctx is not None else confine.sync_boundary(target_dir)
     found: dict[str, bool] = {}
     try:
-        files = sorted(p for p in target_dir.iterdir() if p.suffix == ".tf" and not p.is_dir())
+        files = sorted(p for p in target_dir.iterdir() if p.suffix == ".tf" and not p.is_dir() and p.name not in skip)
     except OSError:
         files = []
     for path in files:
@@ -293,7 +296,7 @@ def declared_variables(target_dir: Path) -> dict[str, bool]:
                 name = unquote_label(str(name_raw))
                 found[name] = found.get(name, False) or body.get("sensitive") is True
     if ctx is not None:
-        ctx.declared_dirs[target_dir] = found
+        ctx.declared_dirs[key] = found
     return found
 
 
@@ -735,7 +738,7 @@ def _child_targets(
         if remote:
             continue
         target = (dir_path / source).resolve()
-        if target.is_dir() and target not in stack and not _outside_repo(dir_path, target):
+        if not _outside_repo(dir_path, target) and target not in stack and target.is_dir():  # boundary first: nothing outside is stat'ed
             targets.append((target, module_id))
     return targets
 
