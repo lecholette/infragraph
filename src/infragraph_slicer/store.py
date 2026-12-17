@@ -238,6 +238,16 @@ def replace_file(
     conn.commit()
 
 
+def upsert_file(conn: sqlite3.Connection, record: FileRecord) -> None:
+    """Track a file that yields no nodes of its own (a Terragrunt include or read config)."""
+    conn.execute(
+        "INSERT INTO files(path, sha256, parsed_ok, error) VALUES(?, ?, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, "
+        "parsed_ok = excluded.parsed_ok, error = excluded.error",
+        (record.path, record.sha256, 1 if record.parsed_ok else 0, record.error),
+    )
+
+
 def get_file_prefixes(conn: sqlite3.Connection) -> dict[tuple[str, str], str]:
     """Return stored (file, module_path) -> sha256 of the content last parsed."""
     rows = conn.execute("SELECT path, module_path, sha256 FROM file_prefixes").fetchall()
@@ -296,7 +306,7 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
         tf_extractor.load_registry_modules(Path(root_path).resolve())
     ):
         changed.add(".terraform/modules/modules.json")
-    tracked_dirs = {Path(rel).parent.as_posix() for rel in stored} | {"."}
+    tracked_dirs = {Path(rel).parent.as_posix() for rel in stored if rel.endswith(".tf")} | {"."}
     for dirpath, dirnames, filenames in __import__("os").walk(root_path):
         dirnames[:] = [
             d
@@ -305,7 +315,7 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
             and d not in (".terraform", ".infragraph", "__pycache__")
         ]
         for name in filenames:
-            if not (name.endswith(".tf") or is_script_name(name)):
+            if not (name.endswith(".tf") or name == "terragrunt.hcl" or is_script_name(name)):
                 continue
             full = Path(dirpath) / name
             rel = full.relative_to(root_path).as_posix()

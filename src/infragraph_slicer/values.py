@@ -62,6 +62,43 @@ class Unknown:
         return f"Unknown({self.reason})"
 
 
+class DepRef(Unknown):
+    """An unknown leaf that is a reference to a sibling stack's module output.
+
+    `expr` is the Terraform expression (`module.<stack>.<output>...`) the leaf stands for; it is
+    empty for a bare `dependency.x.outputs`. A DepRef behaves as Unknown everywhere (functions and
+    operators treat it as unknown), and keeps its identity only when passed through unchanged.
+    """
+
+    __slots__ = ("module", "expr")
+
+    def __init__(self, module: str, expr: str = "") -> None:
+        super().__init__("dependency output")
+        self.module = module
+        self.expr = expr
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, DepRef) and (self.module, self.expr) == (other.module, other.expr)
+
+    def __hash__(self) -> int:
+        return hash((self.module, self.expr))
+
+    def step(self, kind: str, raw: Any) -> "DepRef":
+        if not self.expr:
+            return DepRef(self.module, f"module.{self.module}.{raw}") if kind == "attr" else DepRef(self.module, "")
+        if kind == "attr":
+            return DepRef(self.module, f"{self.expr}.{raw}")
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return DepRef(self.module, f"{self.expr}[{raw}]")
+        return DepRef(self.module, f"{self.expr}[{json.dumps(str(raw))}]")
+
+
+def _dep_of(result: "Resolution") -> DepRef | None:
+    if result.unresolved and len(result.values) == 1 and isinstance(result.values[0], DepRef):
+        return result.values[0]
+    return None
+
+
 def has_unknown(value: Any) -> bool:
     if isinstance(value, Unknown):
         return True
@@ -349,6 +386,9 @@ def _merge_outcomes(outcomes: list[Resolution]) -> Resolution:
 
 def _leaf_options(item: Resolution) -> list[Any]:
     """Options for a list element or map value; an unresolved one is an unknown leaf."""
+    dep = _dep_of(item)
+    if dep is not None:
+        return [dep]
     return [Unknown(item.reason)] if item.unresolved else list(item.values)
 
 
@@ -361,10 +401,15 @@ def _combine_resolution_lists(items: list[Resolution]) -> Resolution:
 
 class ValueResolver:
     def __init__(
-        self, by_id: dict[str, NodeRecord], root_tfvars: dict[str, Any] | None = None
+        self,
+        by_id: dict[str, NodeRecord],
+        root_tfvars: dict[str, Any] | None = None,
+        functions: dict[str, Callable[[list[Resolution]], Resolution]] | None = None,
     ) -> None:
         self.by_id = by_id
         self.root_tfvars = root_tfvars or {}
+        self.functions = functions or {}
+        self.base_env: dict[str, Any] = {}  # roots visible everywhere, e.g. Terragrunt's `include`
         self._steps = 0
         self._limit_reason = ""
         self._local_cache: dict[tuple[str, str], Resolution] = {}
@@ -469,6 +514,10 @@ class ValueResolver:
             start = value.find("${", index)
             if start < 0:
                 break
+            if start > 0 and value[start - 1] == "$":  # `$${` is a literal `${`
+                segments.append(("lit", value[cursor : start - 1] + "${"))
+                cursor = index = start + 2
+                continue
             end = _template_end(value, start)
             if end >= len(value):
                 return failed("unterminated template")
@@ -644,6 +693,12 @@ class ValueResolver:
 
     def _eval_call(self, name: str, raw_args: list[str], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
         lower = name.lower()
+        if lower == "tg_unresolved":
+            reason = _unquote_hcl(raw_args[0].strip()) if raw_args else ""
+            return failed(reason or "unknown value")
+        custom = self.functions.get(lower)
+        if custom is not None:
+            return custom([self._eval_expr(node, arg, env, depth + 1) for arg in raw_args])
         if lower in ("coalesce", "coalescelist"):
             return self._eval_coalesce(lower, raw_args, node, env, depth)
         if lower == "lookup":
@@ -716,8 +771,8 @@ class ValueResolver:
 
     def _eval_traversal(self, node: NodeRecord, base: str, chain_text: str, env: dict[str, Any], depth: int) -> Resolution:
         steps = self._chain_steps(chain_text)
-        if base in env:
-            raw = env[base]
+        if base in env or base in self.base_env:
+            raw = env[base] if base in env else self.base_env[base]
             current = raw if isinstance(raw, Resolution) else resolved(raw)
             return self._apply_chain(current, steps, node, env, depth)
         if base not in ("data", "module", "var", "local"):
@@ -851,9 +906,24 @@ class ValueResolver:
             if not self._consume_step():
                 return failed(self._limit_reason or "step budget")
             if current.unresolved:
-                return _without_managed(current)
+                dep = _dep_of(current)
+                if dep is None:
+                    return _without_managed(current)
+                current = self._dep_step(dep, kind, raw, node, env, depth)
+                continue
             current = self._chain_step(current, kind, raw, node, env, depth)
         return current
+
+    def _dep_step(self, dep: DepRef, kind: str, raw: str, node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
+        key: Any = raw
+        if kind == "index":
+            index = self._eval_expr(node, raw, env, depth + 1)
+            if index.unresolved or len(index.values) != 1 or not isinstance(index.values[0], (str, int)):
+                return failed("dependency output")
+            key = index.values[0]
+        elif raw.isdigit():
+            kind, key = "index", int(raw)
+        return Resolution((dep.step(kind, key),), "dependency output")
 
     def _chain_step(self, current: Resolution, kind: str, raw: str, node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
         if kind != "index":
