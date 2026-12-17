@@ -200,6 +200,7 @@ _INCLUDE_RE = re.compile(r"(?<![A-Za-z0-9_.])include\s*\.\s*([A-Za-z_][A-Za-z0-9
 _DEP_RE = re.compile(r"(?<![A-Za-z0-9_.])dependency\s*\.\s*([A-Za-z_][A-Za-z0-9_-]*)\s*\.\s*outputs\s*\.\s*([A-Za-z_][A-Za-z0-9_-]*)")
 _READ_RE = re.compile(r"(?<![A-Za-z0-9_.])read_terragrunt_config\s*\(")
 _GET_ENV_RE = re.compile(r"(?<![A-Za-z0-9_.])get_env\s*\(\s*\"([^\"]*)\"")
+_KEY_LITERAL_RE = re.compile(r"\[\s*\"([^\"]*)\"\s*\]|(?<![A-Za-z0-9_.])(?:lookup|try|can)\s*\([^\"()]*,\s*\"([^\"]*)\"")
 _LITERAL_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])(?:true|false|null|[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_])")
 
 
@@ -279,6 +280,10 @@ def expression_touches_secret(raw: Any) -> bool:
                 return True
             if any(_SECRET_WORD_RE.search(name) for name in _GET_ENV_RE.findall(body)):
                 return True
+            # a secret-named map key reached by string index or lookup: `local.cfg["db_password"]`, `lookup(m, "api_token", "")`
+            for found in _KEY_LITERAL_RE.finditer(body):
+                if _SECRET_WORD_RE.search(found.group(1) or found.group(2) or ""):
+                    return True
     return False
 
 
@@ -327,10 +332,16 @@ class Trace:
     sources: list[dict[str, Any]] = field(default_factory=list)
     unresolved: str = ""
     sensitive: bool = False
+    exhausted: bool = False  # a budget ran out: part of the expression was never inspected
     steps: int = 0
     _seen: set[tuple[Any, ...]] = field(default_factory=set)
     visited: set[tuple[Any, ...]] = field(default_factory=set)  # (file, local, select) already followed
     soft_miss: bool = False  # a map expression lacked the selected key (fine while another map has it)
+
+    @property
+    def tainted(self) -> bool:
+        """Secret-looking, or not fully inspected: a trace that ran out of budget fails closed."""
+        return self.sensitive or self.exhausted
 
     def add(self, file: str, line: int, kind: str, via: list[str]) -> None:
         key = (file, line, kind)
@@ -339,6 +350,7 @@ class Trace:
         self._seen.add(key)
         if len(self.sources) >= MAX_SOURCES:
             self.unresolved = self.unresolved or f"more than {MAX_SOURCES} contributing locations"
+            self.exhausted = True
             return
         self.sources.append({"file": file, "line": line, "kind": kind, **({"via": list(via)} if via else {})})
 
@@ -371,6 +383,7 @@ class Tracer:
             self._expr(origin.fc, origin.raw, origin.path, origin.select, [], tr, 0)
         except RecursionError:
             tr.fail("expression nesting too deep to trace")
+            tr.exhausted = True
         if not tr.sources and not tr.unresolved:
             tr.add(origin.fc.rel, origin.line, "expression", [])  # (also when no map expression held the key)
         for src in tr.sources:
@@ -383,6 +396,7 @@ class Tracer:
         tr.steps += 1
         if tr.steps > MAX_STEPS or depth > MAX_DEPTH:
             tr.fail("expression too large or too deep to trace")
+            tr.exhausted = True
             return
         if expression_touches_secret(raw) and not isinstance(raw, dict):
             tr.sensitive = True

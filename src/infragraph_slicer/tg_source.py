@@ -81,7 +81,8 @@ def normalize_remote(base: str) -> str:
         if scp:
             text = f"ssh://{scp.group(1)}/{scp.group(2)}"
     text = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://", "", text)
-    text = re.sub(r"^[^@/]*@", "", text)
+    at = _userinfo_end(text)
+    text = text[at + 1 :] if at >= 0 else text
     text = text.strip("/")
     if text.endswith(".git"):
         text = text[:-4]
@@ -158,42 +159,83 @@ def display_source(parts: SourceParts) -> str:
     return out
 
 
-_PLAIN_QUERY = frozenset({"ref", "depth", "archive", "rev", "branch", "tag", "version"})
+# Query parameters kept when their value has the narrow shape that parameter really has; `ref` is a plain name.
+# Every other value is redacted: a token can sit under any name, and a free-form value under an allowed one.
+_QUERY_SHAPES = {
+    "depth": re.compile(r"^[0-9]{1,4}$"),
+    "archive": re.compile(r"^(?:zip|tar|tgz|tar\.gz|tar\.bz2|tar\.xz|tbz2|txz|gz|bz2|xz)$"),
+    "rev": re.compile(r"^[0-9a-fA-F]{7,64}$"),
+    "version": re.compile(r"^v?[0-9]+(?:\.[0-9]+){0,2}(?:[-+][0-9A-Za-z.-]+)?$"),
+}
 
 
 def original_source(parts: SourceParts) -> str:
     """The source as written, scrubbed: `git::ssh://git@github.com/acme/modules.git//lambda?ref=v1.4.0`.
 
-    Kept as written: forced getter, scheme, host, path, //subdir and the plain query parameters (`ref`, `depth`,
-    `archive`, `rev`, `branch`, `tag`, `version`). The `git@` login user is not a credential and stays;
-    any other userinfo (`user:pass@`, `token@`) is redacted, and so are the values of every other query
-    parameter (a token can sit under any name) and a ref that is not a plain name."""
+    Kept as written: forced getter, scheme, host, path, //subdir, a plain `ref` and the query parameters whose
+    value has the narrow shape of its parameter (`depth=1`, `archive=zip`, `rev=<hex>`, `version=1.2.3`). The
+    `git@` login user is not a credential and stays; any other userinfo (`user:pass@`, `token@`) is redacted,
+    and so is every other query value (a token can sit under any name), a ref that is not a plain name, and a
+    percent-encoded query is read decoded so `ref%3Dmain%26token%3Dx` cannot hide a pair."""
     out = scrub_source(parts.raw.strip())
     if parts.kind == "local" or "?" not in out:
         return out
     head, _, query = out.rpartition("?")
+    if "%" in query:
+        query = unquote_plus(query)
     pieces: list[str] = []
     for piece in query.split("&"):
         key, eq, value = piece.partition("=")
         name = unquote_plus(key)
-        if not eq or not value or value == "<redacted>":
+        if not piece or value == "<redacted>":
             pieces.append(piece)
+        elif not eq:
+            pieces.append("<redacted>")  # a bare word is a value without a name
         elif name == "ref":
             pieces.append(piece if _PLAIN_REF_RE.match(value) else f"{key}=<redacted>")
-        elif name in _PLAIN_QUERY and _PLAIN_REF_RE.match(value):
+        elif name in _QUERY_SHAPES and _QUERY_SHAPES[name].match(value):
             pieces.append(piece)
         else:
             pieces.append(f"{key}=<redacted>")
     return head + "?" + "&".join(pieces)
 
 
-_USERINFO_RE = re.compile(r"(?<=://)([^/\s@]+)(?=@)")
+_HOST_AFTER_AT_RE = re.compile(r"@[A-Za-z0-9.-]+(?::[0-9]+)?(?:[/?#]|$)")
+_USER_PASS_RE = re.compile(r"[^/@\s:]+:(?![0-9]+(?:@|/|$))")
+
+
+def _userinfo_end(rest: str) -> int:
+    """Index of the `@` that ends the userinfo of `rest` (text after `scheme://`), or -1.
+
+    The userinfo runs to the LAST `@` that is followed by a host, so a password holding `@` is covered whole;
+    a password holding `/` is covered when the text starts `user:password` (a `host:port/path` is not one)."""
+    stop = re.search(r"[?#\s]", rest)
+    seg = rest[: stop.start()] if stop else rest
+    first = seg.split("/", 1)[0]
+    area = seg if "@" not in first and _USER_PASS_RE.match(seg) else first
+    at = area.rfind("@")
+    while at >= 0 and not _HOST_AFTER_AT_RE.match(seg, at):
+        at = area.rfind("@", 0, at)
+    return at
 _SCP_USERINFO_RE = re.compile(r"^((?:[A-Za-z0-9]+::)?)([^/@\s]+)@(?=[A-Za-z0-9.-]+:(?!//))")
 _SECRET_QUERY_RE = re.compile(r"(?i)(pass|pwd|secret|token|key|credential|auth|sig)")
 
 
-def _userinfo(match: "re.Match[str]") -> str:
-    return match.group(1) if match.group(1) == "git" else "<redacted>"
+def _scrub_userinfo(text: str) -> str:
+    out: list[str] = []
+    index = 0
+    for found in re.finditer(r"://", text):
+        if found.start() < index:
+            continue
+        rest = text[found.end() :]
+        at = _userinfo_end(rest)
+        if at <= 0:
+            continue
+        user = rest[:at]
+        out.append(text[index : found.end()] + (user if user == "git" else "<redacted>"))
+        index = found.end() + at
+    out.append(text[index:])
+    return "".join(out)
 
 
 def _scp_userinfo(match: "re.Match[str]") -> str:
@@ -202,7 +244,7 @@ def _scp_userinfo(match: "re.Match[str]") -> str:
 
 def scrub_source(text: str) -> str:
     """A source or connection URL with its embedded credentials removed (userinfo and secret-looking query values)."""
-    out = _USERINFO_RE.sub(_userinfo, text) if "://" in text else _SCP_USERINFO_RE.sub(_scp_userinfo, text)
+    out = _scrub_userinfo(text) if "://" in text else _SCP_USERINFO_RE.sub(_scp_userinfo, text)
     if "?" not in out or "://" not in out and "::" not in out:
         return out
     head, _, query = out.partition("?")

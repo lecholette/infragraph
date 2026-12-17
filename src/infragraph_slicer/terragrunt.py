@@ -1339,7 +1339,7 @@ def _safe_scalar(value: Any) -> Any:
 
 def _meta_value(ev: "Evaluator", tracer: tg_provenance.Tracer, fc: FileCtx, env: dict[str, Any], raw: Any, line: int, path: tuple[str, ...], select: str | None = None) -> Any:
     """One metadata value: evaluated, scrubbed, and redacted whenever the expression touches something secret."""
-    if tracer.trace(Origin(fc, raw, path, select), "metadata").sensitive:
+    if tracer.trace(Origin(fc, raw, path, select), "metadata").tainted:
         return sensitivity.REDACTED
     value = ev.ev(raw, env, line)
     if select is not None and isinstance(value, dict):
@@ -1361,7 +1361,8 @@ def _providers_of(
     match = _HEREDOC_BODY_RE.match(raw.strip())
     text = match.group(2) if match else raw
     if "provider" not in text:
-        return [], ""
+        # plain text without the word holds no provider block; text that is (or splices in) an expression could hold any
+        return ([], "") if "${" not in text and "%{" not in text else ([], "contents is an expression this tool does not evaluate")
     if len(text) > MAX_GENERATE_CONTENTS:
         return [], "contents too large to read"
     try:
@@ -1381,10 +1382,13 @@ def _providers_of(
                 if field_name in body:
                     entry[field_name] = _meta_value(ev, tracer, fc, env, body[field_name], line, ("generate", field_name))
             role = body.get("assume_role")
-            for item in role if isinstance(role, list) else [role]:
-                if isinstance(item, dict) and "role_arn" in item:
-                    entry["assume_role"] = {"role_arn": _meta_value(ev, tracer, fc, env, item["role_arn"], line, ("generate", "role_arn"))}
-                    break
+            arns = [
+                {"role_arn": _meta_value(ev, tracer, fc, env, item["role_arn"], line, ("generate", "role_arn"))}
+                for item in (role if isinstance(role, list) else [role])
+                if isinstance(item, dict) and "role_arn" in item
+            ]
+            if arns:  # one block keeps its object form; several are all listed
+                entry["assume_role"] = arns[0] if len(arns) == 1 else arns
             tags = body.get("default_tags")
             for item in tags if isinstance(tags, list) else [tags]:
                 if isinstance(item, dict) and "tags" in item:
@@ -1408,13 +1412,13 @@ def _remote_state_meta(cfg: CfgResult, tracer: tg_provenance.Tracer) -> dict[str
     backend_secret = False
     for origin in cfg.remote_origins:
         block = origin.raw if isinstance(origin.raw, dict) else {}
-        backend_secret = backend_secret or tracer.trace(Origin(origin.fc, block.get("backend"), ("remote_state", "backend")), "remote_state").sensitive
+        backend_secret = backend_secret or tracer.trace(Origin(origin.fc, block.get("backend"), ("remote_state", "backend")), "remote_state").tainted
         raw_cfg = block.get("config")
         for key in REMOTE_STATE_KEYS:
             if isinstance(raw_cfg, dict):
-                if key in raw_cfg and tracer.trace(Origin(origin.fc, raw_cfg[key], ("remote_state", "config", key)), "remote_state").sensitive:
+                if key in raw_cfg and tracer.trace(Origin(origin.fc, raw_cfg[key], ("remote_state", "config", key)), "remote_state").tainted:
                     sensitive_keys.add(key)
-            elif raw_cfg is not None and tracer.trace(Origin(origin.fc, raw_cfg, ("remote_state", "config"), key), "remote_state").sensitive:
+            elif raw_cfg is not None and tracer.trace(Origin(origin.fc, raw_cfg, ("remote_state", "config"), key), "remote_state").tainted:
                 sensitive_keys.add(key)
     backend = state.get("backend")
     out: dict[str, Any] = {"backend": sensitivity.REDACTED if backend_secret else (backend if isinstance(backend, str) else "UNRESOLVED")}
@@ -1458,7 +1462,7 @@ def _traced(tracer: tg_provenance.Tracer, origins: list[Origin], label: str) -> 
     sensitive = False
     for origin in origins:
         tr = tracer.trace(origin, label)
-        sensitive = sensitive or tr.sensitive
+        sensitive = sensitive or tr.tainted
         unresolved = unresolved or tr.unresolved
         for src in tr.sources:
             if src not in sources:
@@ -1686,7 +1690,7 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
         if gen.disabled:
             continue
         providers.extend(gen.providers)
-        if gen.providers_unresolved and "provider" in f"{gen.label} {gen.path}".lower():
+        if gen.providers_unresolved:
             providers.append({"generate": gen.label, "file": gen.file, "line": gen.line, "unresolved": gen.providers_unresolved})
     if providers:
         meta["providers"] = providers
