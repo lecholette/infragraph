@@ -151,6 +151,9 @@ def _cmd_query(args: argparse.Namespace) -> int:
     try:
         rows = query_mod.query(conn, spec)
         print(query_mod.render_query(rows, spec, args.format, args.count), end="")
+        if args.format == "ids" and not args.count:
+            for note in query_mod.truncation_notes(rows):
+                print(f"TRUNCATED: {safe_inline(note)}", file=sys.stderr)
         return 0
     except query_mod.QueryError as exc:
         return _query_error(exc)

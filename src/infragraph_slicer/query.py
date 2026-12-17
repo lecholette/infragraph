@@ -60,6 +60,7 @@ class Entity:
     env: dict[str, Any] = field(default_factory=lambda: {})
     possible: str = ""
     repeated: bool = False
+    truncated: str = ""
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ class Row:
     why: tuple[str, ...] = ()
     via: str = ""
     depth: int = 0
+    truncated: str = ""
 
 
 def _glob(pattern: str) -> re.Pattern[str]:
@@ -111,26 +113,31 @@ def _suffix(kind: str, label: str) -> str:
 
 def _own_instances(
     graph: _Graph, base: NodeRecord, stack: tuple[tuple[str, dict[str, Any]], ...]
-) -> list[tuple[str, NodeRecord, dict[str, Any], str]]:
+) -> tuple[list[tuple[str, NodeRecord, dict[str, Any], str]], str]:
     plan = graph._instance_nodes.get(base.id)  # pyright: ignore[reportPrivateUsage]
     if plan:
-        return [(label, variant, {}, "") for label, variant in plan]
+        return [(label, variant, {}, "") for label, variant in plan], ""
     kind = _repeat_kind(base)
     if not kind and "dynamic" not in base.attrs:
-        return [("", base, {}, "")]
+        return [("", base, {}, "")], ""
     with graph.resolver.module_envs(stack):
         expansion = values.expand_instances(base, graph.resolver)
         if expansion.zero:
-            return []
+            return [], ""
         out: list[tuple[str, NodeRecord, dict[str, Any], str]] = []
         envs = expansion.envs or (("", {}),)
+        total = max(expansion.total, len(envs))
+        note = ""
+        if expansion.truncated or len(envs) > MAX_ENTITIES_PER_NODE:
+            shown = min(len(envs), MAX_ENTITIES_PER_NODE)
+            note = f"{base.id}: instance list truncated, {shown} of {total} instances listed"
         for label, env in envs[:MAX_ENTITIES_PER_NODE]:
             variant = base
             if base.kind == "resource" and "dynamic" in base.attrs:
                 variant = graph._variant_node(base, env, expansion.possible)  # pyright: ignore[reportPrivateUsage]
             reason = expansion.possible or ("instances unresolved" if expansion.unresolved else "")
             out.append((label, variant, env, reason))
-        return out
+        return out, note
 
 
 def entities_of(graph: _Graph, base: NodeRecord) -> list[Entity]:
@@ -139,9 +146,16 @@ def entities_of(graph: _Graph, base: NodeRecord) -> list[Entity]:
     local = base.id[len(base.module_path) + 1 :] if base.module_path else base.id
     kind = _repeat_kind(base)
     out: list[Entity] = []
+    note = ""
+    capped = False
     for prefix, stack, why in graph.resolver.module_instances(base.module_path):
+        if len(out) >= MAX_ENTITIES_PER_NODE:
+            capped = True
+            break
         head = f"{prefix}." if prefix else ""
-        for label, variant, env, reason in _own_instances(graph, base, stack):
+        own, own_note = _own_instances(graph, base, stack)
+        note = note or own_note
+        for label, variant, env, reason in own:
             out.append(
                 Entity(
                     f"{head}{local}{_suffix(kind, label)}",
@@ -154,9 +168,15 @@ def entities_of(graph: _Graph, base: NodeRecord) -> list[Entity]:
                     bool(label) or bool(prefix),
                 )
             )
-        if len(out) >= MAX_ENTITIES_PER_NODE:
-            break
-    return out[:MAX_ENTITIES_PER_NODE]
+    if len(out) > MAX_ENTITIES_PER_NODE:
+        capped = True
+    if capped and not note:
+        note = f"{base.id}: instance list truncated at {MAX_ENTITIES_PER_NODE} instances"
+    out = out[:MAX_ENTITIES_PER_NODE]
+    if note:
+        for e in out:
+            e.truncated = note
+    return out
 
 
 # ---------------------------------------------------------------- where
@@ -167,6 +187,8 @@ def _norm(value: Any) -> str | None:
         return "true" if value else "false"
     if value is None:
         return "null"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
     if isinstance(value, (int, float, str)):
         return str(value)
     if isinstance(value, dict):
@@ -203,7 +225,55 @@ def _make_pred(cond: Condition) -> Callable[[str], bool]:
         rx = _glob(cond.value)
         return lambda s: rx.fullmatch(s) is not None
     want = cond.value
-    return lambda s: s == want or (s in ("true", "false") and s == want.lower())
+    canon = _canon_number(want)
+    return lambda s: s in (want, canon) or (s in ("true", "false") and s == want.lower())
+
+
+def _canon_number(text: str) -> str:
+    """`5432.0` -> `5432`, so a float-valued attribute equals the integer the user types."""
+    if re.fullmatch(r"-?\d+\.\d*", text):
+        number = float(text)
+        if number.is_integer():
+            return str(int(number))
+    return text
+
+
+def split_attr(path: str) -> list[str]:
+    """Split an attribute path on '.', keeping `["a.b"]` bracket-quoted keys whole."""
+    segs: list[str] = []
+    buf, i = "", 0
+    while i < len(path):
+        ch = path[i]
+        if ch == "[" and path.startswith('["', i):
+            end = path.find('"]', i + 2)
+            if end != -1:
+                if buf:
+                    segs.append(buf)
+                    buf = ""
+                segs.append(path[i + 2 : end])
+                i = end + 2
+                if path.startswith(".", i):
+                    i += 1
+                continue
+        if ch == ".":
+            segs.append(buf)
+            buf = ""
+        else:
+            buf += ch
+        i += 1
+    if buf or not segs:
+        segs.append(buf)
+    return segs
+
+
+def _key_splits(mapping: dict[str, Any], segs: list[str]) -> list[tuple[Any, list[str]]]:
+    """Ways to consume leading segments as ONE key; keys may themselves contain dots."""
+    out: list[tuple[Any, list[str]]] = []
+    for n in range(1, len(segs) + 1):
+        key = ".".join(segs[:n])
+        if key in mapping:
+            out.append((mapping[key], segs[n:]))
+    return out
 
 
 def _resolve(graph: _Graph, e: Entity, raw: Any) -> values.Resolution:
@@ -219,7 +289,8 @@ def _dig(value: Any, segs: list[str]) -> list[Any]:
     if not segs:
         return [value]
     if isinstance(value, dict):
-        return _dig(value[segs[0]], segs[1:]) if segs[0] in value else [None]
+        hits = _key_splits(value, segs)
+        return [leaf for sub, rest in hits for leaf in _dig(sub, rest)] if hits else [None]
     if isinstance(value, list):
         return [leaf for item in value for leaf in _dig(item, segs)]
     return [None]
@@ -229,7 +300,7 @@ def _candidates(graph: _Graph, e: Entity, raw: Any, segs: list[str]) -> list[val
     if not segs:
         return [_resolve(graph, e, raw)]
     if isinstance(raw, dict):
-        return _candidates(graph, e, raw[segs[0]], segs[1:]) if segs[0] in raw else []
+        return [c for sub, rest in _key_splits(raw, segs) for c in _candidates(graph, e, sub, rest)]
     if isinstance(raw, list):
         return [c for item in raw for c in _candidates(graph, e, item, segs)]
     if isinstance(raw, str):
@@ -255,9 +326,15 @@ def _candidate_state(cond: Condition, res: values.Resolution) -> tuple[str, str]
     return state, f"{cond.attr} has {len(res.values)} candidate values"
 
 
-def evaluate_condition(graph: _Graph, e: Entity, cond: Condition) -> tuple[str, str]:
-    segs = cond.attr.split(".")
-    cands = _candidates(graph, e, e.node.attrs[segs[0]], segs[1:]) if segs[0] in e.node.attrs else []
+def evaluate_condition(
+    graph: _Graph, e: Entity, cond: Condition, block: Any = None
+) -> tuple[str, str]:
+    """`block`, when given, replaces the first path segment's raw value (one nested block)."""
+    segs = split_attr(cond.attr)
+    if block is not None:
+        cands = _candidates(graph, e, block, segs[1:])
+    else:
+        cands = _candidates(graph, e, e.node.attrs[segs[0]], segs[1:]) if segs[0] in e.node.attrs else []
     if not cands:
         if cond.op == "!=":
             return POSSIBLE, f"{cond.attr} unset (provider default unknown)"
@@ -271,15 +348,56 @@ def evaluate_condition(graph: _Graph, e: Entity, cond: Condition) -> tuple[str, 
     return NO, ""
 
 
-def evaluate_where(graph: _Graph, e: Entity, conds: list[Condition]) -> tuple[str, list[str]]:
+def _and(conds: list[Condition], run: Callable[[Condition], tuple[str, str]]) -> tuple[str, list[str]]:
     state, whys = YES, []
     for cond in conds:
-        s, why = evaluate_condition(graph, e, cond)
+        s, why = run(cond)
         if s == NO:
             return NO, []
         if s == POSSIBLE:
             state = POSSIBLE
             whys.append(why)
+    return state, whys
+
+
+def _block_list(e: Entity, cond: Condition) -> list[Any] | None:
+    """The repeated nested blocks `cond` addresses, when there are several."""
+    segs = split_attr(cond.attr)
+    raw = e.node.attrs.get(segs[0]) if len(segs) > 1 else None
+    if isinstance(raw, list):
+        items: list[Any] = raw
+        if len(items) > 1 and all(isinstance(i, dict) for i in items):
+            return items
+    return None
+
+
+def evaluate_where(graph: _Graph, e: Entity, conds: list[Condition]) -> tuple[str, list[str]]:
+    """AND the conditions; conditions on one repeated nested block must hold in the SAME block."""
+    groups: dict[str, list[Condition]] = {}
+    plain: list[Condition] = []
+    for cond in conds:
+        if _block_list(e, cond) is not None:
+            groups.setdefault(split_attr(cond.attr)[0], []).append(cond)
+        else:
+            plain.append(cond)
+    state, whys = _and(plain, lambda c: evaluate_condition(graph, e, c))
+    if state == NO:
+        return NO, []
+    for name, group in groups.items():
+        blocks = _block_list(e, group[0]) or []
+        best, best_whys = NO, []
+        for block in blocks:
+            s, w = _and(group, lambda c, b=block: evaluate_condition(graph, e, c, b))
+            if s == YES:
+                best, best_whys = YES, []
+                break
+            if s == POSSIBLE and best == NO:
+                best, best_whys = POSSIBLE, w
+        if best == NO:
+            return NO, []
+        if best == POSSIBLE:
+            state = POSSIBLE
+            whys.extend(best_whys)
     return state, whys
 
 
@@ -290,12 +408,87 @@ def base_id(address: str) -> str:
     return _INDEX_RE.sub("", address)
 
 
-def _adjacency(conn: sqlite3.Connection, incoming: bool) -> dict[str, list[tuple[str, str]]]:
-    adj: dict[str, list[tuple[str, str]]] = {}
+# one reached node: (depth, via attr, YES|POSSIBLE, why)
+Reached = tuple[int, str, str, str]
+_STR_LEAF_LIMIT = 4000
+
+
+def _string_leaves(value: Any) -> list[str]:
+    out: list[str] = []
+    stack: list[Any] = [value]
+    while stack and len(out) < _STR_LEAF_LIMIT:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return out
+
+
+def _index_literal(raw: str) -> str | None:
+    """`"a"` -> a, `2` -> 2; anything dynamic (`*`, expressions) -> None."""
+    inner = raw[1:-1]
+    if len(inner) >= 2 and inner[0] == '"' and inner[-1] == '"' and '"' not in inner[1:-1].replace('\\"', ""):
+        try:
+            return str(json.loads(inner))
+        except ValueError:
+            return None
+    return inner if inner.isdigit() else None
+
+
+def _want_indexes(address: str) -> dict[str, str]:
+    """Literal instance index per base node the address indexes, e.g. module.net["a"].x -> {module.net: a}."""
+    want: dict[str, str] = {}
+    for m in _INDEX_RE.finditer(address):
+        lit = _index_literal(m.group(0))
+        if lit is not None:
+            want[base_id(address[: m.start()])] = lit
+    return want
+
+
+def _mention_state(src: NodeRecord | None, attr: str, target: str, want: str) -> tuple[str, str] | None:
+    """How `src.attr` mentions `target` w.r.t. instance `want`: YES, POSSIBLE+why, or None (a different instance)."""
+    if src is None:
+        return POSSIBLE, "reference index not determined"
+    local = target[len(src.module_path) + 1 :] if src.module_path and target.startswith(src.module_path + ".") else target
+    top = attr.split(".")[0].split("[")[0]
+    raw = src.attrs.get(top, src.attrs)
+    rx = re.compile(r"(?<![A-Za-z0-9_.])" + re.escape(local) + r'(\[(?:"(?:[^"\\]|\\.)*"|[^\]]*)\])?(?![A-Za-z0-9_])')
+    seen = False
+    for text in _string_leaves(raw):
+        for m in rx.finditer(text):
+            seen = True
+            if m.group(1) is None:
+                return POSSIBLE, f"references all instances of {target}"
+            lit = _index_literal(m.group(1))
+            if lit is None:
+                return POSSIBLE, f"instance of {target} not determined"
+            if lit == want:
+                return YES, ""
+    return (None if seen else (POSSIBLE, "reference index not determined"))
+
+
+def _adjacency(
+    conn: sqlite3.Connection, incoming: bool, by_id: dict[str, NodeRecord]
+) -> dict[str, list[tuple[str, str, str]]]:
+    """node -> [(neighbor, attr, edge dst)]. Incoming also routes `module.X.<out>` consumers to X's output node."""
+    adj: dict[str, list[tuple[str, str, str]]] = {}
     for edge in store.load_edges(conn):
         src, dst, attr = str(edge["src"]), str(edge["dst"]), str(edge["attr"])
         key, other = (dst, src) if incoming else (src, dst)
-        adj.setdefault(key, []).append((other, attr))
+        adj.setdefault(key, []).append((other, attr, dst))
+        node = by_id.get(src)
+        if incoming and node is not None and by_id.get(dst) is not None and by_id[dst].kind == "module":
+            call = dst[len(node.module_path) + 1 :] if node.module_path else dst
+            top = attr.split(".")[0].split("[")[0]
+            rx = re.compile(r"(?<![A-Za-z0-9_.])" + re.escape(call) + r'(?:\[(?:"(?:[^"\\]|\\.)*"|[^\]]*)\])?\.([A-Za-z_][A-Za-z0-9_]*)')
+            for text in _string_leaves(node.attrs.get(top, node.attrs)):
+                for m in rx.finditer(text):
+                    out_id = f"{dst}.output.{m.group(1)}"
+                    if out_id in by_id and (src, attr, dst) not in adj.get(out_id, ()):
+                        adj.setdefault(out_id, []).append((src, attr, dst))
     return adj
 
 
@@ -307,18 +500,33 @@ def _check_id(conn: sqlite3.Connection, raw: str) -> str:
     raise QueryError(f"unknown node: {raw}", _suggest(ident, ids))
 
 
-def _reach(conn: sqlite3.Connection, start: str, incoming: bool, depth: int) -> dict[str, tuple[int, str]]:
-    adj = _adjacency(conn, incoming)
-    seen: dict[str, tuple[int, str]] = {}
-    queue: deque[tuple[str, int]] = deque([(start, 0)])
+def _reach(
+    conn: sqlite3.Connection,
+    by_id: dict[str, NodeRecord],
+    start: str,
+    incoming: bool,
+    depth: int,
+    want: dict[str, str] | None = None,
+) -> dict[str, Reached]:
+    adj = _adjacency(conn, incoming, by_id)
+    seen: dict[str, Reached] = {}
+    queue: deque[tuple[str, int, str, str]] = deque([(start, 0, YES, "")])
     while queue:
-        cur, d = queue.popleft()
+        cur, d, state, why = queue.popleft()
         if d >= depth:
             continue
-        for other, attr in adj.get(cur, ()):
-            if other != start and other not in seen:
-                seen[other] = (d + 1, attr)
-                queue.append((other, d + 1))
+        for other, attr, dst in adj.get(cur, ()):
+            if other == start or other in seen:
+                continue
+            nstate, nwhy = state, why
+            if incoming and want and dst in want:
+                verdict = _mention_state(by_id.get(other), attr, dst, want[dst])
+                if verdict is None:
+                    continue
+                if verdict[0] == POSSIBLE and nstate == YES:
+                    nstate, nwhy = POSSIBLE, f"{other}: {verdict[1]}"
+            seen[other] = (d + 1, attr, nstate, nwhy)
+            queue.append((other, d + 1, nstate, nwhy))
     return seen
 
 
@@ -341,13 +549,19 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> list[Row]:
     if spec.kind is not None and spec.kind not in KINDS:
         raise QueryError(f"unknown --kind {spec.kind!r}; choose from {', '.join(KINDS)}")
     conds = [parse_where(w) for w in spec.where]
-    reach: dict[str, tuple[int, str]] | None = None
-    if spec.refs_to is not None:
-        reach = _reach(conn, _check_id(conn, spec.refs_to), True, max(spec.depth, 1))
-    if spec.refs_from is not None:
-        down = _reach(conn, _check_id(conn, spec.refs_from), False, max(spec.depth, 1))
-        reach = down if reach is None else {k: v for k, v in down.items() if k in reach}
+    if spec.depth < 1:
+        raise QueryError(f"--depth must be at least 1, got {spec.depth}")
     graph = _Graph(conn)
+    reach: dict[str, Reached] | None = None
+    if spec.refs_to is not None:
+        reach = _reach(conn, graph.by_id, _check_id(conn, spec.refs_to), True, spec.depth, _want_indexes(spec.refs_to))
+    if spec.refs_from is not None:
+        down = _reach(conn, graph.by_id, _check_id(conn, spec.refs_from), False, spec.depth)
+        if reach is None:
+            reach = down
+        else:
+            both = reach
+            reach = {k: (v[0], v[1], v[2] if v[2] == POSSIBLE else both[k][2], v[3] or both[k][3]) for k, v in down.items() if k in both}
     type_rx = _glob(spec.type) if spec.type else None
     name_rx = _glob(spec.name) if spec.name else None
     rows: list[Row] = []
@@ -368,9 +582,16 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> list[Row]:
             state, whys = evaluate_where(graph, e, conds) if conds else (YES, [])
             if state == NO:
                 continue
-            depth, via = reach[base.id] if reach is not None else (0, "")
+            depth, via, rstate, rwhy = reach[base.id] if reach is not None else (0, "", YES, "")
+            if rstate == POSSIBLE:
+                state, whys = POSSIBLE, [rwhy, *whys]
+            if e.possible:
+                state, whys = POSSIBLE, [*whys, f"instance: {e.possible}"]
             rows.append(
-                Row(e.address, base.id, base.kind, base.type, base.file, base.start_line, state, tuple(whys), via, depth)
+                Row(
+                    e.address, base.id, base.kind, base.type, base.file, base.start_line,
+                    state, tuple(whys), via, depth, e.truncated,
+                )
             )
     return rows
 
@@ -391,17 +612,24 @@ def _via_note(row: Row, spec: QuerySpec) -> str:
     return f"  [{prefix}via {row.via}]" if row.via else f"  [{prefix.strip()}]"
 
 
+def truncation_notes(rows: list[Row]) -> list[str]:
+    return sorted({r.truncated for r in rows if r.truncated})
+
+
 def render_query(rows: list[Row], spec: QuerySpec, fmt: str = "markdown", count: bool = False) -> str:
     bases = len({r.base for r in rows})
+    notes = truncation_notes(rows)
     if count:
         suffix = f" ({bases} node{'s' if bases != 1 else ''})" if bases != len(rows) else ""
-        return f"{len(rows)}{suffix}\n"
+        cut = f"  [TRUNCATED, count is a lower bound: {safe_inline('; '.join(notes))}]" if notes else ""
+        return f"{len(rows)}{suffix}{cut}\n"
     if fmt == "ids":
         return "".join(f"{safe_inline(r.address)}\n" for r in rows)
     if fmt == "json":
         payload = {
             "count": len(rows),
             "possible": sum(1 for r in rows if r.match == POSSIBLE),
+            **({"truncated": notes} if notes else {}),
             "results": [
                 {
                     "address": r.address,
@@ -421,6 +649,7 @@ def render_query(rows: list[Row], spec: QuerySpec, fmt: str = "markdown", count:
     possible = sum(1 for r in rows if r.match == POSSIBLE)
     head = f"{len(rows)} results" + (f" ({possible} possible)" if possible else "")
     lines = [head]
+    lines.extend(f"TRUNCATED: {safe_inline(n)}" for n in notes)
     groups: dict[str, list[Row]] = {}
     for row in rows:
         groups.setdefault(row.base, []).append(row)
@@ -516,7 +745,8 @@ def _find_entity(graph: _Graph, address: str) -> tuple[NodeRecord, list[Entity],
         if e.address == address:
             return node, ents, e
     shown = [e.address for e in ents[:10]]
-    raise QueryError(f"no such instance: {address}", shown)
+    note = ents[0].truncated if ents else ""
+    raise QueryError(f"no such instance: {address}" + (f" ({note}; the list is incomplete)" if note else ""), shown)
 
 
 def _module_chain(graph: _Graph, node: NodeRecord) -> list[dict[str, Any]]:
@@ -550,6 +780,8 @@ def show(conn: sqlite3.Connection, address: str) -> dict[str, Any]:
     }
     if ent is None:
         payload["instances"] = [e.address for e in ents]
+        if ents and ents[0].truncated:
+            payload["truncated"] = ents[0].truncated
         attrs = _entity_attrs(graph, ents[0]) if ents else []
         for other in ents[1:]:
             theirs = {a["path"]: a for a in _entity_attrs(graph, other)}
@@ -563,6 +795,8 @@ def show(conn: sqlite3.Connection, address: str) -> dict[str, Any]:
             payload["instance"] = ent.address
         if ent.possible:
             payload["possible"] = ent.possible
+        if ent.truncated:
+            payload["truncated"] = ent.truncated
     out: list[dict[str, Any]] = []
     inc: list[dict[str, Any]] = []
     for edge in store.load_edges(conn):
@@ -605,6 +839,8 @@ def render_show(payload: dict[str, Any], fmt: str = "markdown") -> str:
     if "instances" in payload:
         insts = payload["instances"]
         lines.append(f"instances ({len(insts)}): " + ", ".join(safe_inline(i) for i in insts[:12]) + (f", +{len(insts) - 12} more" if len(insts) > 12 else ""))
+    if payload.get("truncated"):
+        lines.append(f"TRUNCATED: {safe_inline(payload['truncated'])}")
     if payload.get("possible"):
         lines.append(f"possible: {safe_inline(payload['possible'])}")
     attrs = payload["attributes"]

@@ -7,7 +7,7 @@ import pytest
 
 from infragraph_slicer import store
 from infragraph_slicer.cli import build_parser, main
-from infragraph_slicer.query import QueryError, QuerySpec, parse_where, query, show
+from infragraph_slicer.query import QueryError, QuerySpec, parse_where, query, render_query, show
 from infragraph_slicer.tf_extractor import sync_root
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -209,3 +209,145 @@ def test_cli_formats_count_and_help(inv_db: Path, capsys: pytest.CaptureFixture[
     with pytest.raises(SystemExit):
         build_parser().parse_args(["query", "--help"])
     assert "--refs-to" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- review fixes
+
+
+def _sync(tmp_path: Path, files: dict[str, str]) -> Path:
+    for name, text in files.items():
+        target = tmp_path / "tf" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    db = tmp_path / "g.db"
+    sync_root(tmp_path / "tf", db)
+    return db
+
+
+def test_unresolved_instances_are_possible_in_query(tmp_path: Path) -> None:
+    db = _sync(
+        tmp_path,
+        {
+            "main.tf": """
+variable "names" { type = list(string) }
+variable "tok" {}
+resource "aws_s3_bucket" "b" { for_each = { for n in var.names : n => n } }
+resource "aws_s3_bucket" "c" { count = var.tok == "x" ? 1 : 0 }
+module "unk" {
+  for_each = toset(var.names)
+  source = "./m"
+}
+""",
+            "m/main.tf": 'resource "aws_instance" "n" { ami = "a" }\n',
+        },
+    )
+    by = {r.address: r for r in _run(db, kind="resource")}
+    assert by["aws_s3_bucket.b"].match == "possible" and by["aws_s3_bucket.b"].why
+    assert by["aws_s3_bucket.c[0]"].match == "possible"
+    assert all(r.match == "possible" for r in _run(db, kind="resource", module="module.unk"))
+    assert all(r.match == "possible" for r in _run(db, type="aws_s3_bucket", where=("id!=zz",)))
+
+
+def test_truncated_instances_are_flagged(tmp_path: Path) -> None:
+    db = _sync(tmp_path, {"main.tf": 'resource "aws_instance" "big" {\n  count = 2500\n  ami = "a"\n}\n'})
+    rows = _run(db, name="aws_instance.big")
+    assert len(rows) == 512 and rows[0].truncated
+    spec = QuerySpec(name="aws_instance.big")
+    assert "TRUNCATED" in render_query(rows, spec, count=True)
+    conn = store.connect(db)
+    try:
+        payload = show(conn, "aws_instance.big")
+        assert "2500" in payload["truncated"]
+        with pytest.raises(QueryError, match="incomplete"):
+            show(conn, "aws_instance.big[2400]")
+    finally:
+        conn.close()
+
+
+def test_where_on_one_nested_block_needs_same_block(tmp_path: Path) -> None:
+    db = _sync(
+        tmp_path,
+        {
+            "main.tf": """
+resource "aws_security_group" "split" {
+  ingress { from_port = 22
+    cidr_blocks = ["10.0.0.0/8"] }
+  ingress { from_port = 80
+    cidr_blocks = ["0.0.0.0/0"] }
+}
+resource "aws_security_group" "open" {
+  ingress { from_port = 22
+    cidr_blocks = ["0.0.0.0/0"] }
+  ingress { from_port = 80
+    cidr_blocks = ["10.0.0.0/8"] }
+}
+"""
+        },
+    )
+    where = ("ingress.from_port=22", "ingress.cidr_blocks=0.0.0.0/0")
+    assert _ids(db, type="aws_security_group", where=where) == ["aws_security_group.open"]
+
+
+def test_where_dotted_map_keys_and_float_numbers(tmp_path: Path) -> None:
+    db = _sync(
+        tmp_path,
+        {
+            "main.tf": """
+resource "aws_subnet" "s" { tags = { "kubernetes.io/role/elb" = "1", Name = "n" } }
+resource "aws_db_instance" "k" { port = 5432.0 }
+"""
+        },
+    )
+    assert _ids(db, type="aws_subnet", where=("tags.kubernetes.io/role/elb=1",)) == ["aws_subnet.s"]
+    assert _ids(db, type="aws_subnet", where=('tags["kubernetes.io/role/elb"]=1',)) == ["aws_subnet.s"]
+    assert _ids(db, type="aws_subnet", where=("tags.Name=n",)) == ["aws_subnet.s"]
+    assert _ids(db, type="aws_db_instance", where=("port=5432",)) == ["aws_db_instance.k"]
+    assert _ids(db, type="aws_db_instance", where=("port=5432.0",)) == ["aws_db_instance.k"]
+
+
+def test_depth_must_be_positive(inv_db: Path) -> None:
+    with pytest.raises(QueryError, match="depth"):
+        _run(inv_db, refs_to="aws_lb_listener.l1", depth=0)
+
+
+_REFS_FILES = {
+    "main.tf": """
+module "net" {
+  for_each = toset(["a", "b"])
+  source = "./net"
+}
+resource "aws_eip" "e" { instance = module.net["a"].id }
+output "o" { value = module.net["a"].id }
+""",
+    "net/main.tf": """
+resource "aws_instance" "n" { ami = "a" }
+output "id" { value = aws_instance.n.id }
+""",
+}
+
+
+def test_refs_to_is_scoped_to_instance(tmp_path: Path) -> None:
+    db = _sync(tmp_path, _REFS_FILES)
+    assert _ids(db, refs_to='module.net["b"]') == []
+    assert sorted(_ids(db, refs_to='module.net["a"]')) == ["aws_eip.e", "output.o"]
+    assert sorted(_ids(db, refs_to="module.net")) == ["aws_eip.e", "output.o"]
+
+
+def test_refs_to_crosses_module_outputs(tmp_path: Path) -> None:
+    db = _sync(tmp_path, _REFS_FILES)
+    got = _ids(db, refs_to="module.net.aws_instance.n", depth=3, kind="resource") + _ids(
+        db, refs_to="module.net.aws_instance.n", depth=3, kind="output"
+    )
+    assert "aws_eip.e" in got and "output.o" in got
+
+
+def test_module_key_non_ascii_matches_resource_key(tmp_path: Path) -> None:
+    db = _sync(
+        tmp_path,
+        {
+            "main.tf": 'module "u" {\n  for_each = toset(["é"])\n  source = "./m"\n}\n',
+            "m/main.tf": 'resource "aws_instance" "i" { ami = "a" }\n',
+        },
+    )
+    assert _ids(db, type="aws_instance") == ['module.u["é"].aws_instance.i']
+    assert len(_run(db, module='module.u["é"]')) == 1

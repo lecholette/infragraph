@@ -706,7 +706,7 @@ class ValueResolver:
                     continue
                 for env in envs:
                     label = self._env_label(env) or ""
-                    key = f"[{label}]" if kind == "count" else "[" + json.dumps(label) + "]"
+                    key = f"[{label}]" if kind == "count" else "[" + json.dumps(label, ensure_ascii=False) + "]"
                     nxt.append((head + seg + key, stack + ((mid, env),), why))
             combos = nxt
         return combos
@@ -891,6 +891,7 @@ class InstanceExpansion:
     unresolved: bool = False
     possible: str = ""
     zero: bool = False
+    truncated: bool = False
 
 
 def _instance_kind(node: NodeRecord) -> str:
@@ -988,6 +989,7 @@ def expand_instances(
     return InstanceExpansion(
         kind=kind, labels=tuple(labels), envs=tuple(envs), total=total,
         possible="multiple candidates" if len(result.values) > 1 else "",
+        truncated=total > len(envs),
     )
 
 
