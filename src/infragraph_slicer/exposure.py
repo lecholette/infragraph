@@ -3010,6 +3010,14 @@ def _annotate_sources(graph: _Graph, findings: list[Finding]) -> list[Finding]:
     return findings
 
 
+def _note_unknown_stacks(graph: _Graph) -> None:
+    """A Terragrunt stack whose terraform.source is UNRESOLVED has no module graph: say so in the coverage."""
+    for node in graph.nodes:
+        meta = node.attrs.get("__stack__") if node.kind == "module" and not node.module_path else None
+        if isinstance(meta, dict) and meta.get("source_kind") == "unresolved":
+            graph.note_unknown(node, "terraform.source is UNRESOLVED; the stack's module is unknown, so none of its findings can be evaluated")
+
+
 def _mark_uncertain_repeats(graph: _Graph, findings: list[Finding]) -> set[int]:
     """Mark findings touching uncertain/truncated repeats 'possible'; return ids of those built on truncated sets."""
     uncertain: set[str] = set()
@@ -3038,6 +3046,9 @@ def _apply_verdicts(graph: _Graph, findings: list[Finding], unproven: set[int] |
             continue  # a proof over the listed instances cannot cover the omitted ones
         mitigation = verdict.mitigate(graph, finding)
         if mitigation is not None:
+            evidence = graph.by_id.get(mitigation.node)
+            if evidence is not None and graph.resolver.stack_possible(evidence):
+                continue  # the proof rests on a file a generate block may rewrite: it proves nothing
             finding.status = "mitigated"
             finding.mitigation = mitigation
 
@@ -3075,6 +3086,7 @@ def evaluate(
         if meta is None or not meta.enabled:
             continue
         rule(graph, meta, findings)
+    _note_unknown_stacks(graph)
     unproven = _mark_uncertain_repeats(graph, findings)
     if store.incomplete_codes(conn):  # files were left out: no finding is certain, no proof is complete
         for finding in findings:

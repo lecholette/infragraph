@@ -37,7 +37,7 @@ NON_INPUT_ATTRS = frozenset(
 STACK_KEY = "__stack__"
 REDACTED = "<redacted>"
 SENSITIVE_KEY_RE = re.compile(
-    r"(password|passwd|secret|token|private_key|access_key|api_?key|credential|connection_string|(?:^|[_-])(?:pass|pwd)(?:$|[_-]))",
+    r"(password|passwd|secret|token|private_key|access_key|api_?key|credential|connection_string|external_id|auth_(?:header|key)|(?:^|[_-])(?:pass|pwd)(?:$|[_-]))",
     re.IGNORECASE,
 )
 NON_SECRET_KEYS = frozenset({"http_tokens"})
@@ -84,6 +84,19 @@ def key_is_secret(key: Any, value: Any) -> bool:
         and SENSITIVE_KEY_RE.search(key) is not None
         and not is_plain_flag(value)
     )
+
+
+def redact_keeping_refs(value: Any) -> str:
+    """The marker for a redacted `value`; the references it holds survive as `${ref}` so bindings stay.
+
+    Nothing literal from `value` is kept, so the marker can be stored and printed freely."""
+    info = extract_refs_with_meta(value)
+    parts = [f"${{{ref}}}" for ref in info.refs]
+    if info.uses_each:
+        parts.append("${each.key}")
+    if info.uses_count:
+        parts.append("${count.index}")
+    return REDACTED + "".join(parts)
 
 
 def _strings(value: Any) -> list[str]:
@@ -330,13 +343,23 @@ class _Scrubber:
                 if isinstance(key, str) and self._secret_expr(key):
                     self.keys += 1
                     name = f"<redacted:{self.keys}>"
-                out[name] = REDACTED if key_is_secret(key, item) else self.scrub(item)
+                out[name] = redact_keeping_refs(item) if key_is_secret(key, item) else self.scrub(item)
             return out
         if isinstance(value, list):
             return [self.scrub(item) for item in value]
-        if isinstance(value, str) and self._secret_expr(value):
-            return REDACTED
+        if isinstance(value, str) and has_sensitive_call(value):
+            return redact_keeping_refs(value)  # sensitive(...) wraps a literal: never keep the text
+        # A string that only *references* a secret holds no secret text (the value lives in the scrubbed
+        # variable, local or output), so it stays: the resolver then sees UNRESOLVED instead of nothing.
         return value
+
+
+_NAMED_VALUE_ATTR = {"variable": "default", "local": "value", "output": "value"}
+
+
+def _named_secret(node: NodeRecord, attr: str, value: Any) -> bool:
+    """The key-name heuristic applied to the NAME of a variable, local or output (`db_password`)."""
+    return _NAMED_VALUE_ATTR.get(node.kind) == attr and key_is_secret(node.name, value)
 
 
 def _scrub_node(solver: _Solver, node: NodeRecord) -> NodeRecord:
@@ -348,8 +371,10 @@ def _scrub_node(solver: _Solver, node: NodeRecord) -> NodeRecord:
             continue
         if attr == STACK_KEY:
             attrs[attr] = scrub_plain(value)  # evaluated metadata: no expressions, heuristic only
-        elif attr in forced or key_is_secret(attr, value):
+        elif attr in forced:
             attrs[attr] = REDACTED
+        elif key_is_secret(attr, value) or _named_secret(node, attr, value):
+            attrs[attr] = redact_keeping_refs(value)  # secret-looking key, or a variable/local/output NAME
         else:
             attrs[attr] = scrubber.scrub(value)
     if node.kind == "variable" and node.id in solver.secret:

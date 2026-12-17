@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import sqlite3
 from dataclasses import dataclass, field
@@ -20,7 +21,7 @@ from typing import Any, Callable
 
 import hcl2
 
-from infragraph_slicer import confine, tg_source, values
+from infragraph_slicer import confine, sensitivity, tg_source, values
 from infragraph_slicer.store import DiagnosticRecord, NodeRecord
 
 scrub_source = tg_source.scrub_source
@@ -490,8 +491,9 @@ class Evaluator:
     def ev(self, raw: Any, env: dict[str, Any] | None = None, line: int | None = None) -> Any:
         """Python value with `values.Unknown` leaves; never raises."""
         at = line or self.line
-        self.sink.evals += 1
-        if self.sink.evals > MAX_STACK_EVALS:
+        if _has_template(raw):
+            self.sink.evals += 1  # only real expressions spend the budget; a literal needs no evaluation
+        if self.sink.evals > MAX_STACK_EVALS and _has_template(raw):
             self._exhausted()
             return values.Unknown("evaluation budget exceeded")
         self._scan_functions(raw, at)
@@ -700,6 +702,17 @@ _KNOWN = frozenset(
        "get_parent_terragrunt_dir", "path_relative_to_include", "path_relative_from_include", "get_repo_root",
        "get_path_from_repo_root", "get_path_to_repo_root", "dirname", "basename", "abspath", "mark_as_read"}
 )
+
+
+def _has_template(raw: Any) -> bool:
+    """`raw` holds an interpolation anywhere (a plain literal evaluates to itself)."""
+    if isinstance(raw, str):
+        return "${" in raw or "%{" in raw
+    if isinstance(raw, dict):
+        return any(_has_template(k) or _has_template(v) for k, v in raw.items())
+    if isinstance(raw, (list, tuple)):
+        return any(_has_template(v) for v in raw)
+    return False
 
 
 class Sink:
@@ -1136,6 +1149,11 @@ def _unresolved_marker(reason: str) -> str:
     return serialize(values.Unknown(reason))
 
 
+_MERGED_FILE_RE = re.compile(
+    r"^(?:override|.+_override)\.tf(?:\.json)?$|^terraform\.tfvars(?:\.json)?$|^.+\.auto\.tfvars(?:\.json)?$"
+)
+
+
 def _generate_names(cfg: CfgResult, sink: Sink, hcl_rel: str) -> tuple[list[dict[str, Any]], list[str]]:
     """Diagnose generate blocks and name the files they could write: (metadata, file names; "*" = any file)."""
     meta: list[dict[str, Any]] = []
@@ -1148,12 +1166,15 @@ def _generate_names(cfg: CfgResult, sink: Sink, hcl_rel: str) -> tuple[list[dict
         if gen.disabled and not removes:
             entry["disabled"] = True
             continue
-        if gen.if_exists == "skip" and not removes:
-            entry["if_exists"] = "skip"
-        elif path is None:
+        # (if_exists = "skip" still writes the file when it is absent, so it is no exception)
+        if path is None:
             names.add("*")
-        elif path.endswith((".tf", ".tf.json")):
-            names.add(Path(path).as_posix().lstrip("./"))
+        else:
+            norm = posixpath.normpath(path.replace("\\", "/")).lstrip("./")
+            if _MERGED_FILE_RE.match(posixpath.basename(norm).lower()):
+                names.add("*")  # override and variable files change the values and blocks of OTHER files
+            elif norm.endswith((".tf", ".tf.json")):
+                names.add(norm)
         sink.diag(
             gen.file,
             gen.line,
@@ -1238,13 +1259,14 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
             meta.pop("substitute", None)
             meta.pop("mapping", None)
             meta.pop("mapped_checkout", None)
-        elif not module_dir.is_dir():
-            sink.diag(hcl_rel, tf_line, "MODULE_NOT_FOUND", f"module source directory not found: {rel_posix(module_dir, run.root)}")
+        elif (allowed_dir is None or not module_dir.resolve().is_relative_to(allowed_dir.resolve())) and _outside_repo(stack_dir, module_dir):
+            # decided before the directory is probed: nothing outside the boundary is stat'ed, so its existence is not revealed
+            sink.diag(hcl_rel, tf_line, "MODULE_OUTSIDE_REPO", f"module source outside the enclosing repository, not followed: {rel_posix(module_dir, run.root)}")
             remote = True
             source_text = source_text or rel_posix(module_dir, run.root)
             module_dir = None
-        elif (allowed_dir is None or not module_dir.resolve().is_relative_to(allowed_dir.resolve())) and _outside_repo(stack_dir, module_dir):
-            sink.diag(hcl_rel, tf_line, "MODULE_OUTSIDE_REPO", f"module source outside the enclosing repository, not followed: {rel_posix(module_dir, run.root)}")
+        elif not module_dir.is_dir():
+            sink.diag(hcl_rel, tf_line, "MODULE_NOT_FOUND", f"module source directory not found: {rel_posix(module_dir, run.root)}")
             remote = True
             source_text = source_text or rel_posix(module_dir, run.root)
             module_dir = None
@@ -1270,6 +1292,8 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
         for key, value in inputs.items():
             if declared is not None and key not in declared:
                 unbound.append(str(key))
+            elif declared is None:
+                bound[str(key)] = sensitivity.REDACTED  # the module is unknown, so is which inputs are secret
             else:
                 bound[str(key)] = serialize(value)
     elif isinstance(inputs, values.Unknown) and declared is not None:

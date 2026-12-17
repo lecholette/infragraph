@@ -208,8 +208,10 @@ def test_evaluation_budget_is_shared_across_a_stack_and_ends_unresolved(tmp_path
     db = tmp_path / "g.db"
     sync_root(root, db)
     codes = _diags(db)
-    assert "TG_BUDGET" in codes and "TG_SOURCE_UNRESOLVED" in codes  # the rest of the stack is UNRESOLVED, never guessed
-    assert not any(r[0].startswith("module.stack_live__a.") for r in sqlite3.connect(db).execute("select id from nodes"))
+    # the expressions past the budget are UNRESOLVED, never guessed; the literal source needs no evaluation
+    # and keeps the module graph (the old behaviour dropped the whole stack, and its findings, with the source)
+    assert "TG_BUDGET" in codes and "TG_INPUTS_UNRESOLVED" in codes and "TG_SOURCE_UNRESOLVED" not in codes
+    assert any(r[0].startswith("module.stack_live__a.") for r in sqlite3.connect(db).execute("select id from nodes"))
 
 
 # ---------------------------------------------------------------- agent ergonomics
