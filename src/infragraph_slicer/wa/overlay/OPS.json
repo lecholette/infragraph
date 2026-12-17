@@ -1,0 +1,1227 @@
+{
+ "pillar": "OPS",
+ "lens_version_seen": "Well-Architected Framework (10-04-2026)",
+ "best_practices": {
+  "OPS01-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Terraform can show whether log groups, container insights and custom metrics are provisioned, but not whether the application emits useful telemetry.",
+   "checks": [
+    {
+     "id": "OPS01-BP01-C1",
+     "intent": "Log groups that hold workload logs expire eventually and are not left on indefinite retention by default.",
+     "resource_types": [
+      "aws_cloudwatch_log_group"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_log_group",
+       "attribute_path": "retention_in_days",
+       "operator": "gte",
+       "value": 1
+      }
+     ],
+     "pass_rule": "retention_in_days is a positive number.",
+     "fail_rule": "retention_in_days is 0 or absent.",
+     "unknown_when": "retention_in_days is an unresolved variable or the log group is created by a service outside the stack.",
+     "default_behavior": "Never expire (0) when omitted.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_log_group --where 'retention_in_days?' --count"
+     },
+     "aws_config_rules": [
+      "CW_LOGGROUP_RETENTION_PERIOD_CHECK"
+     ],
+     "prowler_checks": [
+      "cloudwatch_log_group_retention_policy_specific_days_enabled"
+     ],
+     "traps": [
+      "Lambda, API Gateway and EKS create log groups implicitly; absence in code does not mean no logs.",
+      "Retention present says nothing about log quality."
+     ],
+     "severity": "low"
+    },
+    {
+     "id": "OPS01-BP01-C2",
+     "intent": "ECS clusters turn on container-level metrics collection.",
+     "resource_types": [
+      "aws_ecs_cluster"
+     ],
+     "companion_resources": [
+      "aws_ecs_account_setting_default"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_ecs_cluster",
+       "attribute_path": "setting.name",
+       "operator": "equals",
+       "value": "containerInsights"
+      },
+      {
+       "resource_type": "aws_ecs_cluster",
+       "attribute_path": "setting.value",
+       "operator": "in",
+       "value": [
+        "enabled",
+        "enhanced"
+       ]
+      }
+     ],
+     "pass_rule": "A setting block names containerInsights with an enabled value.",
+     "fail_rule": "No such setting block, or value disabled.",
+     "unknown_when": "Setting is computed from a variable or account-level default is set elsewhere.",
+     "default_behavior": "Account-level default applies; otherwise disabled.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "ECS_CONTAINER_INSIGHTS_ENABLED"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Account default via aws_ecs_account_setting_default can satisfy this."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Custom metric namespaces in code",
+    "Agent configs for CloudWatch agent or OpenTelemetry collector in repo"
+   ],
+   "team_questions": [
+    "Which application metrics and structured logs does each service emit?",
+    "Who reviews telemetry coverage when a service ships?"
+   ],
+   "external_mappings": {
+    "prowler": [
+     "cloudwatch_log_group_retention_policy_specific_days_enabled"
+    ],
+    "aws_config": [
+     "CW_LOGGROUP_RETENTION_PERIOD_CHECK",
+     "ECS_CONTAINER_INSIGHTS_ENABLED"
+    ]
+   }
+  },
+  "OPS01-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Synthetic canaries and real user monitors are declared in Terraform, yet whether they cover the real user journeys is a judgment call.",
+   "checks": [
+    {
+     "id": "OPS01-BP02-C1",
+     "intent": "A user-facing workload has a real-user monitor or synthetic canary defined.",
+     "resource_types": [
+      "aws_rum_app_monitor",
+      "aws_synthetics_canary"
+     ],
+     "companion_resources": [
+      "aws_cloudfront_distribution"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_synthetics_canary",
+       "attribute_path": "name",
+       "operator": "exists"
+      },
+      {
+       "resource_type": "aws_rum_app_monitor",
+       "attribute_path": "name",
+       "operator": "exists"
+      }
+     ],
+     "pass_rule": "At least one canary or RUM monitor exists for the workload.",
+     "fail_rule": "The workload has public endpoints and neither resource exists.",
+     "unknown_when": "Stack has no public endpoints, or monitoring is provided by a third-party SaaS.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_synthetics_canary --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Third-party RUM (Datadog, New Relic) leaves no AWS resource.",
+      "A canary with start_canary=false never runs."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Canary scripts and their endpoints",
+    "RUM snippet in front-end code"
+   ],
+   "team_questions": [
+    "How do you learn that users are failing before they report it?",
+    "Which journeys are covered by synthetic checks?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS01-BP03": {
+   "assessability": "partial",
+   "assessability_rationale": "Config can show metrics and alarms on dependency-facing resources, but which dependencies matter is a design question.",
+   "checks": [
+    {
+     "id": "OPS01-BP03-C1",
+     "intent": "Alarms or dashboards exist for dependency health such as queues, databases and load balancer targets.",
+     "resource_types": [
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "namespace",
+       "operator": "in",
+       "value": [
+        "AWS/SQS",
+        "AWS/RDS",
+        "AWS/ApplicationELB",
+        "AWS/DynamoDB",
+        "AWS/ElastiCache"
+       ]
+      }
+     ],
+     "pass_rule": "At least one alarm targets a dependency namespace for each dependency type the stack provisions.",
+     "fail_rule": "The stack provisions a dependency type with no matching alarm.",
+     "unknown_when": "Alarms are created by a shared module not in the synced root.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm --where 'namespace~AWS/*' --count"
+     },
+     "aws_config_rules": [
+      "CLOUDWATCH_ALARM_ACTION_CHECK"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Namespace can come from a variable; treat unresolved as unknown."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "List of upstream and downstream services",
+    "Health-check endpoints"
+   ],
+   "team_questions": [
+    "Which external or internal dependencies can take you down?",
+    "How would you notice a dependency degrading?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS01-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Tracing switches on resources are visible in config, but proof that requests are traced end to end needs application evidence.",
+   "checks": [
+    {
+     "id": "OPS01-BP04-C1",
+     "intent": "Lambda functions have active tracing.",
+     "resource_types": [
+      "aws_lambda_function"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_lambda_function",
+       "attribute_path": "tracing_config.mode",
+       "operator": "equals",
+       "value": "Active"
+      }
+     ],
+     "pass_rule": "tracing_config.mode is Active.",
+     "fail_rule": "tracing_config absent or PassThrough.",
+     "unknown_when": "Mode is an unresolved variable.",
+     "default_behavior": "PassThrough, so no segments are sent.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_lambda_function --where 'tracing_config.mode!=Active' --count"
+     },
+     "aws_config_rules": [
+      "API_GW_XRAY_ENABLED"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "PassThrough still propagates an upstream trace header."
+     ],
+     "severity": "low"
+    },
+    {
+     "id": "OPS01-BP04-C2",
+     "intent": "API Gateway stages have X-Ray tracing on.",
+     "resource_types": [
+      "aws_api_gateway_stage"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_api_gateway_stage",
+       "attribute_path": "xray_tracing_enabled",
+       "operator": "truthy"
+      }
+     ],
+     "pass_rule": "xray_tracing_enabled is true.",
+     "fail_rule": "false or absent.",
+     "unknown_when": "Value is unresolved.",
+     "default_behavior": "false.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_api_gateway_stage --where 'xray_tracing_enabled!=true' --count"
+     },
+     "aws_config_rules": [
+      "API_GW_XRAY_ENABLED"
+     ],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "OpenTelemetry or X-Ray SDK in dependencies",
+    "Trace sampling rules"
+   ],
+   "team_questions": [
+    "Can you follow a single request across every service it touches?",
+    "What sampling rate do you use and why?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "API_GW_XRAY_ENABLED"
+    ]
+   }
+  },
+  "OPS02-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "KPIs are business and technical agreements, not infrastructure properties.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What are the KPIs for this workload and who owns them?",
+    "How do the KPIs trace back to business outcomes?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS02-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "A dashboard resource can be detected, though whether it is actionable is not visible.",
+   "checks": [
+    {
+     "id": "OPS02-BP02-C1",
+     "intent": "The workload has at least one dashboard defined in code.",
+     "resource_types": [
+      "aws_cloudwatch_dashboard",
+      "aws_grafana_workspace"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_dashboard",
+       "attribute_path": "dashboard_name",
+       "operator": "exists"
+      }
+     ],
+     "pass_rule": "A dashboard or managed Grafana workspace exists.",
+     "fail_rule": "None exists in a stack that provisions a workload.",
+     "unknown_when": "Dashboards are managed in a tool outside Terraform.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_dashboard --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Dashboards built in the console are invisible to config.",
+      "Existence is not usefulness."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Dashboard JSON bodies",
+    "Grafana provisioning files"
+   ],
+   "team_questions": [
+    "Who looks at the dashboards and how often?",
+    "Which decisions did a dashboard change recently?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS02-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Regular analysis is a recurring human activity with no config signature.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "When did you last review metric trends and what changed?",
+    "Where are review outcomes recorded?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS02-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Config shows whether logs are retained, queryable and filtered into metrics, not whether anyone analyzes them.",
+   "checks": [
+    {
+     "id": "OPS02-BP04-C1",
+     "intent": "Logs are turned into metrics or saved queries.",
+     "resource_types": [
+      "aws_cloudwatch_log_metric_filter",
+      "aws_cloudwatch_query_definition",
+      "aws_cloudwatch_log_subscription_filter"
+     ],
+     "companion_resources": [
+      "aws_kinesis_firehose_delivery_stream",
+      "aws_athena_workgroup"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_log_metric_filter",
+       "attribute_path": "pattern",
+       "operator": "exists"
+      }
+     ],
+     "pass_rule": "At least one metric filter, saved query or subscription filter exists.",
+     "fail_rule": "Log groups exist with none of these.",
+     "unknown_when": "Log analysis is done in an external platform fed by a firehose not in the stack.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_log_metric_filter --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Athena or Logs Insights queries in repo",
+    "Log shipping configuration"
+   ],
+   "team_questions": [
+    "How do you search logs during an incident?",
+    "Which log patterns trigger action?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS02-BP05": {
+   "assessability": "process",
+   "assessability_rationale": "Trace review is an analysis habit that Terraform cannot reveal.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "How often do you inspect traces for latency or error hotspots?",
+    "Who acts on what they find?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS02-BP06": {
+   "assessability": "partial",
+   "assessability_rationale": "A few AI-assisted observability services can be enabled in config, but adoption is a team choice.",
+   "checks": [
+    {
+     "id": "OPS02-BP06-C1",
+     "intent": "Anomaly or AI-assisted detection is turned on.",
+     "resource_types": [
+      "aws_devopsguru_resource_collection",
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_devopsguru_resource_collection",
+       "attribute_path": "type",
+       "operator": "exists"
+      },
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "threshold_metric_id",
+       "operator": "exists"
+      }
+     ],
+     "pass_rule": "A DevOps Guru collection or an anomaly-detection alarm exists.",
+     "fail_rule": "Neither exists.",
+     "unknown_when": "Third-party AIOps tooling is used.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_devopsguru_resource_collection --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Anomaly alarms use a metric_query with ANOMALY_DETECTION_BAND."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "DevOps Guru resource collections",
+    "Anomaly detection alarms"
+   ],
+   "team_questions": [
+    "Which AI assistants help with triage and what is the review step before acting?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS03-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "A pipeline resource shows one exists; whether all changes flow through it is a process fact.",
+   "checks": [
+    {
+     "id": "OPS03-BP01-C1",
+     "intent": "A managed build and release pipeline is defined.",
+     "resource_types": [
+      "aws_codepipeline",
+      "aws_codebuild_project",
+      "aws_codedeploy_app"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_codepipeline",
+       "attribute_path": "name",
+       "operator": "exists"
+      }
+     ],
+     "pass_rule": "A pipeline or build project is defined for the workload.",
+     "fail_rule": "None is defined.",
+     "unknown_when": "CI/CD runs on GitHub Actions, GitLab or similar outside AWS.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_codepipeline --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Most teams use external CI; absence in Terraform is common and not a fail."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "CI workflow files",
+    "Branch protection settings"
+   ],
+   "team_questions": [
+    "Does every production change go through the pipeline?",
+    "Which changes bypass it?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS03-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Test coverage and validation practice live in code and team habits, not infrastructure config.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What tests gate a merge?",
+    "How is infrastructure change validated before apply?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS03-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Code quality practices such as review and linting are team conventions.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What static analysis and review rules apply?",
+    "How are findings tracked to closure?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS03-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Pipeline resources hint at automation; the absence of manual steps cannot be proved from config.",
+   "checks": [
+    {
+     "id": "OPS03-BP04-C1",
+     "intent": "Deployment stages in a pipeline avoid manual approval for routine changes.",
+     "resource_types": [
+      "aws_codepipeline"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_codepipeline",
+       "attribute_path": "stage.action.category",
+       "operator": "equals",
+       "value": "Approval"
+      }
+     ],
+     "pass_rule": "Approval actions are limited to deliberate gates.",
+     "fail_rule": "Every stage is manual.",
+     "unknown_when": "Pipeline lives outside AWS.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_codepipeline --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "An approval gate in production is often intended."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Pipeline definitions",
+    "Apply workflows"
+   ],
+   "team_questions": [
+    "Which steps still need a person at a keyboard?",
+    "How often does a deploy go wrong due to a manual step?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS03-BP05": {
+   "assessability": "partial",
+   "assessability_rationale": "Patch baselines, windows and auto-upgrade flags are declarative, but patch compliance is runtime state.",
+   "checks": [
+    {
+     "id": "OPS03-BP05-C1",
+     "intent": "Instances have a patch baseline and a maintenance window.",
+     "resource_types": [
+      "aws_ssm_patch_baseline",
+      "aws_ssm_maintenance_window",
+      "aws_ssm_patch_group",
+      "aws_ssm_maintenance_window_task"
+     ],
+     "companion_resources": [
+      "aws_ssm_default_patch_baseline"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_ssm_maintenance_window",
+       "attribute_path": "schedule",
+       "operator": "exists"
+      },
+      {
+       "resource_type": "aws_ssm_patch_baseline",
+       "attribute_path": "approval_rule",
+       "operator": "exists"
+      }
+     ],
+     "pass_rule": "Baseline plus window or task exists when the stack creates EC2 instances.",
+     "fail_rule": "EC2 instances exist and none of these resources do.",
+     "unknown_when": "Patching is handled by immutable AMI rebuilds or Fleet Manager auto-patch outside the stack.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_ssm_patch_baseline --count"
+     },
+     "aws_config_rules": [
+      "EC2_MANAGEDINSTANCE_PATCH_COMPLIANCE_STATUS_CHECK"
+     ],
+     "prowler_checks": [
+      "ssm_managed_compliant_patching"
+     ],
+     "traps": [
+      "Immutable fleets patch by replacing, not by SSM."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "OPS03-BP05-C2",
+     "intent": "Managed databases accept minor version upgrades.",
+     "resource_types": [
+      "aws_db_instance",
+      "aws_rds_cluster_instance",
+      "aws_elasticache_replication_group"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "auto_minor_version_upgrade",
+       "operator": "truthy"
+      }
+     ],
+     "pass_rule": "auto_minor_version_upgrade is true or omitted.",
+     "fail_rule": "Set to false.",
+     "unknown_when": "Value is unresolved.",
+     "default_behavior": "true for RDS and ElastiCache.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_db_instance --where auto_minor_version_upgrade=false --count"
+     },
+     "aws_config_rules": [
+      "RDS_AUTOMATIC_MINOR_VERSION_UPGRADE_ENABLED"
+     ],
+     "prowler_checks": [
+      "rds_instance_minor_version_upgrade_enabled"
+     ],
+     "traps": [
+      "Pinned versions may be deliberate while a test plan runs."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "AMI build pipelines",
+    "Patch group tags on instances"
+   ],
+   "team_questions": [
+    "How fast do critical patches reach production?",
+    "Who owns patch exceptions?"
+   ],
+   "external_mappings": {
+    "prowler": [
+     "ssm_managed_compliant_patching",
+     "rds_instance_minor_version_upgrade_enabled"
+    ],
+    "aws_config": [
+     "EC2_MANAGEDINSTANCE_PATCH_COMPLIANCE_STATUS_CHECK",
+     "RDS_AUTOMATIC_MINOR_VERSION_UPGRADE_ENABLED"
+    ]
+   }
+  },
+  "OPS04-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Rollout mechanisms such as canary or blue/green are declared in config, but whether they are tested and used is not.",
+   "checks": [
+    {
+     "id": "OPS04-BP01-C1",
+     "intent": "Deployments use a staged strategy rather than all at once.",
+     "resource_types": [
+      "aws_codedeploy_deployment_group",
+      "aws_ecs_service",
+      "aws_lambda_alias",
+      "aws_autoscaling_group"
+     ],
+     "companion_resources": [
+      "aws_codedeploy_deployment_config"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_codedeploy_deployment_group",
+       "attribute_path": "deployment_style.deployment_option",
+       "operator": "equals",
+       "value": "WITH_TRAFFIC_CONTROL"
+      },
+      {
+       "resource_type": "aws_lambda_alias",
+       "attribute_path": "routing_config.additional_version_weights",
+       "operator": "exists"
+      },
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "instance_refresh",
+       "operator": "exists"
+      }
+     ],
+     "pass_rule": "A canary, blue/green, rolling or weighted-alias mechanism is configured.",
+     "fail_rule": "Services deploy with an immediate full replacement and no staging.",
+     "unknown_when": "Deploys are driven by an external tool such as Argo or Spinnaker.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_codedeploy_deployment_group --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "ECS rolling update is the default controller and counts as rolling."
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "Deployment controller type",
+    "CodeDeploy configs"
+   ],
+   "team_questions": [
+    "Which deployment strategy does each service use?",
+    "When did you last rehearse the strategy?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS04-BP02": {
+   "assessability": "static",
+   "assessability_rationale": "Rollback triggers are explicit attributes on the deployment resources, so each resource can be judged from config.",
+   "checks": [
+    {
+     "id": "OPS04-BP02-C1",
+     "intent": "ECS services roll back automatically on failed deployments.",
+     "resource_types": [
+      "aws_ecs_service"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_ecs_service",
+       "attribute_path": "deployment_circuit_breaker.enable",
+       "operator": "truthy"
+      },
+      {
+       "resource_type": "aws_ecs_service",
+       "attribute_path": "deployment_circuit_breaker.rollback",
+       "operator": "truthy"
+      }
+     ],
+     "pass_rule": "Circuit breaker enabled with rollback true.",
+     "fail_rule": "Block absent or rollback false on an ECS-controller service.",
+     "unknown_when": "deployment_controller.type is CODE_DEPLOY or EXTERNAL, or values are unresolved.",
+     "default_behavior": "No circuit breaker.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_ecs_service --where 'deployment_circuit_breaker.rollback!=true' --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "CODE_DEPLOY controller uses CodeDeploy rollback instead; judge via C2."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "OPS04-BP02-C2",
+     "intent": "CodeDeploy groups roll back on failure or alarm.",
+     "resource_types": [
+      "aws_codedeploy_deployment_group"
+     ],
+     "companion_resources": [
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_codedeploy_deployment_group",
+       "attribute_path": "auto_rollback_configuration.enabled",
+       "operator": "truthy"
+      },
+      {
+       "resource_type": "aws_codedeploy_deployment_group",
+       "attribute_path": "auto_rollback_configuration.events",
+       "operator": "contains",
+       "value": "DEPLOYMENT_FAILURE"
+      }
+     ],
+     "pass_rule": "Auto rollback enabled with failure or alarm events.",
+     "fail_rule": "Block absent or disabled.",
+     "unknown_when": "Events list unresolved.",
+     "default_behavior": "No automatic rollback.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_codedeploy_deployment_group --where 'auto_rollback_configuration.enabled!=true' --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Rollback on alarm needs alarm_configuration too."
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [
+    "Do you test the rollback path as often as the roll-forward path?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS04-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "How you stage consumption of third-party changes is a practice, not a resource setting.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "How do you test upstream API or library changes before they reach production?",
+    "How do you pin and promote external versions?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS05-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Automation documents can be found in config, but whether runbooks are tested and current cannot.",
+   "checks": [
+    {
+     "id": "OPS05-BP01-C1",
+     "intent": "Operational procedures exist as SSM Automation documents.",
+     "resource_types": [
+      "aws_ssm_document"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_ssm_document",
+       "attribute_path": "document_type",
+       "operator": "equals",
+       "value": "Automation"
+      }
+     ],
+     "pass_rule": "At least one Automation document is defined.",
+     "fail_rule": "None defined for a stack with manual operations.",
+     "unknown_when": "Runbooks live in a wiki.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_ssm_document --where document_type=Automation --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Wiki runbooks are valid; absence is weak evidence."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "runbooks/ directory",
+    "SSM Automation documents"
+   ],
+   "team_questions": [
+    "Where are runbooks and when were they last executed in a drill?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS05-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Incident playbooks are written procedures and exercises.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which incident types have a playbook?",
+    "When was each last rehearsed?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS05-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Support plan tier is an account billing choice outside Terraform.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which AWS support plan do you hold and does it match workload criticality?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS05-BP04": {
+   "assessability": "process",
+   "assessability_rationale": "Readiness reviews are organizational checkpoints.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What checklist must pass before launch?",
+    "Who signs off on operational readiness?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS06-BP01": {
+   "assessability": "static",
+   "assessability_rationale": "Alarm resources carry their notification actions as attributes, so each alarm is judgeable from config.",
+   "checks": [
+    {
+     "id": "OPS06-BP01-C1",
+     "intent": "Each metric alarm notifies something when it fires.",
+     "resource_types": [
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "companion_resources": [
+      "aws_cloudwatch_composite_alarm"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "alarm_actions",
+       "operator": "exists"
+      },
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "actions_enabled",
+       "operator": "not_equals",
+       "value": false
+      }
+     ],
+     "pass_rule": "alarm_actions is non-empty and actions_enabled is not false.",
+     "fail_rule": "alarm_actions empty or actions_enabled false.",
+     "unknown_when": "alarm_actions references an unresolved variable or module output.",
+     "default_behavior": "actions_enabled true; alarm_actions empty.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm --format json"
+     },
+     "aws_config_rules": [
+      "CLOUDWATCH_ALARM_ACTION_CHECK"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "A child alarm of a composite may legitimately have no actions.",
+      "--where 'alarm_actions?' lists alarms that DO set actions; unset ones are the failures, so read alarm_actions per row."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "OPS06-BP01-C2",
+     "intent": "Alarms treat missing data deliberately.",
+     "resource_types": [
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "treat_missing_data",
+       "operator": "in",
+       "value": [
+        "breaching",
+        "notBreaching",
+        "ignore",
+        "missing"
+       ]
+      }
+     ],
+     "pass_rule": "treat_missing_data is explicit.",
+     "fail_rule": "Omitted on alarms for sparse metrics.",
+     "unknown_when": "Metric density unknown.",
+     "default_behavior": "missing.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "--where 'treat_missing_data?' lists alarms that set it; unset ones are the findings, so read the attribute per row."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [
+    "Is every page actionable by the person who gets it?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "CLOUDWATCH_ALARM_ACTION_CHECK"
+    ]
+   }
+  },
+  "OPS06-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Event rules and alarm actions that trigger automation are visible, but whether the remediation works is runtime behavior.",
+   "checks": [
+    {
+     "id": "OPS06-BP02-C1",
+     "intent": "Events or alarms trigger an automated target.",
+     "resource_types": [
+      "aws_cloudwatch_event_rule",
+      "aws_cloudwatch_event_target",
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_event_target",
+       "attribute_path": "arn",
+       "operator": "exists"
+      }
+     ],
+     "pass_rule": "At least one rule target or alarm action invokes automation (Lambda, SSM, Step Functions).",
+     "fail_rule": "Alarms exist and all notify humans only.",
+     "unknown_when": "Targets are unresolved ARNs.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_event_target --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Auto scaling policies attached to alarms count as automated response."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "EventBridge rules",
+    "Alarm action ARNs pointing to SSM or Lambda"
+   ],
+   "team_questions": [
+    "Which alerts are auto-remediated and which still need a human?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS06-BP03": {
+   "assessability": "partial",
+   "assessability_rationale": "Contact plans can be coded with Incident Manager or SNS subscriptions, though who gets paged next is organizational.",
+   "checks": [
+    {
+     "id": "OPS06-BP03-C1",
+     "intent": "An escalation plan or on-call notification target exists.",
+     "resource_types": [
+      "aws_ssmincidents_response_plan",
+      "aws_ssmcontacts_plan",
+      "aws_sns_topic_subscription"
+     ],
+     "companion_resources": [
+      "aws_ssmcontacts_contact"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_sns_topic_subscription",
+       "attribute_path": "endpoint",
+       "operator": "exists"
+      },
+      {
+       "resource_type": "aws_ssmcontacts_plan",
+       "attribute_path": "stage",
+       "operator": "exists"
+      }
+     ],
+     "pass_rule": "A contact plan with stages or a subscribed alert topic exists.",
+     "fail_rule": "Alert topics exist with no subscription.",
+     "unknown_when": "On-call is handled in PagerDuty or Opsgenie outside AWS.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_sns_topic_subscription --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "An SNS subscription to a chat webhook is not escalation."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Pager integration config"
+   ],
+   "team_questions": [
+    "Who is paged first and who after 15 minutes?",
+    "Who can declare a major incident?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS07-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Post-incident analysis is a team ritual.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Is every significant incident reviewed in writing?",
+    "How blameless is the format?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS07-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Tracking and driving improvements is work management, not infrastructure.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "How do review actions get owners and dates?",
+    "What share closes on time?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "OPS07-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Knowledge management is documentation and culture.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Where do operating notes live and who maintains them?",
+    "How does a new engineer find them?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  }
+ }
+}

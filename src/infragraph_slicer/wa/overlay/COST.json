@@ -1,0 +1,1369 @@
+{
+ "pillar": "COST",
+ "lens_version_seen": "Well-Architected Framework (10-04-2026)",
+ "best_practices": {
+  "COST01-BP01": {
+   "assessability": "static",
+   "assessability_rationale": "A budget with alert notifications is a declarative resource, so its presence and thresholds can be read from config.",
+   "checks": [
+    {
+     "id": "COST01-BP01-C1",
+     "intent": "Account has at least one cost budget with a limit and notifications to a real recipient.",
+     "resource_types": [
+      "aws_budgets_budget"
+     ],
+     "companion_resources": [
+      "aws_budgets_budget_action"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_budgets_budget",
+       "attribute_path": "limit_amount",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_budgets_budget",
+       "attribute_path": "notification",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "At least one aws_budgets_budget with a limit_amount and a notification block that has a subscriber email or SNS topic.",
+     "fail_rule": "No aws_budgets_budget in scope, or every budget lacks notification subscribers.",
+     "unknown_when": "Budgets are managed in another stack, the management account, or limit_amount/subscribers come from unresolved variables.",
+     "default_behavior": null,
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_budgets_budget --count --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Budgets are often defined once in the payer/management account, so absence in a workload stack is not a failure.",
+      "A budget with no notification never alerts anyone.",
+      "limit_amount is a string in the provider."
+     ],
+     "severity": "high"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [
+    "Who owns the workload budget and who receives the alerts?",
+    "Is the budget set in the management account instead of this repo?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST01-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Cost goals and targets are management decisions.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Do teams have a numeric cost target?",
+    "Who reviews progress?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST01-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Project lifecycle tracking is a planning practice outside config.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "How do you know when a project's resources should be retired?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST01-BP04": {
+   "assessability": "process",
+   "assessability_rationale": "Following new service releases is a team habit.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "How does the team learn about new cheaper options?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST02-BP01": {
+   "assessability": "static",
+   "assessability_rationale": "Tag presence and keys are readable from resource config and provider default_tags against a team-supplied required-key list.",
+   "checks": [
+    {
+     "id": "COST02-BP01-C1",
+     "intent": "Provider applies default_tags that include the team's cost allocation keys.",
+     "resource_types": [
+      "aws_provider"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "provider.aws",
+       "attribute_path": "default_tags.tags",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Every aws provider block (and alias) sets default_tags.tags containing all required keys.",
+     "fail_rule": "An aws provider block has no default_tags and resources set no tags.",
+     "unknown_when": "Tags come from unresolved variables/locals, or resources set tags through a module the slicer cannot expand.",
+     "default_behavior": null,
+     "scope": "region",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --kind provider --name 'provider.aws*' --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "default_tags are not applied to resources that do not support tags or to ASG-launched instances.",
+      "Tag keys must also be activated as cost allocation tags in Billing, which config cannot show.",
+      "Provider-level and resource-level tags overlap; resource tags win on conflict."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "COST02-BP01-C2",
+     "intent": "Taggable resources that drive cost carry the required tag keys.",
+     "resource_types": [
+      "aws_instance",
+      "aws_db_instance",
+      "aws_s3_bucket",
+      "aws_lambda_function",
+      "aws_ebs_volume",
+      "aws_eks_cluster",
+      "aws_nat_gateway",
+      "aws_lb"
+     ],
+     "companion_resources": [
+      "aws_ec2_tag"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_instance",
+       "attribute_path": "tags",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "tags",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Each cost-driving resource has tags (or tags_all via default_tags) containing every required key.",
+     "fail_rule": "A cost-driving resource has no tags and no provider default_tags cover it.",
+     "unknown_when": "tags is unresolved or required key list was not supplied.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_instance --format json"
+     },
+     "aws_config_rules": [
+      "required-tags"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "tags_all is computed and absent from config; check tags plus default_tags.",
+      "Module wrappers may merge tags invisibly.",
+      "aws_autoscaling_group needs tag blocks with propagate_at_launch.",
+      "The query lists every instance; tags is not filterable for 'unset' (A? lists resources that set it), so read each row's tags."
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [
+    "What are the mandatory cost allocation tag keys?",
+    "Are the keys activated in Billing?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST02-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Mapping spend to business metrics needs billing data and product metrics.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What unit-cost metric do you track?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST02-BP03": {
+   "assessability": "static",
+   "assessability_rationale": "Cost anomaly monitors and subscriptions are Terraform resources whose presence is checkable.",
+   "checks": [
+    {
+     "id": "COST02-BP03-C1",
+     "intent": "A cost anomaly monitor exists with a subscription that notifies someone.",
+     "resource_types": [
+      "aws_ce_anomaly_monitor",
+      "aws_ce_anomaly_subscription"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_ce_anomaly_monitor",
+       "attribute_path": "monitor_type",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_ce_anomaly_subscription",
+       "attribute_path": "subscriber",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "An aws_ce_anomaly_monitor is referenced by an aws_ce_anomaly_subscription with at least one subscriber.",
+     "fail_rule": "Neither resource exists in scope, or the monitor is not referenced by any subscription.",
+     "unknown_when": "Anomaly detection is managed at the org level in another repo.",
+     "default_behavior": null,
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_ce_anomaly_subscription --count --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Subscription needs monitor_arn_list pointing at the monitor.",
+      "Org-wide monitors live in the management account."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "COST02-BP03-C2",
+     "intent": "Budget alerts fire on forecasted spend, not only actual.",
+     "resource_types": [
+      "aws_budgets_budget"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_budgets_budget",
+       "attribute_path": "notification.notification_type",
+       "operator": "equals",
+       "value": "FORECASTED"
+      }
+     ],
+     "pass_rule": "At least one notification has notification_type FORECASTED.",
+     "fail_rule": "Budgets exist but all notifications are ACTUAL.",
+     "unknown_when": "No budget in scope.",
+     "default_behavior": null,
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_budgets_budget --where notification.notification_type=FORECASTED --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [
+    "Who triages cost anomaly alerts and how fast?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST03-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Config shows whether tagging and recording tools exist, but not whether resources are actually tracked through their life.",
+   "checks": [
+    {
+     "id": "COST03-BP01-C1",
+     "intent": "AWS Config recorder is enabled so resource history exists.",
+     "resource_types": [
+      "aws_config_configuration_recorder"
+     ],
+     "companion_resources": [
+      "aws_config_configuration_recorder_status",
+      "aws_config_delivery_channel"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_config_configuration_recorder",
+       "attribute_path": "recording_group.all_supported",
+       "operator": "truthy",
+       "value": true
+      }
+     ],
+     "pass_rule": "Recorder records all supported types.",
+     "fail_rule": "No recorder.",
+     "unknown_when": "Recorder is org-managed.",
+     "default_behavior": null,
+     "scope": "region",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_config_configuration_recorder --count --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [
+      "config_recorder_all_regions_enabled"
+     ],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Recorder and delivery channel exist",
+    "Owner and expiry tags on resources"
+   ],
+   "team_questions": [
+    "How do you find resources nobody owns anymore?",
+    "Is there a decommission step in your release process?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST03-BP02": {
+   "assessability": "static",
+   "assessability_rationale": "Lifecycle and expiry settings on storage, logs and images are config attributes.",
+   "checks": [
+    {
+     "id": "COST03-BP02-C1",
+     "intent": "S3 buckets have lifecycle rules that expire or transition objects and clean up incomplete uploads.",
+     "resource_types": [
+      "aws_s3_bucket"
+     ],
+     "companion_resources": [
+      "aws_s3_bucket_lifecycle_configuration"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_s3_bucket_lifecycle_configuration",
+       "attribute_path": "rule.status",
+       "operator": "equals",
+       "value": "Enabled"
+      }
+     ],
+     "pass_rule": "Each non-exempt bucket is referenced by an aws_s3_bucket_lifecycle_configuration with an Enabled rule (transition, expiration, or noncurrent expiration).",
+     "fail_rule": "Bucket has no lifecycle configuration.",
+     "unknown_when": "Bucket lifecycle is declared in a module or via inline lifecycle_rule (v3 syntax) the slicer cannot resolve.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_s3_bucket_lifecycle_configuration --count --format json"
+     },
+     "aws_config_rules": [
+      "s3-lifecycle-policy-check"
+     ],
+     "prowler_checks": [
+      "s3_bucket_lifecycle_enabled"
+     ],
+     "traps": [
+      "Inline lifecycle_rule on aws_s3_bucket is deprecated in provider v4+.",
+      "Buckets holding permanent records should be exempt.",
+      "Versioned buckets need noncurrent_version_expiration or they grow forever."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "COST03-BP02-C2",
+     "intent": "ECR repositories prune old images.",
+     "resource_types": [
+      "aws_ecr_repository"
+     ],
+     "companion_resources": [
+      "aws_ecr_lifecycle_policy"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_ecr_lifecycle_policy",
+       "attribute_path": "policy",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Each aws_ecr_repository has a matching aws_ecr_lifecycle_policy.",
+     "fail_rule": "Repository without lifecycle policy.",
+     "unknown_when": "Policy JSON is unresolved.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_ecr_lifecycle_policy --count --format json"
+     },
+     "aws_config_rules": [
+      "ecr-private-lifecycle-policy-configured"
+     ],
+     "prowler_checks": [
+      "ecr_repositories_lifecycle_policy_enabled"
+     ],
+     "traps": [],
+     "severity": "low"
+    },
+    {
+     "id": "COST03-BP02-C3",
+     "intent": "EBS snapshots are managed by a lifecycle policy, not kept by hand.",
+     "resource_types": [
+      "aws_dlm_lifecycle_policy"
+     ],
+     "companion_resources": [
+      "aws_backup_plan"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_dlm_lifecycle_policy",
+       "attribute_path": "state",
+       "operator": "equals",
+       "value": "ENABLED"
+      }
+     ],
+     "pass_rule": "A DLM policy with state ENABLED exists where EBS volumes exist.",
+     "fail_rule": "EBS volumes exist with no DLM or Backup plan.",
+     "unknown_when": "Backups are handled by AWS Backup in another stack.",
+     "default_behavior": "state defaults to ENABLED.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_dlm_lifecycle_policy --count --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which buckets must keep data forever and why?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST03-BP03": {
+   "assessability": "static",
+   "assessability_rationale": "Retention is expressed as attribute values (log retention days, expiry, TTL, backup delete_after).",
+   "checks": [
+    {
+     "id": "COST03-BP03-C1",
+     "intent": "CloudWatch log groups have a finite retention period.",
+     "resource_types": [
+      "aws_cloudwatch_log_group"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_log_group",
+       "attribute_path": "retention_in_days",
+       "operator": "gte",
+       "value": 1
+      }
+     ],
+     "pass_rule": "retention_in_days is set to a finite value.",
+     "fail_rule": "retention_in_days is omitted or 0, meaning never expire.",
+     "unknown_when": "retention_in_days is an unresolved variable.",
+     "default_behavior": "Omitted means logs are kept indefinitely.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_log_group --format json"
+     },
+     "aws_config_rules": [
+      "cw-loggroup-retention-period-check"
+     ],
+     "prowler_checks": [
+      "cloudwatch_log_group_retention_policy_specific_days_enabled"
+     ],
+     "traps": [
+      "Lambda and other services auto-create log groups outside Terraform with no retention.",
+      "Compliance may require a minimum, not only a maximum.",
+      "Query returns all log groups: omitted retention_in_days must be counted as failing, and --where cannot select unset attributes (A? selects the ones that set it)."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "COST03-BP03-C2",
+     "intent": "Backup plans delete recovery points after a set time.",
+     "resource_types": [
+      "aws_backup_plan"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_backup_plan",
+       "attribute_path": "rule.lifecycle.delete_after",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Every rule has lifecycle.delete_after.",
+     "fail_rule": "Rule has no delete_after, so points are kept forever.",
+     "unknown_when": "Plan is defined in a shared module or vault outside scope.",
+     "default_behavior": "No lifecycle means retained indefinitely.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    },
+    {
+     "id": "COST03-BP03-C3",
+     "intent": "DynamoDB tables with transient data expire items via TTL.",
+     "resource_types": [
+      "aws_dynamodb_table"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_dynamodb_table",
+       "attribute_path": "ttl.enabled",
+       "operator": "truthy",
+       "value": true
+      }
+     ],
+     "pass_rule": "ttl block enabled where table holds session/event/cache data.",
+     "fail_rule": "Table of transient data has no TTL.",
+     "unknown_when": "Whether data is transient is not knowable from config.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_dynamodb_table --where ttl.enabled!=true --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "TTL suits only some tables; this check needs human scoping to avoid false failures."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [
+    "What is the approved retention period per data class?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST04-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Network cost definition is a planning exercise.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Do you know your top data transfer cost drivers?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST04-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Transfer modeling is analysis work on traffic data.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Is there a model of expected transfer costs per feature?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST04-BP03": {
+   "assessability": "static",
+   "assessability_rationale": "Gateway endpoints, NAT placement and CDN fronting are visible in the network config.",
+   "checks": [
+    {
+     "id": "COST04-BP03-C1",
+     "intent": "VPCs with NAT gateways also have S3 and DynamoDB gateway endpoints so that traffic skips NAT charges.",
+     "resource_types": [
+      "aws_nat_gateway",
+      "aws_vpc_endpoint"
+     ],
+     "companion_resources": [
+      "aws_vpc_endpoint_route_table_association"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_vpc_endpoint",
+       "attribute_path": "vpc_endpoint_type",
+       "operator": "equals",
+       "value": "Gateway"
+      }
+     ],
+     "pass_rule": "Each VPC that has an aws_nat_gateway also has Gateway endpoints for s3 (and dynamodb if used) attached to private route tables.",
+     "fail_rule": "A VPC has a NAT gateway and no S3 gateway endpoint.",
+     "unknown_when": "VPC is created in an unresolved module or endpoints are in a shared network stack.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_vpc_endpoint --where vpc_endpoint_type=Gateway --format json"
+     },
+     "aws_config_rules": [
+      "service-vpc-endpoint-enabled"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "The endpoint must be associated with the route tables the private subnets use.",
+      "service_name is region-templated, usually via data.aws_region."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "COST04-BP03-C2",
+     "intent": "NAT gateways are not duplicated per AZ in non-production.",
+     "resource_types": [
+      "aws_nat_gateway"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_nat_gateway",
+       "attribute_path": "subnet_id",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Non-prod environments use a single NAT gateway.",
+     "fail_rule": "Non-prod has one NAT gateway per AZ.",
+     "unknown_when": "Environment is not distinguishable from config.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_nat_gateway --count --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Multi-AZ NAT is correct for production availability; this is cost-vs-reliability."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which traffic crosses AZ or Region boundaries most?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST05-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Cost requirements come from the business.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What is the acceptable cost per unit?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST05-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Component analysis is a review activity.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Have you listed cost per component?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST05-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "TCO analysis is financial and organizational.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Is operational labour included in cost comparisons?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST05-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Licensing model shows in a few attributes (license_model, license manager), but fit is a commercial judgment.",
+   "checks": [
+    {
+     "id": "COST05-BP04-C1",
+     "intent": "Database engines use open or license-included editions unless a BYOL need is documented.",
+     "resource_types": [
+      "aws_db_instance"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "engine",
+       "operator": "in",
+       "value": [
+        "oracle-ee",
+        "oracle-se2",
+        "sqlserver-ee",
+        "sqlserver-se"
+       ]
+      }
+     ],
+     "pass_rule": "No commercial engine, or a documented reason.",
+     "fail_rule": "Commercial engine with no recorded justification.",
+     "unknown_when": "Engine is unresolved.",
+     "default_behavior": "license_model defaults to the engine's standard model.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_db_instance --where engine~oracle* --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Presence of a commercial engine is evidence only; the business may require it."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "engine and license_model attributes",
+    "aws_licensemanager_license_configuration"
+   ],
+   "team_questions": [
+    "What third-party licenses do you pay for and what open alternatives were evaluated?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST05-BP05": {
+   "assessability": "process",
+   "assessability_rationale": "Prioritizing by business value is a management practice.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which components justify extra spend?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST05-BP06": {
+   "assessability": "process",
+   "assessability_rationale": "Continuous cost analysis is a recurring review.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "How often do you re-evaluate service choices?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST06-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Cost modeling is analysis done before building.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Is there a cost model for the workload?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST06-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Instance family and size are visible, but whether they were chosen from usage data is not.",
+   "checks": [
+    {
+     "id": "COST06-BP02-C1",
+     "intent": "Compute uses current-generation, cost-efficient families (for example Graviton).",
+     "resource_types": [
+      "aws_instance",
+      "aws_launch_template",
+      "aws_db_instance"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_instance",
+       "attribute_path": "instance_type",
+       "operator": "matches",
+       "value": "^[a-z]+[6-9]g"
+      }
+     ],
+     "pass_rule": "Instance types are current generation.",
+     "fail_rule": "Previous-generation types (m4, c4, t2) in use.",
+     "unknown_when": "instance_type unresolved.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_instance --where instance_type~t2.* --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Graviton needs arm64 images; type alone does not prove fit."
+     ],
+     "severity": "low"
+    },
+    {
+     "id": "COST06-BP02-C2",
+     "intent": "EBS volumes use gp3 rather than gp2/io1 without need.",
+     "resource_types": [
+      "aws_ebs_volume"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_ebs_volume",
+       "attribute_path": "type",
+       "operator": "not_equals",
+       "value": "gp2"
+      }
+     ],
+     "pass_rule": "type is gp3 or a justified class.",
+     "fail_rule": "type is gp2.",
+     "unknown_when": "type unresolved.",
+     "default_behavior": "Omitted type falls back to the provider default (historically gp2); verify against the pinned provider version.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_ebs_volume --where type=gp2 --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "instance_type and volume type values",
+    "Compute Optimizer recommendation reports"
+   ],
+   "team_questions": [
+    "What utilisation data drove current sizes?",
+    "When was rightsizing last reviewed?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST06-BP03": {
+   "assessability": "static",
+   "assessability_rationale": "Autoscaling targets and policies are explicit resources tied to metrics.",
+   "checks": [
+    {
+     "id": "COST06-BP03-C1",
+     "intent": "Scalable compute and data services have an autoscaling policy.",
+     "resource_types": [
+      "aws_autoscaling_group",
+      "aws_appautoscaling_target",
+      "aws_appautoscaling_policy"
+     ],
+     "companion_resources": [
+      "aws_autoscaling_policy",
+      "aws_autoscaling_schedule",
+      "aws_appautoscaling_scheduled_action"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "min_size",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_appautoscaling_policy",
+       "attribute_path": "policy_type",
+       "operator": "in",
+       "value": [
+        "TargetTrackingScaling",
+        "StepScaling",
+        "PredictiveScaling"
+       ]
+      }
+     ],
+     "pass_rule": "Each ASG, ECS service, or DynamoDB table with provisioned capacity has an autoscaling policy or target tracking.",
+     "fail_rule": "ASG with fixed min=max and no policy, or provisioned-capacity DynamoDB without appautoscaling.",
+     "unknown_when": "Scaling is managed by a platform (EKS Karpenter, Cluster Autoscaler) outside Terraform.",
+     "default_behavior": "aws_appautoscaling_policy policy_type defaults to StepScaling when omitted, which still counts as a policy",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_appautoscaling_policy --count --format json"
+     },
+     "aws_config_rules": [
+      "dynamodb-autoscaling-enabled"
+     ],
+     "prowler_checks": [
+      "dynamodb_table_autoscaling_enabled"
+     ],
+     "traps": [
+      "ECS service desired_count needs lifecycle ignore_changes to coexist with autoscaling.",
+      "Karpenter NodePools are Kubernetes manifests, not aws provider resources."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "COST06-BP03-C2",
+     "intent": "S3 data with unknown access patterns uses Intelligent-Tiering.",
+     "resource_types": [
+      "aws_s3_bucket"
+     ],
+     "companion_resources": [
+      "aws_s3_bucket_lifecycle_configuration"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_s3_bucket_intelligent_tiering_configuration",
+       "attribute_path": "status",
+       "operator": "equals",
+       "value": "Enabled"
+      }
+     ],
+     "pass_rule": "Applicable buckets use INTELLIGENT_TIERING transition or a tiering config.",
+     "fail_rule": "Large, variable-access bucket with only STANDARD.",
+     "unknown_when": "Access pattern unknown.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which workloads scale on metrics versus a fixed size by design?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST06-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Shared infrastructure patterns show up in structure (shared clusters, multi-tenant), but intent does not.",
+   "checks": [],
+   "evidence_hints": [
+    "Number of separate ALBs, clusters, NAT gateways per environment",
+    "Shared services module use"
+   ],
+   "team_questions": [
+    "Which components could be shared across teams or services?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST07-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Spot use is visible in config, but commitment purchases (Savings Plans, RIs) live in billing, not Terraform.",
+   "checks": [
+    {
+     "id": "COST07-BP01-C1",
+     "intent": "Fault-tolerant compute uses Spot or mixed instance policies.",
+     "resource_types": [
+      "aws_launch_template",
+      "aws_autoscaling_group",
+      "aws_ecs_capacity_provider"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_launch_template",
+       "attribute_path": "instance_market_options.market_type",
+       "operator": "equals",
+       "value": "spot"
+      },
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "mixed_instances_policy",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Evidence of Spot or mixed instances for stateless tiers.",
+     "fail_rule": "All on-demand with no recorded reason.",
+     "unknown_when": "Workload tolerance for interruption unknown.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_launch_template --where instance_market_options.market_type=spot --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Spot/mixed instance policies",
+    "Savings Plan or RI purchase records outside IaC"
+   ],
+   "team_questions": [
+    "What share of steady usage is covered by commitments?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST07-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Region is a provider setting, but cost fit against residency and latency needs is not decidable.",
+   "checks": [
+    {
+     "id": "COST07-BP02-C1",
+     "intent": "Region choice is explicit and recorded.",
+     "resource_types": [
+      "aws_provider"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "provider.aws",
+       "attribute_path": "region",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Region set on provider.",
+     "fail_rule": "Region unresolved from env only.",
+     "unknown_when": "Region comes from environment or variable.",
+     "default_behavior": null,
+     "scope": "region",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "provider region values",
+    "Multi-region replication resources"
+   ],
+   "team_questions": [
+    "Are regions chosen for price, latency, or compliance?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST07-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Vendor terms are contractual.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Do marketplace and third-party contracts have exit or usage-based terms?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST08-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Demand analysis uses runtime metrics and business forecasts.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Do you know your peak and trough demand?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST08-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Queues and throttles exist as resources, but sizing against demand is not decidable.",
+   "checks": [
+    {
+     "id": "COST08-BP02-C1",
+     "intent": "Front doors and async paths have throttling or a queue buffer.",
+     "resource_types": [
+      "aws_api_gateway_method_settings",
+      "aws_apigatewayv2_stage",
+      "aws_sqs_queue",
+      "aws_api_gateway_usage_plan"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_api_gateway_method_settings",
+       "attribute_path": "settings.throttling_rate_limit",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_apigatewayv2_stage",
+       "attribute_path": "default_route_settings.throttling_rate_limit",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Throttle limits are set or an SQS queue buffers the work.",
+     "fail_rule": "Public API stage with no throttling settings.",
+     "unknown_when": "Throttling handled by WAF or a gateway outside Terraform.",
+     "default_behavior": "API Gateway applies account-level default limits.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_apigatewayv2_stage --count --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Throttling attributes",
+    "SQS/event buffer resources"
+   ],
+   "team_questions": [
+    "What happens to cost when a client floods the API?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST08-BP03": {
+   "assessability": "static",
+   "assessability_rationale": "Dynamic scaling and schedules are declared resources; their presence is checkable.",
+   "checks": [
+    {
+     "id": "COST08-BP03-C1",
+     "intent": "Capacity scales with demand through scaling policies or schedules, with sane bounds.",
+     "resource_types": [
+      "aws_autoscaling_group",
+      "aws_autoscaling_schedule",
+      "aws_appautoscaling_target",
+      "aws_lambda_function"
+     ],
+     "companion_resources": [
+      "aws_autoscaling_policy",
+      "aws_appautoscaling_policy",
+      "aws_appautoscaling_scheduled_action"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "min_size",
+       "operator": "lte",
+       "value": 1
+      },
+      {
+       "resource_type": "aws_appautoscaling_target",
+       "attribute_path": "max_capacity",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Each ASG or app-autoscaling target has min_capacity below max_capacity and at least one policy or schedule.",
+     "fail_rule": "min equals max with no policy or schedule.",
+     "unknown_when": "Scaling is delegated to an unmanaged controller.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_autoscaling_group --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "desired_capacity is drift-prone with autoscaling.",
+      "Serverless (Lambda, Fargate) counts as dynamic but has no scaling resource.",
+      "--where compares an attribute with a literal, so min_size=max_size cannot be expressed; read min_size and max_size from each row."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "COST08-BP03-C2",
+     "intent": "Non-production compute is scheduled off outside working hours.",
+     "resource_types": [
+      "aws_autoscaling_schedule",
+      "aws_scheduler_schedule"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_schedule",
+       "attribute_path": "desired_capacity",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Non-prod ASGs have a scheduled scale-down.",
+     "fail_rule": "Non-prod runs 24x7 with no schedule.",
+     "unknown_when": "Environment class unknown.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_autoscaling_schedule --count --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which environments can be shut down overnight?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST09-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "A review process is organizational.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Is there a scheduled cost review with an owner?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST09-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Continuous optimization is an ongoing practice.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What cost improvements shipped last quarter?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST10-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Infrastructure as code and schedulers are evidence of automation, but operations coverage is broader.",
+   "checks": [
+    {
+     "id": "COST10-BP01-C1",
+     "intent": "Routine operations (scaling schedules, patching, snapshot cleanup) are automated.",
+     "resource_types": [
+      "aws_autoscaling_schedule",
+      "aws_ssm_maintenance_window",
+      "aws_dlm_lifecycle_policy",
+      "aws_scheduler_schedule"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_ssm_maintenance_window",
+       "attribute_path": "schedule",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Some scheduled automation resources exist.",
+     "fail_rule": "None exist.",
+     "unknown_when": "Automation lives in CI or another tool.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_scheduler_schedule --count --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Scheduled automation resources",
+    "CI pipelines running cleanup"
+   ],
+   "team_questions": [
+    "Which manual cost tasks recur monthly?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "COST10-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Using generative AI for efficiency is a practice choice.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Where is AI used to cut operational effort?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  }
+ }
+}

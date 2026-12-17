@@ -219,18 +219,20 @@ def safe_text(text: str) -> str:
     """Free text that may quote a source or connection URL: every URL-looking or scp-looking token is replaced by its
     allowlisted `display()`, or `<source withheld>` when it does not parse. Other tokens pass untouched.
 
-    A password may hold whitespace, quotes or brackets, which cut a URL into tokens. So once a URL token is seen, an
-    '@' anywhere later in the text withholds everything from that token on."""
+    A password may hold whitespace, quotes or brackets, which cut a URL into tokens. So once a token holding ':' is
+    seen, an '@' anywhere later in the text withholds everything from that token on."""
     if "://" not in text and "@" not in text:
         return text
     out = []
     pieces = _TOKEN_SPLIT.split(text)
     for i, token in enumerate(pieces):
-        if token and ("://" in token or ("@" in token and ":" in token)) and not _TOKEN_SPLIT.fullmatch(token):
-            if "://" in token and "@" in "".join(pieces[i + 1 :]):
+        if token and not _TOKEN_SPLIT.fullmatch(token):
+            # a login may start in any token holding ':' (scheme or scp form) and end at a later '@'
+            if ":" in token and "@" in "".join(pieces[i + 1 :]):
                 out.append(WITHHELD)
                 break
-            token = display_of(token)
+            if "://" in token or ("@" in token and ":" in token):
+                token = display_of(token)
         out.append(token)
     return "".join(out)
 

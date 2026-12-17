@@ -239,3 +239,12 @@ def test_other_logins_stay_outside_the_grammar(raw: str) -> None:
     assert C not in tg_source.display_of(raw)
     if C not in raw:
         assert tg_source.safe_source(raw) is None
+
+
+def test_safe_text_withholds_an_scp_login_cut_by_its_password():
+    from infragraph_slicer.tg_source import safe_text
+
+    for text in ['user:pa ssCANARY@host:org/repo.git', 'see user:p"aCANARY@host:org/x', 'x u:p(CANARY@h:o/r']:
+        out = safe_text(text)
+        assert "CANARY" not in out and ":p" not in out, out  # neither the tail nor the password prefix
+    assert safe_text("plain text, no logins") == "plain text, no logins"

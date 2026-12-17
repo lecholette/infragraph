@@ -1,0 +1,3173 @@
+{
+  "pillar": "SEC",
+  "lens_version_seen": "Well-Architected Framework (10-04-2026)",
+  "best_practices": {
+    "SEC01-BP01": {
+      "assessability": "partial",
+      "assessability_rationale": "Terraform can show whether accounts live in an organization with OUs, but whether workloads are actually split by account is a design call.",
+      "checks": [
+        {
+          "id": "SEC01-BP01-C1",
+          "intent": "Accounts are managed through an AWS Organization with OUs rather than standalone.",
+          "resource_types": [
+            "aws_organizations_organization",
+            "aws_organizations_organizational_unit",
+            "aws_organizations_account"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_organizations_organization",
+              "attribute_path": "feature_set",
+              "operator": "equals",
+              "value": "ALL"
+            },
+            {
+              "resource_type": "aws_organizations_account",
+              "attribute_path": "parent_id",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "Organization with feature_set ALL and member accounts placed under OUs.",
+          "fail_rule": "No organization resources while multiple environments are declared.",
+          "unknown_when": "Organization is managed in another repo or by data source only.",
+          "default_behavior": "feature_set defaults to ALL",
+          "scope": "org",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "ACCOUNT_PART_OF_ORGANIZATIONS"
+          ],
+          "prowler_checks": [],
+          "traps": [
+            "Org is usually defined in a separate management-account repo; absence here is not a failure."
+          ],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "aws_organizations_* resources",
+        "distinct provider alias/assume_role per environment",
+        "account IDs in terragrunt env config"
+      ],
+      "team_questions": [
+        "Are prod, dev and test in separate accounts?",
+        "Which workloads share an account today and why?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "organizations_account_part_of_organizations"
+        ],
+        "aws_config": [
+          "ACCOUNT_PART_OF_ORGANIZATIONS"
+        ]
+      }
+    },
+    "SEC01-BP02": {
+      "assessability": "process",
+      "assessability_rationale": "Control objectives come from compliance and risk analysis conducted by people, not from resource settings.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "Which compliance or threat-driven control objectives do you track?",
+        "How do you validate that controls meet each objective?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "iam_root_hardware_mfa_enabled",
+          "iam_root_mfa_enabled",
+          "iam_no_root_access_key"
+        ],
+        "aws_config": []
+      }
+    },
+    "SEC01-BP03": {
+      "assessability": "process",
+      "assessability_rationale": "Staying current with threat intelligence is an organizational habit with no infrastructure signal.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "Which advisory feeds does the team follow and who triages them?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC01-BP04": {
+      "assessability": "process",
+      "assessability_rationale": "Choosing managed services to shrink security scope is an architecture decision spread across the whole estate.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "Where do you run self-managed components that a managed service could replace?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC01-BP05": {
+      "assessability": "partial",
+      "assessability_rationale": "Org-wide guardrails such as SCPs and security standards can be declared in Terraform, but whether they cover the right controls needs judgment.",
+      "checks": [
+        {
+          "id": "SEC01-BP05-C1",
+          "intent": "Preventive guardrails (SCPs) and security standards are deployed as code.",
+          "resource_types": [
+            "aws_organizations_policy",
+            "aws_organizations_policy_attachment",
+            "aws_securityhub_standards_subscription",
+            "aws_config_conformance_pack",
+            "aws_config_organization_conformance_pack"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_organizations_policy",
+              "attribute_path": "type",
+              "operator": "equals",
+              "value": "SERVICE_CONTROL_POLICY"
+            }
+          ],
+          "pass_rule": "At least one SCP attached and a standards subscription or conformance pack exists.",
+          "fail_rule": "Organization resources present but no SCP or standards subscription.",
+          "unknown_when": "Guardrails are deployed from a separate baseline repo.",
+          "default_behavior": null,
+          "scope": "org",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_organizations_policy --count"
+          },
+          "aws_config_rules": [
+            "SECURITYHUB_ENABLED"
+          ],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "SCP content",
+        "securityhub standards enabled",
+        "IaC pipeline for account baselines"
+      ],
+      "team_questions": [
+        "How are baseline controls rolled out to new accounts?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": [
+          "SECURITYHUB_ENABLED"
+        ]
+      }
+    },
+    "SEC01-BP06": {
+      "assessability": "process",
+      "assessability_rationale": "Threat modeling is a documented workshop activity.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "When was the last threat model done and what did it change?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "ec2_instance_managed_by_ssm",
+          "ecr_repositories_scan_images_on_push_enabled",
+          "ecr_repositories_scan_vulnerabilities_in_latest_image"
+        ],
+        "aws_config": []
+      }
+    },
+    "SEC01-BP07": {
+      "assessability": "process",
+      "assessability_rationale": "Reviewing new security services is a periodic team activity.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "How often do you review newly released security features?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "wellarchitected_workload_no_high_or_medium_risks"
+        ],
+        "aws_config": []
+      }
+    },
+    "SEC02-BP01": {
+      "assessability": "partial",
+      "assessability_rationale": "IAM users, password policy and MFA enforcement show up in config, though the identity inventory itself is a people process.",
+      "checks": [
+        {
+          "id": "SEC02-BP01-C1",
+          "intent": "Human console users are avoided or protected by a strong password policy.",
+          "resource_types": [
+            "aws_iam_account_password_policy",
+            "aws_iam_user",
+            "aws_iam_user_login_profile"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_iam_account_password_policy",
+              "attribute_path": "minimum_password_length",
+              "operator": "gte",
+              "value": 14
+            },
+            {
+              "resource_type": "aws_iam_account_password_policy",
+              "attribute_path": "password_reuse_prevention",
+              "operator": "gte",
+              "value": 24
+            }
+          ],
+          "pass_rule": "No IAM login profiles, or a password policy with length >=14 and reuse prevention >=24.",
+          "fail_rule": "aws_iam_user_login_profile exists with a weak or missing password policy.",
+          "unknown_when": "Policy or users are managed outside this stack.",
+          "default_behavior": null,
+          "scope": "account",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_iam_user_login_profile --count"
+          },
+          "aws_config_rules": [
+            "IAM_PASSWORD_POLICY",
+            "IAM_USER_MFA_ENABLED"
+          ],
+          "prowler_checks": [
+            "iam_password_policy_minimum_length_14"
+          ],
+          "traps": [
+            "Password policy is account-wide; flag only once per account."
+          ],
+          "severity": "medium"
+        }
+      ],
+      "evidence_hints": [
+        "aws_iam_user and login_profile counts",
+        "SSO/Identity Center resources"
+      ],
+      "team_questions": [
+        "Who can sign in to the console and through which identity source?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "iam_password_policy_lowercase",
+          "iam_password_policy_minimum_length_14",
+          "iam_password_policy_number",
+          "iam_password_policy_reuse_24",
+          "iam_password_policy_symbol",
+          "iam_password_policy_uppercase",
+          "directoryservice_radius_server_security_protocol",
+          "directoryservice_supported_mfa_radius_enabled",
+          "iam_user_hardware_mfa_enabled",
+          "iam_user_mfa_enabled_console_access",
+          "iam_user_two_active_access_key",
+          "iam_user_no_setup_initial_access_key",
+          "opensearch_service_domains_use_cognito_authentication_for_kibana",
+          "sagemaker_notebook_instance_root_access_disabled",
+          "iam_avoid_root_usage"
+        ],
+        "aws_config": [
+          "IAM_PASSWORD_POLICY",
+          "IAM_USER_MFA_ENABLED",
+          "MFA_ENABLED_FOR_IAM_CONSOLE_ACCESS",
+          "IAM_USER_UNUSED_CREDENTIALS_CHECK"
+        ]
+      }
+    },
+    "SEC02-BP02": {
+      "assessability": "partial",
+      "assessability_rationale": "Long-lived access keys are visible in config, but running workloads may still hold static credentials we can't see.",
+      "checks": [
+        {
+          "id": "SEC02-BP02-C1",
+          "intent": "No long-lived IAM access keys are created.",
+          "resource_types": [
+            "aws_iam_access_key"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_iam_access_key",
+              "attribute_path": "status",
+              "operator": "not_equals",
+              "value": "Inactive"
+            }
+          ],
+          "pass_rule": "No aws_iam_access_key resources.",
+          "fail_rule": "An active aws_iam_access_key exists.",
+          "unknown_when": "Keys created by scripts outside Terraform.",
+          "default_behavior": "status defaults to Active",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "CLI004"
+            ],
+            "query": "infragraph-slicer query --db g.db --type aws_iam_access_key --count"
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [
+            "Key secret ends up in Terraform state."
+          ],
+          "severity": "medium"
+        },
+        {
+          "id": "SEC02-BP02-C2",
+          "intent": "Compute roles are used instead of user keys.",
+          "resource_types": [
+            "aws_instance",
+            "aws_launch_template",
+            "aws_ecs_task_definition",
+            "aws_lambda_function"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_instance",
+              "attribute_path": "iam_instance_profile",
+              "operator": "exists",
+              "value": null
+            },
+            {
+              "resource_type": "aws_ecs_task_definition",
+              "attribute_path": "task_role_arn",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "Compute carries a role.",
+          "fail_rule": "Compute without a role and credentials injected in environment.",
+          "unknown_when": "Role comes from a module input.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "EC2_INSTANCE_PROFILE_ATTACHED"
+          ],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "aws_iam_access_key presence",
+        "OIDC providers for CI",
+        "instance profiles"
+      ],
+      "team_questions": [
+        "Do any workloads or CI jobs still use static keys?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "iam_rotate_access_key_90_days"
+        ],
+        "aws_config": [
+          "EC2_INSTANCE_PROFILE_ATTACHED",
+          "ACCESS_KEYS_ROTATED"
+        ]
+      }
+    },
+    "SEC02-BP03": {
+      "assessability": "partial",
+      "assessability_rationale": "Plain-text secrets in config are a decidable fail, but absence of them doesn't prove secrets are handled well at runtime.",
+      "checks": [
+        {
+          "id": "SEC02-BP03-C1",
+          "intent": "Secrets are not embedded as literals in compute configuration.",
+          "resource_types": [
+            "aws_lambda_function",
+            "aws_ecs_task_definition",
+            "aws_instance",
+            "aws_launch_template",
+            "aws_db_instance"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_lambda_function",
+              "attribute_path": "environment.variables",
+              "operator": "matches",
+              "value": "(?i)(password|secret|token|api_?key)"
+            },
+            {
+              "resource_type": "aws_instance",
+              "attribute_path": "user_data",
+              "operator": "matches",
+              "value": "(?i)(password|secret|AKIA)"
+            }
+          ],
+          "pass_rule": "No secret-like literals; values reference Secrets Manager or SSM.",
+          "fail_rule": "Secret-named keys carry literal values or user_data embeds credentials.",
+          "unknown_when": "Values arrive through unresolved variables.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_lambda_function --where 'environment.variables?' --count"
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [
+            "awslambda_function_no_secrets_in_variables",
+            "ec2_instance_secrets_user_data",
+            "ecs_task_definitions_no_environment_secrets"
+          ],
+          "traps": [
+            "Key names alone are a heuristic; only literals count.",
+            "aws_db_instance.password literal ends up in state; prefer manage_master_user_password."
+          ],
+          "severity": "high"
+        },
+        {
+          "id": "SEC02-BP03-C2",
+          "intent": "RDS master credentials are managed by the service.",
+          "resource_types": [
+            "aws_db_instance",
+            "aws_rds_cluster"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_db_instance",
+              "attribute_path": "manage_master_user_password",
+              "operator": "truthy",
+              "value": null
+            }
+          ],
+          "pass_rule": "manage_master_user_password true or password sourced from a secret reference.",
+          "fail_rule": "Literal password attribute.",
+          "unknown_when": "password is unresolved.",
+          "default_behavior": "false",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "medium"
+        }
+      ],
+      "evidence_hints": [
+        "secret literals in env/user_data",
+        "aws_secretsmanager_secret usage",
+        "ssm parameter type SecureString"
+      ],
+      "team_questions": [
+        "Where do application secrets live and who can read them?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "autoscaling_find_secrets_ec2_launch_configuration",
+          "awslambda_function_no_secrets_in_code",
+          "awslambda_function_no_secrets_in_variables",
+          "cloudformation_stack_outputs_find_secrets",
+          "ec2_instance_secrets_user_data",
+          "ec2_launch_template_no_secrets",
+          "ecs_task_definitions_no_environment_secrets",
+          "ssm_document_secrets"
+        ],
+        "aws_config": []
+      }
+    },
+    "SEC02-BP04": {
+      "assessability": "partial",
+      "assessability_rationale": "Identity Center or SAML providers can be seen in Terraform, but whether everything actually federates is organizational.",
+      "checks": [
+        {
+          "id": "SEC02-BP04-C1",
+          "intent": "Workforce access is federated via Identity Center or a SAML/OIDC provider, not IAM users.",
+          "resource_types": [
+            "aws_ssoadmin_permission_set",
+            "aws_iam_saml_provider",
+            "aws_iam_openid_connect_provider",
+            "aws_iam_user"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_iam_user",
+              "attribute_path": "name",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "Federation resources exist and no IAM users are declared.",
+          "fail_rule": "IAM users are declared with no federation resources.",
+          "unknown_when": "IdP configured in the console only.",
+          "default_behavior": null,
+          "scope": "account",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "aws_ssoadmin_* resources",
+        "IAM user count"
+      ],
+      "team_questions": [
+        "Which IdP is the source of truth for workforce and for machines?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "iam_role_cross_service_confused_deputy_prevention"
+        ],
+        "aws_config": []
+      }
+    },
+    "SEC02-BP05": {
+      "assessability": "partial",
+      "assessability_rationale": "Rotation settings are in config, but whether credentials are audited and rotated on a real cadence also depends on operations.",
+      "checks": [
+        {
+          "id": "SEC02-BP05-C1",
+          "intent": "Secrets Manager secrets have rotation configured.",
+          "resource_types": [
+            "aws_secretsmanager_secret"
+          ],
+          "companion_resources": [
+            "aws_secretsmanager_secret_rotation"
+          ],
+          "conditions": [
+            {
+              "resource_type": "aws_secretsmanager_secret_rotation",
+              "attribute_path": "rotation_rules.automatically_after_days",
+              "operator": "lte",
+              "value": 90
+            }
+          ],
+          "pass_rule": "A rotation resource exists for the secret with interval <=90 days.",
+          "fail_rule": "Secret has no aws_secretsmanager_secret_rotation.",
+          "unknown_when": "Rotation set by an external process or managed secret.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_secretsmanager_secret_rotation --count"
+          },
+          "aws_config_rules": [
+            "SECRETSMANAGER_ROTATION_ENABLED_CHECK",
+            "SECRETSMANAGER_SCHEDULED_ROTATION_SUCCESS_CHECK"
+          ],
+          "prowler_checks": [
+            "secretsmanager_automatic_rotation_enabled"
+          ],
+          "traps": [
+            "Rotation is a separate resource tied by secret_id."
+          ],
+          "severity": "medium"
+        }
+      ],
+      "evidence_hints": [
+        "rotation resources",
+        "rotation lambda code"
+      ],
+      "team_questions": [
+        "How often are credentials reviewed and removed when unused?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "iam_rotate_access_key_90_days",
+          "kms_cmk_rotation_enabled",
+          "secretsmanager_automatic_rotation_enabled"
+        ],
+        "aws_config": [
+          "ACCESS_KEYS_ROTATED",
+          "SECRETSMANAGER_ROTATION_ENABLED_CHECK",
+          "SECRETSMANAGER_SECRET_PERIODIC_ROTATION",
+          "IAM_USER_UNUSED_CREDENTIALS_CHECK"
+        ]
+      }
+    },
+    "SEC03-BP01": {
+      "assessability": "partial",
+      "assessability_rationale": "Wildcard grants are easy to detect, but 'least privilege' needs knowledge of what the workload actually uses.",
+      "checks": [
+        {
+          "id": "SEC03-BP01-C1",
+          "intent": "IAM policies avoid Action * on Resource *.",
+          "resource_types": [
+            "aws_iam_policy",
+            "aws_iam_role_policy",
+            "aws_iam_user_policy",
+            "aws_iam_group_policy",
+            "aws_iam_policy_document"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_iam_policy",
+              "attribute_path": "policy",
+              "operator": "not_equals",
+              "value": "*:*"
+            }
+          ],
+          "pass_rule": "No statement allows wildcard actions on all resources.",
+          "fail_rule": "A statement allows Action * with Resource *.",
+          "unknown_when": "Policy JSON is built from unresolved expressions.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "EXP004",
+              "EXP005"
+            ],
+            "query": "infragraph-slicer exposure --db g.db --min-severity high"
+          },
+          "aws_config_rules": [
+            "IAM_POLICY_NO_STATEMENTS_WITH_ADMIN_ACCESS",
+            "IAM_POLICY_NO_STATEMENTS_WITH_FULL_ACCESS"
+          ],
+          "prowler_checks": [
+            "iam_inline_policy_no_administrative_privileges",
+            "iam_customer_attached_policy_no_administrative_privileges"
+          ],
+          "traps": [
+            "Service-wide wildcards like s3:* are broader than needed yet not flagged by admin checks."
+          ],
+          "severity": "high"
+        },
+        {
+          "id": "SEC03-BP01-C2",
+          "intent": "No iam:PassRole on all resources.",
+          "resource_types": [
+            "aws_iam_policy",
+            "aws_iam_role_policy"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_iam_role_policy",
+              "attribute_path": "policy",
+              "operator": "contains",
+              "value": "iam:PassRole"
+            }
+          ],
+          "pass_rule": "PassRole scoped to named role ARNs.",
+          "fail_rule": "PassRole with Resource *.",
+          "unknown_when": "Resource unresolved.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "EXP005"
+            ],
+            "query": null
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "high"
+        }
+      ],
+      "evidence_hints": [
+        "policy statements",
+        "access analyzer findings (runtime)"
+      ],
+      "team_questions": [
+        "How do you right-size permissions after launch?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "ec2_instance_imdsv2_enabled",
+          "ec2_instance_profile_attached",
+          "cloudwatch_cross_account_sharing_disabled",
+          "ec2_confidential_workload_host_imdsv2_not_enforced"
+        ],
+        "aws_config": [
+          "IAM_POLICY_NO_STATEMENTS_WITH_ADMIN_ACCESS",
+          "IAM_POLICY_NO_STATEMENTS_WITH_FULL_ACCESS",
+          "IAM_NO_INLINE_POLICY_CHECK"
+        ]
+      }
+    },
+    "SEC03-BP02": {
+      "assessability": "partial",
+      "assessability_rationale": "Permission boundaries, groups and SSO sets can be spotted, but centralized management is also a governance matter.",
+      "checks": [
+        {
+          "id": "SEC03-BP02-C1",
+          "intent": "Permissions are granted via groups, roles and permission sets rather than per-user inline policies.",
+          "resource_types": [
+            "aws_iam_user_policy",
+            "aws_iam_user_policy_attachment",
+            "aws_iam_group",
+            "aws_ssoadmin_permission_set"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_iam_user_policy",
+              "attribute_path": "policy",
+              "operator": "absent",
+              "value": null
+            }
+          ],
+          "pass_rule": "No per-user policies.",
+          "fail_rule": "aws_iam_user_policy or user-level attachments exist.",
+          "unknown_when": "Users managed elsewhere.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_iam_user_policy* --count"
+          },
+          "aws_config_rules": [
+            "IAM_GROUP_HAS_USERS_CHECK",
+            "IAM_USER_GROUP_MEMBERSHIP_CHECK",
+            "IAM_NO_INLINE_POLICY_CHECK"
+          ],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "permissions_boundary use",
+        "SCPs"
+      ],
+      "team_questions": [
+        "Who approves new permission sets and how are they reviewed?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "iam_inline_policy_no_wildcard_marketplace_subscribe",
+          "iam_policy_no_wildcard_marketplace_subscribe",
+          "bedrock_full_access_policy_attached",
+          "ec2_instance_profile_attached",
+          "iam_aws_attached_policy_no_administrative_privileges",
+          "iam_customer_attached_policy_no_administrative_privileges",
+          "iam_customer_unattached_policy_no_administrative_privileges",
+          "iam_inline_policy_no_administrative_privileges",
+          "opensearch_service_domains_internal_user_database_enabled"
+        ],
+        "aws_config": [
+          "IAM_USER_GROUP_MEMBERSHIP_CHECK",
+          "IAM_NO_INLINE_POLICY_CHECK"
+        ]
+      }
+    },
+    "SEC03-BP03": {
+      "assessability": "partial",
+      "assessability_rationale": "Public and cross-account policies are visible in config; continuous analysis (Access Analyzer) is partly runtime.",
+      "checks": [
+        {
+          "id": "SEC03-BP03-C1",
+          "intent": "Resource policies and trust policies don't grant public or unconditioned cross-account access.",
+          "resource_types": [
+            "aws_s3_bucket_policy",
+            "aws_sqs_queue_policy",
+            "aws_sns_topic_policy",
+            "aws_kms_key",
+            "aws_iam_role",
+            "aws_lambda_permission"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_iam_role",
+              "attribute_path": "assume_role_policy",
+              "operator": "not_equals",
+              "value": "Principal:*"
+            }
+          ],
+          "pass_rule": "No Principal * without a narrowing condition.",
+          "fail_rule": "Principal * without condition or cross-account trust without ExternalId/org condition.",
+          "unknown_when": "Policy document is unresolved.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "EXP002",
+              "EXP003",
+              "EXP006"
+            ],
+            "query": "infragraph-slicer exposure --db g.db --min-severity high"
+          },
+          "aws_config_rules": [
+            "S3_BUCKET_PUBLIC_READ_PROHIBITED",
+            "S3_BUCKET_PUBLIC_WRITE_PROHIBITED",
+            "LAMBDA_FUNCTION_PUBLIC_ACCESS_PROHIBITED"
+          ],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "high"
+        },
+        {
+          "id": "SEC03-BP03-C2",
+          "intent": "An IAM Access Analyzer is enabled.",
+          "resource_types": [
+            "aws_accessanalyzer_analyzer"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_accessanalyzer_analyzer",
+              "attribute_path": "type",
+              "operator": "in",
+              "value": [
+                "ACCOUNT",
+                "ORGANIZATION"
+              ]
+            }
+          ],
+          "pass_rule": "Analyzer exists in each region used.",
+          "fail_rule": "No analyzer declared.",
+          "unknown_when": "Enabled by an org baseline.",
+          "default_behavior": null,
+          "scope": "region",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_accessanalyzer_analyzer --count"
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "aws_accessanalyzer_analyzer",
+        "external principals in policies"
+      ],
+      "team_questions": [
+        "Who reviews Access Analyzer findings?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "account_maintain_current_contact_details",
+          "account_security_contact_information_is_registered",
+          "account_security_questions_are_registered_in_the_aws_account"
+        ],
+        "aws_config": [
+          "LAMBDA_FUNCTION_PUBLIC_ACCESS_PROHIBITED",
+          "S3_BUCKET_PUBLIC_READ_PROHIBITED",
+          "EBS_SNAPSHOT_PUBLIC_RESTORABLE_CHECK",
+          "RDS_SNAPSHOTS_PUBLIC_PROHIBITED"
+        ]
+      }
+    },
+    "SEC03-BP04": {
+      "assessability": "partial",
+      "assessability_rationale": "Org-scoped sharing conditions are checkable; whether the sharing is intended is not.",
+      "checks": [
+        {
+          "id": "SEC03-BP04-C1",
+          "intent": "Resource sharing is limited to the organization.",
+          "resource_types": [
+            "aws_ram_resource_share",
+            "aws_ram_sharing_with_organization",
+            "aws_s3_bucket_policy"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_ram_resource_share",
+              "attribute_path": "allow_external_principals",
+              "operator": "falsy",
+              "value": null
+            }
+          ],
+          "pass_rule": "allow_external_principals false or org principal conditions present.",
+          "fail_rule": "allow_external_principals true.",
+          "unknown_when": "Share targets are unresolved.",
+          "default_behavior": "true",
+          "scope": "org",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_ram_resource_share --where allow_external_principals!=false"
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [
+            "allow_external_principals defaults to true, so an omitted attribute is external-sharing; filter with !=false, not =true."
+          ],
+          "severity": "medium"
+        }
+      ],
+      "evidence_hints": [
+        "RAM shares",
+        "aws:PrincipalOrgID conditions"
+      ],
+      "team_questions": [
+        "What do you share across accounts and who owns approval?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "iam_customer_attached_policy_no_administrative_privileges",
+          "iam_customer_unattached_policy_no_administrative_privileges"
+        ],
+        "aws_config": []
+      }
+    },
+    "SEC03-BP05": {
+      "assessability": "static",
+      "assessability_rationale": "Third-party access hinges on role trust policy conditions, which Terraform fully declares.",
+      "checks": [
+        {
+          "id": "SEC03-BP05-C1",
+          "intent": "Roles assumable by external accounts require ExternalId or an org condition.",
+          "resource_types": [
+            "aws_iam_role"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_iam_role",
+              "attribute_path": "assume_role_policy",
+              "operator": "matches",
+              "value": "sts:ExternalId|aws:PrincipalOrgID"
+            }
+          ],
+          "pass_rule": "Cross-account trust carries sts:ExternalId or aws:PrincipalOrgID.",
+          "fail_rule": "Cross-account principal with no condition.",
+          "unknown_when": "Trust policy cannot be resolved.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "EXP003",
+              "EXP006"
+            ],
+            "query": "infragraph-slicer exposure --db g.db --min-severity high"
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [
+            "Same-account principals do not need ExternalId.",
+            "Service principals are not third parties."
+          ],
+          "severity": "high"
+        }
+      ],
+      "evidence_hints": [],
+      "team_questions": [],
+      "external_mappings": {
+        "prowler": [
+          "organizations_account_part_of_organizations"
+        ],
+        "aws_config": [
+          "LAMBDA_FUNCTION_PUBLIC_ACCESS_PROHIBITED"
+        ]
+      }
+    },
+    "SEC04-BP01": {
+      "assessability": "static",
+      "assessability_rationale": "Whether each logging-capable resource has logging switched on is a plain attribute check in Terraform.",
+      "checks": [
+        {
+          "id": "SEC04-BP01-C1",
+          "intent": "A multi-region CloudTrail exists with validation and CloudWatch delivery.",
+          "resource_types": [
+            "aws_cloudtrail"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_cloudtrail",
+              "attribute_path": "is_multi_region_trail",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_cloudtrail",
+              "attribute_path": "enable_log_file_validation",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_cloudtrail",
+              "attribute_path": "cloud_watch_logs_group_arn",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "Trail is multi-region, log file validation on, and cloud_watch_logs_group_arn set.",
+          "fail_rule": "Trail missing, single-region, unvalidated, or no CloudWatch Logs delivery.",
+          "unknown_when": "Org trail managed elsewhere.",
+          "default_behavior": "is_multi_region_trail false; enable_log_file_validation false",
+          "scope": "account",
+          "infragraph": {
+            "rule_ids": [
+              "HRD007"
+            ],
+            "query": "infragraph-slicer query --db g.db --type aws_cloudtrail --where is_multi_region_trail!=true"
+          },
+          "aws_config_rules": [
+            "MULTI_REGION_CLOUD_TRAIL_ENABLED",
+            "CLOUD_TRAIL_LOG_FILE_VALIDATION_ENABLED",
+            "CLOUD_TRAIL_CLOUD_WATCH_LOGS_ENABLED",
+            "CLOUDTRAIL_SECURITY_TRAIL_ENABLED"
+          ],
+          "prowler_checks": [
+            "cloudtrail_multi_region_enabled"
+          ],
+          "traps": [
+            "Org trail in the management account satisfies member accounts."
+          ],
+          "severity": "high"
+        },
+        {
+          "id": "SEC04-BP01-C2",
+          "intent": "VPCs have flow logs.",
+          "resource_types": [
+            "aws_vpc"
+          ],
+          "companion_resources": [
+            "aws_flow_log"
+          ],
+          "conditions": [
+            {
+              "resource_type": "aws_flow_log",
+              "attribute_path": "vpc_id",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "A flow log references the VPC.",
+          "fail_rule": "VPC has no aws_flow_log.",
+          "unknown_when": "VPC id from data source.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_flow_log --count"
+          },
+          "aws_config_rules": [
+            "VPC_FLOW_LOGS_ENABLED"
+          ],
+          "prowler_checks": [
+            "vpc_flow_logs_enabled"
+          ],
+          "traps": [],
+          "severity": "medium"
+        },
+        {
+          "id": "SEC04-BP01-C3",
+          "intent": "Load balancers log access.",
+          "resource_types": [
+            "aws_lb",
+            "aws_alb",
+            "aws_elb"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_lb",
+              "attribute_path": "access_logs.enabled",
+              "operator": "truthy",
+              "value": null
+            }
+          ],
+          "pass_rule": "access_logs enabled.",
+          "fail_rule": "Absent or disabled.",
+          "unknown_when": "Unresolved variable.",
+          "default_behavior": "aws_lb access_logs.enabled defaults to false even with a bucket; aws_elb access_logs.enabled defaults to true when the block is present, and no block means no logging",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_lb --where access_logs.enabled!=true"
+          },
+          "aws_config_rules": [
+            "ELB_LOGGING_ENABLED"
+          ],
+          "prowler_checks": [
+            "elbv2_logging_enabled"
+          ],
+          "traps": [],
+          "severity": "medium"
+        },
+        {
+          "id": "SEC04-BP01-C4",
+          "intent": "Other edge and data services emit logs (API Gateway, CloudFront, S3 server access, EKS control plane).",
+          "resource_types": [
+            "aws_api_gateway_stage",
+            "aws_apigatewayv2_stage",
+            "aws_cloudfront_distribution",
+            "aws_s3_bucket_logging",
+            "aws_eks_cluster"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_api_gateway_stage",
+              "attribute_path": "access_log_settings.destination_arn",
+              "operator": "exists",
+              "value": null
+            },
+            {
+              "resource_type": "aws_cloudfront_distribution",
+              "attribute_path": "logging_config.bucket",
+              "operator": "exists",
+              "value": null
+            },
+            {
+              "resource_type": "aws_eks_cluster",
+              "attribute_path": "enabled_cluster_log_types",
+              "operator": "not_equals",
+              "value": []
+            }
+          ],
+          "pass_rule": "Logging attribute set.",
+          "fail_rule": "Logging attribute absent.",
+          "unknown_when": "Value unresolved.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "API_GW_EXECUTION_LOGGING_ENABLED",
+            "S3_BUCKET_LOGGING_ENABLED",
+            "WAFV2_LOGGING_ENABLED"
+          ],
+          "prowler_checks": [
+            "apigateway_restapi_logging_enabled",
+            "cloudfront_distributions_logging_enabled",
+            "eks_control_plane_logging_all_types_enabled"
+          ],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [],
+      "team_questions": [],
+      "external_mappings": {
+        "prowler": [
+          "apigateway_restapi_logging_enabled",
+          "opensearch_service_domains_audit_logging_enabled",
+          "cloudtrail_cloudwatch_logging_enabled",
+          "cloudtrail_s3_dataevents_read_enabled",
+          "cloudtrail_s3_dataevents_write_enabled",
+          "acm_certificates_transparency_logs_enabled",
+          "apigatewayv2_api_access_logging_enabled",
+          "awslambda_function_invoke_api_operations_cloudtrail_logging_enabled",
+          "cloudfront_distributions_logging_enabled",
+          "cloudtrail_bedrock_logging_enabled",
+          "cloudtrail_logs_s3_bucket_access_logging_enabled",
+          "directoryservice_directory_log_forwarding_enabled",
+          "eks_control_plane_logging_all_types_enabled",
+          "elb_logging_enabled",
+          "elbv2_logging_enabled",
+          "opensearch_service_domains_cloudwatch_logging_enabled",
+          "rds_instance_integration_cloudwatch_logs",
+          "redshift_cluster_audit_logging",
+          "route53_public_hosted_zones_cloudwatch_logging_enabled",
+          "s3_bucket_server_access_logging_enabled",
+          "vpc_flow_logs_enabled"
+        ],
+        "aws_config": [
+          "MULTI_REGION_CLOUD_TRAIL_ENABLED",
+          "CLOUD_TRAIL_CLOUD_WATCH_LOGS_ENABLED",
+          "VPC_FLOW_LOGS_ENABLED",
+          "ELB_LOGGING_ENABLED",
+          "S3_BUCKET_LOGGING_ENABLED",
+          "API_GW_EXECUTION_LOGGING_ENABLED",
+          "RDS_LOGGING_ENABLED",
+          "WAFV2_LOGGING_ENABLED",
+          "CW_LOGGROUP_RETENTION_PERIOD_CHECK"
+        ]
+      }
+    },
+    "SEC04-BP02": {
+      "assessability": "partial",
+      "assessability_rationale": "Alarms and metric filters are declared in Terraform, but whether they cover the right security events is judgment.",
+      "checks": [
+        {
+          "id": "SEC04-BP02-C1",
+          "intent": "Security-relevant detections exist (GuardDuty, Security Hub, alarms with actions).",
+          "resource_types": [
+            "aws_guardduty_detector",
+            "aws_securityhub_account",
+            "aws_cloudwatch_metric_alarm",
+            "aws_cloudwatch_log_metric_filter"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_guardduty_detector",
+              "attribute_path": "enable",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_cloudwatch_metric_alarm",
+              "attribute_path": "alarm_actions",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "Detector enabled and alarms notify someone.",
+          "fail_rule": "No detector, or alarms without actions.",
+          "unknown_when": "Enabled by org baseline.",
+          "default_behavior": "enable true",
+          "scope": "region",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_guardduty_detector --count"
+          },
+          "aws_config_rules": [
+            "GUARDDUTY_ENABLED_CENTRALIZED",
+            "SECURITYHUB_ENABLED",
+            "CLOUDWATCH_ALARM_ACTION_CHECK"
+          ],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "medium"
+        }
+      ],
+      "evidence_hints": [
+        "metric filters on CloudTrail",
+        "dashboards"
+      ],
+      "team_questions": [
+        "Which security events page someone?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "cloudtrail_multi_region_enabled",
+          "vpc_flow_logs_enabled",
+          "config_recorder_all_regions_enabled"
+        ],
+        "aws_config": [
+          "GUARDDUTY_ENABLED_CENTRALIZED",
+          "SECURITYHUB_ENABLED",
+          "CLOUDWATCH_ALARM_ACTION_CHECK"
+        ]
+      }
+    },
+    "SEC05-BP01": {
+      "assessability": "partial",
+      "assessability_rationale": "Subnet placement and public flags are visible, but 'proper layers' also depends on intended exposure.",
+      "checks": [
+        {
+          "id": "SEC05-BP01-C1",
+          "intent": "Data and compute resources are not directly internet-reachable.",
+          "resource_types": [
+            "aws_db_instance",
+            "aws_rds_cluster_instance",
+            "aws_redshift_cluster",
+            "aws_instance",
+            "aws_subnet",
+            "aws_opensearch_domain"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_db_instance",
+              "attribute_path": "publicly_accessible",
+              "operator": "falsy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_subnet",
+              "attribute_path": "map_public_ip_on_launch",
+              "operator": "falsy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_instance",
+              "attribute_path": "associate_public_ip_address",
+              "operator": "falsy",
+              "value": null
+            }
+          ],
+          "pass_rule": "No public flags on data tier or private subnets.",
+          "fail_rule": "publicly_accessible or public IP true on data/app tier.",
+          "unknown_when": "Subnet placement unresolved.",
+          "default_behavior": "publicly_accessible false; map_public_ip_on_launch false",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "HRD003",
+              "EXP001"
+            ],
+            "query": "infragraph-slicer query --db g.db --type aws_db_instance --where publicly_accessible=true"
+          },
+          "aws_config_rules": [
+            "RDS_INSTANCE_PUBLIC_ACCESS_CHECK",
+            "REDSHIFT_CLUSTER_PUBLIC_ACCESS_CHECK",
+            "EC2_INSTANCE_NO_PUBLIC_IP",
+            "SUBNET_AUTO_ASSIGN_PUBLIC_IP_DISABLED",
+            "OPENSEARCH_IN_VPC_ONLY"
+          ],
+          "prowler_checks": [
+            "opensearch_service_domains_not_publicly_accessible"
+          ],
+          "traps": [
+            "Default VPC subnets auto-assign public IPs."
+          ],
+          "severity": "high"
+        },
+        {
+          "id": "SEC05-BP01-C2",
+          "intent": "Lambda and endpoints sit in a VPC where sensitive.",
+          "resource_types": [
+            "aws_lambda_function",
+            "aws_vpc_endpoint"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_lambda_function",
+              "attribute_path": "vpc_config.subnet_ids",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "vpc_config present for functions touching private data.",
+          "fail_rule": "No vpc_config.",
+          "unknown_when": "Judgment about which functions need it.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "LAMBDA_INSIDE_VPC"
+          ],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "route tables with igw routes",
+        "subnet naming"
+      ],
+      "team_questions": [
+        "Which tiers are meant to be public?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "opensearch_service_domains_not_publicly_accessible",
+          "awslambda_function_not_publicly_accessible",
+          "apigateway_restapi_waf_acl_attached",
+          "cloudfront_distributions_using_waf",
+          "eks_cluster_not_publicly_accessible",
+          "sagemaker_models_network_isolation_enabled",
+          "sagemaker_models_vpc_settings_configured",
+          "sagemaker_notebook_instance_vpc_settings_configured",
+          "sagemaker_training_jobs_network_isolation_enabled",
+          "sagemaker_training_jobs_vpc_settings_configured",
+          "bedrock_vpc_endpoints_configured",
+          "vpc_endpoint_connections_trust_boundaries",
+          "vpc_endpoint_services_allowed_principals_trust_boundaries"
+        ],
+        "aws_config": [
+          "RDS_INSTANCE_PUBLIC_ACCESS_CHECK",
+          "EC2_INSTANCE_NO_PUBLIC_IP",
+          "SUBNET_AUTO_ASSIGN_PUBLIC_IP_DISABLED",
+          "NO_UNRESTRICTED_ROUTE_TO_IGW",
+          "LAMBDA_INSIDE_VPC"
+        ]
+      }
+    },
+    "SEC05-BP02": {
+      "assessability": "static",
+      "assessability_rationale": "Security group and NACL rules are fully declared, so open-to-internet paths can be judged from config.",
+      "checks": [
+        {
+          "id": "SEC05-BP02-C1",
+          "intent": "Security groups don't open sensitive ports to 0.0.0.0/0 or ::/0.",
+          "resource_types": [
+            "aws_security_group",
+            "aws_security_group_rule",
+            "aws_vpc_security_group_ingress_rule",
+            "aws_network_acl_rule"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_security_group",
+              "attribute_path": "ingress.cidr_blocks",
+              "operator": "not_in",
+              "value": [
+                "0.0.0.0/0"
+              ]
+            },
+            {
+              "resource_type": "aws_vpc_security_group_ingress_rule",
+              "attribute_path": "cidr_ipv4",
+              "operator": "not_equals",
+              "value": "0.0.0.0/0"
+            },
+            {
+              "resource_type": "aws_vpc_security_group_ingress_rule",
+              "attribute_path": "cidr_ipv6",
+              "operator": "not_equals",
+              "value": "::/0"
+            },
+            {
+              "resource_type": "aws_security_group",
+              "attribute_path": "ingress.ipv6_cidr_blocks",
+              "operator": "not_in",
+              "value": [
+                "::/0"
+              ]
+            },
+            {
+              "resource_type": "aws_security_group_rule",
+              "attribute_path": "cidr_blocks",
+              "operator": "not_in",
+              "value": [
+                "0.0.0.0/0"
+              ]
+            },
+            {
+              "resource_type": "aws_security_group_rule",
+              "attribute_path": "ipv6_cidr_blocks",
+              "operator": "not_in",
+              "value": [
+                "::/0"
+              ]
+            }
+          ],
+          "pass_rule": "No internet ingress except intended public ports (80/443) on edge load balancers.",
+          "fail_rule": "Internet CIDR on SSH, RDP, DB or all ports.",
+          "unknown_when": "CIDR comes from an unresolved variable.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "EXP001",
+              "EXP007"
+            ],
+            "query": "infragraph-slicer exposure --db g.db --min-severity medium"
+          },
+          "aws_config_rules": [
+            "RESTRICTED_INCOMING_TRAFFIC",
+            "INCOMING_SSH_DISABLED",
+            "VPC_SG_OPEN_ONLY_TO_AUTHORIZED_PORTS",
+            "VPC_DEFAULT_SECURITY_GROUP_CLOSED"
+          ],
+          "prowler_checks": [
+            "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_22"
+          ],
+          "traps": [
+            "Rules may live in separate rule resources or inline blocks.",
+            "Rule in a shared SG can expose a sensitive resource elsewhere."
+          ],
+          "severity": "high"
+        },
+        {
+          "id": "SEC05-BP02-C2",
+          "intent": "Default security groups carry no rules.",
+          "resource_types": [
+            "aws_default_security_group"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_default_security_group",
+              "attribute_path": "ingress",
+              "operator": "absent",
+              "value": null
+            }
+          ],
+          "pass_rule": "aws_default_security_group declared empty.",
+          "fail_rule": "Default SG declared with rules, or the VPC has no aws_default_security_group resource (AWS default SG then keeps its allow-all-from-self rules).",
+          "unknown_when": "Not managed.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "VPC_DEFAULT_SECURITY_GROUP_CLOSED"
+          ],
+          "prowler_checks": [
+            "ec2_securitygroup_default_restrict_traffic"
+          ],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [],
+      "team_questions": [],
+      "external_mappings": {
+        "prowler": [
+          "ec2_ebs_public_snapshot",
+          "ec2_networkacl_allow_ingress_tcp_port_22",
+          "sagemaker_notebook_instance_without_direct_internet_access_configured",
+          "apigateway_restapi_authorizers_enabled",
+          "apigatewayv2_api_authorizers_enabled",
+          "s3_bucket_acl_prohibited",
+          "s3_bucket_no_mfa_delete"
+        ],
+        "aws_config": [
+          "RESTRICTED_INCOMING_TRAFFIC",
+          "INCOMING_SSH_DISABLED",
+          "VPC_SG_OPEN_ONLY_TO_AUTHORIZED_PORTS",
+          "VPC_DEFAULT_SECURITY_GROUP_CLOSED",
+          "NO_UNRESTRICTED_ROUTE_TO_IGW"
+        ]
+      }
+    },
+    "SEC05-BP03": {
+      "assessability": "partial",
+      "assessability_rationale": "WAF and firewall resources are declared, but sufficiency of the rule sets is a judgment.",
+      "checks": [
+        {
+          "id": "SEC05-BP03-C1",
+          "intent": "Public entry points are fronted by WAF.",
+          "resource_types": [
+            "aws_lb",
+            "aws_cloudfront_distribution",
+            "aws_api_gateway_stage",
+            "aws_wafv2_web_acl_association"
+          ],
+          "companion_resources": [
+            "aws_wafv2_web_acl_association",
+            "aws_wafv2_web_acl"
+          ],
+          "conditions": [
+            {
+              "resource_type": "aws_cloudfront_distribution",
+              "attribute_path": "web_acl_id",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "Internet-facing LB, CloudFront or API stage has a WAF association.",
+          "fail_rule": "Internet-facing entry point with no WAF.",
+          "unknown_when": "Association created in another module.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_wafv2_web_acl_association --count"
+          },
+          "aws_config_rules": [
+            "ALB_WAF_ENABLED",
+            "API_GW_ASSOCIATED_WITH_WAF",
+            "WAF_REGIONAL_WEBACL_NOT_EMPTY"
+          ],
+          "prowler_checks": [
+            "cloudfront_distributions_using_waf",
+            "elbv2_waf_acl_attached",
+            "apigateway_restapi_waf_acl_attached"
+          ],
+          "traps": [
+            "Internal LBs don't need WAF."
+          ],
+          "severity": "medium"
+        }
+      ],
+      "evidence_hints": [
+        "WAF rule groups",
+        "network firewall"
+      ],
+      "team_questions": [
+        "What traffic inspection do you rely on beyond WAF?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "ec2_networkacl_allow_ingress_any_port",
+          "ec2_networkacl_allow_ingress_tcp_port_22",
+          "ec2_networkacl_allow_ingress_tcp_port_3389",
+          "ec2_securitygroup_allow_ingress_from_internet_to_all_ports",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_mongodb_27017_27018",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_ftp_20_21",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_22",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_3389",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_cassandra_7199_9160_8888",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_elasticsearch_kibana_9200_9300_5601",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_kafka_9092",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_memcached_11211",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_mysql_3306",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_oracle_1521_2483",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_postgres_5432",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_redis_6379",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_sql_server_1433_1434",
+          "ec2_securitygroup_allow_ingress_from_internet_to_tcp_port_telnet_23",
+          "elbv2_waf_acl_attached",
+          "ec2_securitygroup_default_restrict_traffic",
+          "ec2_securitygroup_from_launch_wizard",
+          "ec2_securitygroup_not_used",
+          "ec2_securitygroup_with_many_ingress_egress_rules",
+          "elbv2_desync_mitigation_mode",
+          "route53_domains_privacy_protection_enabled",
+          "route53_domains_transferlock_enabled",
+          "shield_advanced_protection_in_associated_elastic_ips",
+          "shield_advanced_protection_in_classic_load_balancers",
+          "shield_advanced_protection_in_cloudfront_distributions",
+          "shield_advanced_protection_in_global_accelerators",
+          "shield_advanced_protection_in_internet_facing_load_balancers",
+          "shield_advanced_protection_in_route53_hosted_zones"
+        ],
+        "aws_config": [
+          "ALB_WAF_ENABLED",
+          "API_GW_ASSOCIATED_WITH_WAF",
+          "WAF_REGIONAL_WEBACL_NOT_EMPTY",
+          "ALB_HTTP_DROP_INVALID_HEADER_ENABLED"
+        ]
+      }
+    },
+    "SEC05-BP04": {
+      "assessability": "partial",
+      "assessability_rationale": "Automated detection resources show intent, but automated response and tuning depend on how they're run.",
+      "checks": [
+        {
+          "id": "SEC05-BP04-C1",
+          "intent": "Threat detection services are enabled for the network.",
+          "resource_types": [
+            "aws_guardduty_detector",
+            "aws_networkfirewall_firewall",
+            "aws_shield_protection"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_guardduty_detector",
+              "attribute_path": "enable",
+              "operator": "truthy",
+              "value": null
+            }
+          ],
+          "pass_rule": "GuardDuty enabled.",
+          "fail_rule": "No detector declared.",
+          "unknown_when": "Org-managed.",
+          "default_behavior": null,
+          "scope": "region",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "GUARDDUTY_ENABLED_CENTRALIZED",
+            "VPC_FLOW_LOGS_ENABLED"
+          ],
+          "prowler_checks": [
+            "guardduty_is_enabled"
+          ],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "EventBridge rules reacting to findings"
+      ],
+      "team_questions": [
+        "What reacts automatically to network findings?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "guardduty_is_enabled",
+          "vpc_flow_logs_enabled",
+          "apigateway_restapi_authorizers_enabled"
+        ],
+        "aws_config": [
+          "GUARDDUTY_ENABLED_CENTRALIZED"
+        ]
+      }
+    },
+    "SEC06-BP01": {
+      "assessability": "partial",
+      "assessability_rationale": "Patch and scan tooling is visible in config, but vulnerability triage is an operating practice.",
+      "checks": [
+        {
+          "id": "SEC06-BP01-C1",
+          "intent": "Managed patching and vulnerability scanning are configured.",
+          "resource_types": [
+            "aws_ssm_patch_baseline",
+            "aws_ssm_maintenance_window",
+            "aws_inspector2_enabler",
+            "aws_ecr_repository"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_ecr_repository",
+              "attribute_path": "image_scanning_configuration.scan_on_push",
+              "operator": "truthy",
+              "value": null
+            }
+          ],
+          "pass_rule": "Scan on push enabled and patch baselines exist.",
+          "fail_rule": "Repositories without scan_on_push.",
+          "unknown_when": "Registry scanning set at registry level.",
+          "default_behavior": "scan_on_push false",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_ecr_repository --where image_scanning_configuration.scan_on_push!=true"
+          },
+          "aws_config_rules": [
+            "ECR_PRIVATE_IMAGE_SCANNING_ENABLED",
+            "EC2_MANAGEDINSTANCE_PATCH_COMPLIANCE_STATUS_CHECK",
+            "RDS_AUTOMATIC_MINOR_VERSION_UPGRADE_ENABLED",
+            "ELASTIC_BEANSTALK_MANAGED_UPDATES_ENABLED"
+          ],
+          "prowler_checks": [
+            "ecr_repositories_scan_images_on_push_enabled"
+          ],
+          "traps": [],
+          "severity": "medium"
+        },
+        {
+          "id": "SEC06-BP01-C2",
+          "intent": "EC2 enforces IMDSv2.",
+          "resource_types": [
+            "aws_instance",
+            "aws_launch_template"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_instance",
+              "attribute_path": "metadata_options.http_tokens",
+              "operator": "equals",
+              "value": "required"
+            }
+          ],
+          "pass_rule": "http_tokens required.",
+          "fail_rule": "http_tokens optional or block absent.",
+          "unknown_when": "Unresolved.",
+          "default_behavior": "optional unless account default set",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "HRD004"
+            ],
+            "query": "infragraph-slicer query --db g.db --type aws_instance --where 'metadata_options.http_tokens!=required'"
+          },
+          "aws_config_rules": [
+            "EC2_IMDSV2_CHECK"
+          ],
+          "prowler_checks": [
+            "ec2_instance_imdsv2_enabled"
+          ],
+          "traps": [],
+          "severity": "medium"
+        }
+      ],
+      "evidence_hints": [
+        "inspector enablement",
+        "patch baselines"
+      ],
+      "team_questions": [
+        "How fast do critical findings get fixed?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "rds_instance_minor_version_upgrade_enabled",
+          "cloudtrail_log_file_validation_enabled",
+          "ec2_instance_imdsv2_enabled",
+          "ec2_instance_internet_facing_with_instance_profile",
+          "opensearch_service_domains_updated_to_the_latest_service_software_version",
+          "redshift_cluster_automatic_upgrades",
+          "ssm_managed_compliant_patching",
+          "ec2_confidential_workload_host_imdsv2_not_enforced"
+        ],
+        "aws_config": [
+          "ECR_PRIVATE_IMAGE_SCANNING_ENABLED",
+          "EC2_MANAGEDINSTANCE_PATCH_COMPLIANCE_STATUS_CHECK",
+          "RDS_AUTOMATIC_MINOR_VERSION_UPGRADE_ENABLED",
+          "EC2_IMDSV2_CHECK"
+        ]
+      }
+    },
+    "SEC06-BP02": {
+      "assessability": "partial",
+      "assessability_rationale": "Image sources and build pipelines may be hardened outside the Terraform stack.",
+      "checks": [
+        {
+          "id": "SEC06-BP02-C1",
+          "intent": "Compute launches from controlled images.",
+          "resource_types": [
+            "aws_instance",
+            "aws_launch_template",
+            "aws_ecs_task_definition",
+            "aws_ecr_repository"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_ecr_repository",
+              "attribute_path": "image_tag_mutability",
+              "operator": "equals",
+              "value": "IMMUTABLE"
+            }
+          ],
+          "pass_rule": "Images come from own AMI pipeline/ECR with immutable tags.",
+          "fail_rule": "Public or unpinned images.",
+          "unknown_when": "AMI id from data source.",
+          "default_behavior": "MUTABLE",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "AMI owner filters",
+        "image tags pinned by digest"
+      ],
+      "team_questions": [
+        "How are base images built, scanned and approved?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "awslambda_function_not_publicly_accessible",
+          "ecr_repositories_scan_images_on_push_enabled"
+        ],
+        "aws_config": [
+          "ECR_PRIVATE_IMAGE_SCANNING_ENABLED"
+        ]
+      }
+    },
+    "SEC06-BP03": {
+      "assessability": "partial",
+      "assessability_rationale": "Absent SSH rules and SSM usage are visible; real interactive-access habits are not.",
+      "checks": [
+        {
+          "id": "SEC06-BP03-C1",
+          "intent": "Hosts are managed via SSM rather than SSH keys and open ports.",
+          "resource_types": [
+            "aws_instance",
+            "aws_launch_template",
+            "aws_security_group"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_instance",
+              "attribute_path": "key_name",
+              "operator": "absent",
+              "value": null
+            }
+          ],
+          "pass_rule": "No key_name and no ingress on 22.",
+          "fail_rule": "key_name set or port 22 open.",
+          "unknown_when": "Unresolved.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "EXP001"
+            ],
+            "query": null
+          },
+          "aws_config_rules": [
+            "EC2_INSTANCE_MANAGED_BY_SSM",
+            "INCOMING_SSH_DISABLED"
+          ],
+          "prowler_checks": [
+            "ec2_instance_managed_by_ssm"
+          ],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "ssm instance profile policy"
+      ],
+      "team_questions": [
+        "How do engineers get a shell and is it logged?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": [
+          "EC2_INSTANCE_MANAGED_BY_SSM",
+          "INCOMING_SSH_DISABLED"
+        ]
+      }
+    },
+    "SEC06-BP04": {
+      "assessability": "partial",
+      "assessability_rationale": "Signing and immutability settings show intent, but provenance verification happens in pipelines.",
+      "checks": [
+        {
+          "id": "SEC06-BP04-C1",
+          "intent": "Code and images are signed or immutable.",
+          "resource_types": [
+            "aws_lambda_code_signing_config",
+            "aws_signer_signing_profile",
+            "aws_ecr_repository"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_lambda_function",
+              "attribute_path": "code_signing_config_arn",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "Signing config attached or immutable tags.",
+          "fail_rule": "Neither present.",
+          "unknown_when": "Pipeline does it elsewhere.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "signing configs",
+        "artifact checksums"
+      ],
+      "team_questions": [
+        "How do you verify what you deploy came from your pipeline?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "ec2_instance_profile_attached",
+          "ec2_instance_managed_by_ssm"
+        ],
+        "aws_config": []
+      }
+    },
+    "SEC06-BP05": {
+      "assessability": "partial",
+      "assessability_rationale": "Automation tooling is declared in Terraform; coverage of all compute is a runtime fact.",
+      "checks": [
+        {
+          "id": "SEC06-BP05-C1",
+          "intent": "Automated patch and state management is attached.",
+          "resource_types": [
+            "aws_ssm_association",
+            "aws_ssm_patch_group",
+            "aws_ssm_maintenance_window_task"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_ssm_association",
+              "attribute_path": "name",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "Associations or patch groups exist.",
+          "fail_rule": "None declared.",
+          "unknown_when": "Handled by org baseline.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "EC2_MANAGEDINSTANCE_ASSOCIATION_COMPLIANCE_STATUS_CHECK",
+            "EC2_INSTANCE_PROFILE_ATTACHED"
+          ],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "ssm associations"
+      ],
+      "team_questions": [
+        "Which compute is outside automated patching?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "ec2_instance_profile_attached",
+          "ec2_instance_managed_by_ssm"
+        ],
+        "aws_config": [
+          "EC2_INSTANCE_MANAGED_BY_SSM"
+        ]
+      }
+    },
+    "SEC07-BP01": {
+      "assessability": "process",
+      "assessability_rationale": "A classification scheme is a policy document.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "What data classes do you define and who owns the scheme?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC07-BP02": {
+      "assessability": "partial",
+      "assessability_rationale": "Tags can mark sensitivity and tie to controls, but whether controls match the class is judgment.",
+      "checks": [
+        {
+          "id": "SEC07-BP02-C1",
+          "intent": "Data stores carry a classification tag.",
+          "resource_types": [
+            "aws_s3_bucket",
+            "aws_db_instance",
+            "aws_dynamodb_table",
+            "aws_rds_cluster"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_s3_bucket",
+              "attribute_path": "tags.DataClassification",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "Tag present on data stores.",
+          "fail_rule": "Data stores untagged.",
+          "unknown_when": "Tags come from provider default_tags.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [
+            "Tag key naming is org-specific."
+          ],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "tag keys",
+        "default_tags"
+      ],
+      "team_questions": [
+        "Do controls scale with classification?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC07-BP03": {
+      "assessability": "partial",
+      "assessability_rationale": "Macie or similar can be enabled in Terraform; its coverage and findings are runtime.",
+      "checks": [
+        {
+          "id": "SEC07-BP03-C1",
+          "intent": "Automated data discovery is enabled.",
+          "resource_types": [
+            "aws_macie2_account",
+            "aws_macie2_classification_job"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_macie2_account",
+              "attribute_path": "status",
+              "operator": "equals",
+              "value": "ENABLED"
+            }
+          ],
+          "pass_rule": "Macie account enabled with jobs.",
+          "fail_rule": "No Macie resources.",
+          "unknown_when": "Enabled elsewhere.",
+          "default_behavior": null,
+          "scope": "region",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "macie jobs"
+      ],
+      "team_questions": [
+        "How would you learn that sensitive data landed in the wrong bucket?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC07-BP04": {
+      "assessability": "partial",
+      "assessability_rationale": "Lifecycle and retention settings are declared, though the right retention period is a business call.",
+      "checks": [
+        {
+          "id": "SEC07-BP04-C1",
+          "intent": "Data stores have lifecycle/retention configured.",
+          "resource_types": [
+            "aws_s3_bucket_lifecycle_configuration",
+            "aws_cloudwatch_log_group",
+            "aws_backup_plan",
+            "aws_dynamodb_table"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_cloudwatch_log_group",
+              "attribute_path": "retention_in_days",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "Lifecycle or retention set.",
+          "fail_rule": "Defaults to never expire.",
+          "unknown_when": "Value unresolved.",
+          "default_behavior": "log groups never expire",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "CW_LOGGROUP_RETENTION_PERIOD_CHECK"
+          ],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "lifecycle rules",
+        "retention_in_days"
+      ],
+      "team_questions": [
+        "Who decides how long each data class is kept?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": [
+          "CW_LOGGROUP_RETENTION_PERIOD_CHECK"
+        ]
+      }
+    },
+    "SEC08-BP01": {
+      "assessability": "static",
+      "assessability_rationale": "Customer-managed key settings (rotation, policy, deletion window) are plain attributes in Terraform.",
+      "checks": [
+        {
+          "id": "SEC08-BP01-C1",
+          "intent": "Customer-managed KMS keys rotate automatically.",
+          "resource_types": [
+            "aws_kms_key"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_kms_key",
+              "attribute_path": "enable_key_rotation",
+              "operator": "truthy",
+              "value": null
+            }
+          ],
+          "pass_rule": "enable_key_rotation true on symmetric keys.",
+          "fail_rule": "Symmetric key with rotation off.",
+          "unknown_when": "Unresolved.",
+          "default_behavior": "false",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_kms_key --where enable_key_rotation!=true"
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [
+            "kms_cmk_rotation_enabled"
+          ],
+          "traps": [
+            "Asymmetric keys cannot rotate automatically."
+          ],
+          "severity": "medium"
+        },
+        {
+          "id": "SEC08-BP01-C2",
+          "intent": "Key policies don't grant kms:* to everyone.",
+          "resource_types": [
+            "aws_kms_key",
+            "aws_kms_key_policy"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_kms_key",
+              "attribute_path": "policy",
+              "operator": "not_contains",
+              "value": "\"Principal\":\"*\""
+            }
+          ],
+          "pass_rule": "No wildcard principal without condition.",
+          "fail_rule": "kms:* to Principal *.",
+          "unknown_when": "Policy unresolved.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "HRD008"
+            ],
+            "query": "infragraph-slicer exposure --db g.db --min-severity medium"
+          },
+          "aws_config_rules": [
+            "IAM_CUSTOMER_POLICY_BLOCKED_KMS_ACTIONS",
+            "KMS_CMK_NOT_SCHEDULED_FOR_DELETION"
+          ],
+          "prowler_checks": [
+            "kms_cmk_are_used"
+          ],
+          "traps": [],
+          "severity": "high"
+        }
+      ],
+      "evidence_hints": [],
+      "team_questions": [],
+      "external_mappings": {
+        "prowler": [
+          "kms_cmk_are_used"
+        ],
+        "aws_config": [
+          "KMS_CMK_NOT_SCHEDULED_FOR_DELETION",
+          "IAM_CUSTOMER_POLICY_BLOCKED_KMS_ACTIONS"
+        ]
+      }
+    },
+    "SEC08-BP02": {
+      "assessability": "static",
+      "assessability_rationale": "Encryption-at-rest flags on storage resources are declared attributes.",
+      "checks": [
+        {
+          "id": "SEC08-BP02-C1",
+          "intent": "Databases and volumes are encrypted at rest.",
+          "resource_types": [
+            "aws_db_instance",
+            "aws_rds_cluster",
+            "aws_ebs_volume",
+            "aws_efs_file_system",
+            "aws_dynamodb_table",
+            "aws_redshift_cluster",
+            "aws_opensearch_domain",
+            "aws_sqs_queue",
+            "aws_sns_topic"
+          ],
+          "companion_resources": [
+            "aws_ebs_encryption_by_default"
+          ],
+          "conditions": [
+            {
+              "resource_type": "aws_db_instance",
+              "attribute_path": "storage_encrypted",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_ebs_volume",
+              "attribute_path": "encrypted",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_efs_file_system",
+              "attribute_path": "encrypted",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_opensearch_domain",
+              "attribute_path": "encrypt_at_rest.enabled",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_sqs_queue",
+              "attribute_path": "sqs_managed_sse_enabled",
+              "operator": "truthy",
+              "value": null
+            }
+          ],
+          "pass_rule": "Encryption attribute true.",
+          "fail_rule": "Encryption attribute false, or omitted where default is off (aws_db_instance, aws_ebs_volume); EFS fails only when encrypted = false",
+          "unknown_when": "Value unresolved.",
+          "default_behavior": "RDS instance and EBS: unencrypted unless set (EBS follows account default); EFS encrypts by default (encrypted defaults to true); DynamoDB and SQS encrypt by default with AWS-owned keys",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "HRD002"
+            ],
+            "query": "infragraph-slicer query --db g.db --type aws_db_instance --where storage_encrypted!=true"
+          },
+          "aws_config_rules": [
+            "RDS_STORAGE_ENCRYPTED",
+            "ENCRYPTED_VOLUMES",
+            "EFS_ENCRYPTED_CHECK",
+            "OPENSEARCH_ENCRYPTED_AT_REST",
+            "DYNAMODB_TABLE_ENCRYPTED_KMS",
+            "REDSHIFT_CLUSTER_KMS_ENABLED",
+            "SNS_ENCRYPTED_KMS",
+            "CLOUDWATCH_LOG_GROUP_ENCRYPTED"
+          ],
+          "prowler_checks": [
+            "rds_instance_storage_encrypted",
+            "ec2_ebs_volume_encryption",
+            "efs_encryption_at_rest_enabled"
+          ],
+          "traps": [
+            "aws_ebs_encryption_by_default can satisfy volumes separately.",
+            "Aurora uses aws_rds_cluster.storage_encrypted (defaults on only for serverless/engine modes in newer versions)."
+          ],
+          "severity": "high"
+        }
+      ],
+      "evidence_hints": [],
+      "team_questions": [],
+      "external_mappings": {
+        "prowler": [
+          "efs_encryption_at_rest_enabled",
+          "opensearch_service_domains_encryption_at_rest_enabled",
+          "ec2_ebs_volume_encryption",
+          "rds_instance_storage_encrypted",
+          "cloudtrail_kms_encryption_enabled",
+          "cloudwatch_log_group_kms_encryption_enabled",
+          "dynamodb_accelerator_cluster_encryption_enabled",
+          "dynamodb_tables_kms_cmk_encryption_enabled",
+          "ec2_ebs_default_encryption",
+          "ec2_ebs_snapshots_encrypted",
+          "eks_cluster_kms_cmk_encryption_in_secrets_enabled",
+          "glue_data_catalogs_connection_passwords_encryption_enabled",
+          "glue_data_catalogs_metadata_encryption_enabled",
+          "glue_database_connections_ssl_enabled",
+          "glue_development_endpoints_cloudwatch_logs_encryption_enabled",
+          "glue_development_endpoints_job_bookmark_encryption_enabled",
+          "glue_development_endpoints_s3_encryption_enabled",
+          "glue_etl_jobs_amazon_s3_encryption_enabled",
+          "glue_etl_jobs_cloudwatch_logs_encryption_enabled",
+          "glue_etl_jobs_job_bookmark_encryption_enabled",
+          "sagemaker_notebook_instance_encryption_enabled",
+          "sagemaker_training_jobs_intercontainer_encryption_enabled",
+          "sagemaker_training_jobs_volume_and_output_encryption_enabled",
+          "sqs_queues_server_side_encryption_enabled",
+          "workspaces_volume_encryption_enabled"
+        ],
+        "aws_config": [
+          "RDS_STORAGE_ENCRYPTED",
+          "ENCRYPTED_VOLUMES",
+          "EFS_ENCRYPTED_CHECK",
+          "EC2_EBS_ENCRYPTION_BY_DEFAULT",
+          "OPENSEARCH_ENCRYPTED_AT_REST",
+          "DYNAMODB_TABLE_ENCRYPTED_KMS",
+          "REDSHIFT_CLUSTER_KMS_ENABLED",
+          "SNS_ENCRYPTED_KMS",
+          "CLOUDWATCH_LOG_GROUP_ENCRYPTED",
+          "CLOUD_TRAIL_ENCRYPTION_ENABLED",
+          "BACKUP_RECOVERY_POINT_ENCRYPTED",
+          "RDS_SNAPSHOT_ENCRYPTED",
+          "SAGEMAKER_NOTEBOOK_INSTANCE_KMS_KEY_CONFIGURED",
+          "SECRETSMANAGER_USING_CMK"
+        ]
+      }
+    },
+    "SEC08-BP03": {
+      "assessability": "static",
+      "assessability_rationale": "Account-level and bucket-level default encryption settings are declared and decidable.",
+      "checks": [
+        {
+          "id": "SEC08-BP03-C1",
+          "intent": "Default encryption is enforced for new volumes and S3 objects.",
+          "resource_types": [
+            "aws_ebs_encryption_by_default",
+            "aws_s3_bucket_server_side_encryption_configuration"
+          ],
+          "companion_resources": [
+            "aws_s3_bucket"
+          ],
+          "conditions": [
+            {
+              "resource_type": "aws_ebs_encryption_by_default",
+              "attribute_path": "enabled",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_s3_bucket_server_side_encryption_configuration",
+              "attribute_path": "rule.apply_server_side_encryption_by_default.sse_algorithm",
+              "operator": "in",
+              "value": [
+                "aws:kms",
+                "AES256"
+              ]
+            }
+          ],
+          "pass_rule": "Default encryption configured for each bucket and region.",
+          "fail_rule": "Bucket without SSE configuration resource.",
+          "unknown_when": "Bucket created via a module with the config hidden.",
+          "default_behavior": "S3 applies SSE-S3 by default since Jan 2023; EBS default encryption is off",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "HRD006"
+            ],
+            "query": "infragraph-slicer query --db g.db --type aws_s3_bucket_server_side_encryption_configuration --count"
+          },
+          "aws_config_rules": [
+            "S3_BUCKET_SERVER_SIDE_ENCRYPTION_ENABLED",
+            "S3_DEFAULT_ENCRYPTION_KMS",
+            "EC2_EBS_ENCRYPTION_BY_DEFAULT"
+          ],
+          "prowler_checks": [
+            "s3_bucket_default_encryption"
+          ],
+          "traps": [
+            "Because S3 encrypts by default, absence is only a CMK-intent gap."
+          ],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [],
+      "team_questions": [],
+      "external_mappings": {
+        "prowler": [
+          "s3_bucket_default_encryption",
+          "sagemaker_notebook_instance_encryption_enabled"
+        ],
+        "aws_config": [
+          "S3_BUCKET_SERVER_SIDE_ENCRYPTION_ENABLED",
+          "S3_DEFAULT_ENCRYPTION_KMS",
+          "EC2_EBS_ENCRYPTION_BY_DEFAULT"
+        ]
+      }
+    },
+    "SEC08-BP04": {
+      "assessability": "static",
+      "assessability_rationale": "Public access blocks, bucket policies, versioning and key policies are all declared access controls.",
+      "checks": [
+        {
+          "id": "SEC08-BP04-C1",
+          "intent": "S3 buckets block public access.",
+          "resource_types": [
+            "aws_s3_bucket",
+            "aws_s3_bucket_public_access_block",
+            "aws_s3_account_public_access_block"
+          ],
+          "companion_resources": [
+            "aws_s3_account_public_access_block"
+          ],
+          "conditions": [
+            {
+              "resource_type": "aws_s3_bucket_public_access_block",
+              "attribute_path": "block_public_acls",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_s3_bucket_public_access_block",
+              "attribute_path": "block_public_policy",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_s3_bucket_public_access_block",
+              "attribute_path": "ignore_public_acls",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_s3_bucket_public_access_block",
+              "attribute_path": "restrict_public_buckets",
+              "operator": "truthy",
+              "value": null
+            }
+          ],
+          "pass_rule": "All four flags true per bucket or at account level.",
+          "fail_rule": "Any flag false or no block resource.",
+          "unknown_when": "Bucket id unresolved.",
+          "default_behavior": "aws_s3_bucket_public_access_block flags each default to false once the resource exists; S3 itself enables all four settings on new buckets by default, so a bucket with no block resource is not proof of exposure",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "HRD001",
+              "EXP002"
+            ],
+            "query": "infragraph-slicer query --db g.db --type aws_s3_bucket_public_access_block --where block_public_policy!=true"
+          },
+          "aws_config_rules": [
+            "S3_BUCKET_LEVEL_PUBLIC_ACCESS_PROHIBITED",
+            "S3_ACCOUNT_LEVEL_PUBLIC_ACCESS_BLOCKS_PERIODIC",
+            "S3_BUCKET_PUBLIC_READ_PROHIBITED",
+            "S3_BUCKET_PUBLIC_WRITE_PROHIBITED"
+          ],
+          "prowler_checks": [
+            "s3_bucket_acl_prohibited"
+          ],
+          "traps": [
+            "Account-level block satisfies the bucket check.",
+            "The query lists only existing block resources; buckets with no aws_s3_bucket_public_access_block (and no account-level block) are missed. Compare against the aws_s3_bucket inventory."
+          ],
+          "severity": "high"
+        },
+        {
+          "id": "SEC08-BP04-C2",
+          "intent": "Data buckets keep versions for recovery.",
+          "resource_types": [
+            "aws_s3_bucket_versioning"
+          ],
+          "companion_resources": [
+            "aws_s3_bucket"
+          ],
+          "conditions": [
+            {
+              "resource_type": "aws_s3_bucket_versioning",
+              "attribute_path": "versioning_configuration.status",
+              "operator": "equals",
+              "value": "Enabled"
+            }
+          ],
+          "pass_rule": "Versioning Enabled.",
+          "fail_rule": "No aws_s3_bucket_versioning for the bucket, or status Suspended or Disabled.",
+          "unknown_when": "Unresolved.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "S3_BUCKET_VERSIONING_ENABLED"
+          ],
+          "prowler_checks": [
+            "s3_bucket_object_versioning"
+          ],
+          "traps": [
+            "Legacy inline versioning on aws_s3_bucket (deprecated) also enables versioning; Object Lock buckets require it."
+          ],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [],
+      "team_questions": [],
+      "external_mappings": {
+        "prowler": [
+          "sns_topics_kms_encryption_at_rest_enabled",
+          "s3_bucket_object_versioning",
+          "organizations_account_part_of_organizations"
+        ],
+        "aws_config": [
+          "S3_BUCKET_LEVEL_PUBLIC_ACCESS_PROHIBITED",
+          "S3_ACCOUNT_LEVEL_PUBLIC_ACCESS_BLOCKS_PERIODIC",
+          "S3_BUCKET_PUBLIC_READ_PROHIBITED",
+          "S3_BUCKET_PUBLIC_WRITE_PROHIBITED",
+          "S3_BUCKET_VERSIONING_ENABLED",
+          "EBS_SNAPSHOT_PUBLIC_RESTORABLE_CHECK",
+          "RDS_SNAPSHOTS_PUBLIC_PROHIBITED",
+          "SSM_DOCUMENT_NOT_PUBLIC"
+        ]
+      }
+    },
+    "SEC09-BP01": {
+      "assessability": "partial",
+      "assessability_rationale": "Certificate resources and renewal settings are visible, but private key handling happens at runtime.",
+      "checks": [
+        {
+          "id": "SEC09-BP01-C1",
+          "intent": "Certificates are issued by ACM with managed renewal.",
+          "resource_types": [
+            "aws_acm_certificate",
+            "aws_acm_certificate_validation"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_acm_certificate",
+              "attribute_path": "certificate_body",
+              "operator": "absent",
+              "value": null
+            },
+            {
+              "resource_type": "aws_acm_certificate",
+              "attribute_path": "validation_method",
+              "operator": "in",
+              "value": [
+                "DNS",
+                "EMAIL"
+              ]
+            }
+          ],
+          "pass_rule": "ACM-issued with DNS validation.",
+          "fail_rule": "Imported certificate with fixed expiry.",
+          "unknown_when": "Cert from another stack.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "ACM_CERTIFICATE_EXPIRATION_CHECK",
+            "ELB_ACM_CERTIFICATE_REQUIRED",
+            "ELBV2_ACM_CERTIFICATE_REQUIRED"
+          ],
+          "prowler_checks": [
+            "acm_certificates_expiration_check"
+          ],
+          "traps": [
+            "Email validation needs people to click renewals."
+          ],
+          "severity": "medium"
+        }
+      ],
+      "evidence_hints": [
+        "imported certs",
+        "private CA"
+      ],
+      "team_questions": [
+        "Who owns certificates that aren't from ACM?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "acm_certificates_expiration_check",
+          "directoryservice_ldap_certificate_expiration"
+        ],
+        "aws_config": [
+          "ACM_CERTIFICATE_EXPIRATION_CHECK",
+          "ELB_ACM_CERTIFICATE_REQUIRED",
+          "ELBV2_ACM_CERTIFICATE_REQUIRED"
+        ]
+      }
+    },
+    "SEC09-BP02": {
+      "assessability": "static",
+      "assessability_rationale": "Listener protocols, TLS policies and enforced-HTTPS settings are declared attributes.",
+      "checks": [
+        {
+          "id": "SEC09-BP02-C1",
+          "intent": "Load balancer listeners use HTTPS with a modern TLS policy, or redirect HTTP.",
+          "resource_types": [
+            "aws_lb_listener",
+            "aws_alb_listener",
+            "aws_elb"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_lb_listener",
+              "attribute_path": "protocol",
+              "operator": "in",
+              "value": [
+                "HTTPS",
+                "TLS"
+              ]
+            },
+            {
+              "resource_type": "aws_lb_listener",
+              "attribute_path": "ssl_policy",
+              "operator": "not_in",
+              "value": [
+                "ELBSecurityPolicy-2016-08",
+                "ELBSecurityPolicy-TLS-1-0-2015-04"
+              ]
+            }
+          ],
+          "pass_rule": "HTTPS/TLS with current policy or HTTP listener that redirects.",
+          "fail_rule": "HTTP forwarding listener, ssl_policy omitted on an HTTPS/TLS listener (provider default ELBSecurityPolicy-2016-08), or an outdated ssl_policy",
+          "unknown_when": "Policy from variable.",
+          "default_behavior": "ssl_policy defaults to ELBSecurityPolicy-2016-08 for HTTPS/TLS listeners (an outdated policy that allows TLS 1.0/1.1), so omission fails; HTTP listeners have no policy",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "HRD005"
+            ],
+            "query": "infragraph-slicer query --db g.db --type aws_lb_listener --where protocol=HTTP"
+          },
+          "aws_config_rules": [
+            "ELB_TLS_HTTPS_LISTENERS_ONLY",
+            "ALB_HTTP_TO_HTTPS_REDIRECTION_CHECK"
+          ],
+          "prowler_checks": [
+            "elbv2_ssl_listeners",
+            "elbv2_insecure_ssl_ciphers"
+          ],
+          "traps": [
+            "Default HTTP listener with redirect action is compliant.",
+            "Do not treat an omitted ssl_policy as pass: not_in matches an absent value but the provider default is itself on the outdated list."
+          ],
+          "severity": "high"
+        },
+        {
+          "id": "SEC09-BP02-C2",
+          "intent": "S3 buckets deny non-TLS requests.",
+          "resource_types": [
+            "aws_s3_bucket_policy"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_s3_bucket_policy",
+              "attribute_path": "policy",
+              "operator": "contains",
+              "value": "aws:SecureTransport"
+            }
+          ],
+          "pass_rule": "Policy denies when SecureTransport is false.",
+          "fail_rule": "No such statement.",
+          "unknown_when": "Policy unresolved.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "S3_BUCKET_SSL_REQUESTS_ONLY"
+          ],
+          "prowler_checks": [
+            "s3_bucket_secure_transport_policy"
+          ],
+          "traps": [],
+          "severity": "medium"
+        },
+        {
+          "id": "SEC09-BP02-C3",
+          "intent": "CloudFront, OpenSearch, API Gateway and Redshift require TLS.",
+          "resource_types": [
+            "aws_cloudfront_distribution",
+            "aws_opensearch_domain",
+            "aws_api_gateway_domain_name",
+            "aws_redshift_parameter_group"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_cloudfront_distribution",
+              "attribute_path": "default_cache_behavior.viewer_protocol_policy",
+              "operator": "not_equals",
+              "value": "allow-all"
+            },
+            {
+              "resource_type": "aws_opensearch_domain",
+              "attribute_path": "domain_endpoint_options.enforce_https",
+              "operator": "truthy",
+              "value": null
+            },
+            {
+              "resource_type": "aws_opensearch_domain",
+              "attribute_path": "node_to_node_encryption.enabled",
+              "operator": "truthy",
+              "value": null
+            }
+          ],
+          "pass_rule": "HTTPS enforced, node-to-node encryption on.",
+          "fail_rule": "allow-all, enforce_https false.",
+          "unknown_when": "Unresolved.",
+          "default_behavior": "enforce_https true; node_to_node off",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "OPENSEARCH_HTTPS_REQUIRED",
+            "OPENSEARCH_NODE_TO_NODE_ENCRYPTION_CHECK",
+            "REDSHIFT_REQUIRE_TLS_SSL",
+            "API_GW_SSL_ENABLED"
+          ],
+          "prowler_checks": [
+            "cloudfront_distributions_https_enabled",
+            "opensearch_service_domains_https_communications_enforced"
+          ],
+          "traps": [],
+          "severity": "medium"
+        }
+      ],
+      "evidence_hints": [],
+      "team_questions": [],
+      "external_mappings": {
+        "prowler": [
+          "opensearch_service_domains_node_to_node_encryption_enabled",
+          "opensearch_service_domains_https_communications_enforced",
+          "apigateway_restapi_client_certificate_enabled",
+          "cloudfront_distributions_field_level_encryption_enabled",
+          "cloudfront_distributions_https_enabled",
+          "cloudfront_distributions_using_deprecated_ssl_protocols",
+          "elb_insecure_ssl_ciphers",
+          "elb_ssl_listeners",
+          "elbv2_insecure_ssl_ciphers",
+          "elbv2_listener_pqc_tls_enabled",
+          "cloudfront_distributions_pqc_tls_enabled",
+          "apigateway_domain_name_pqc_tls_enabled",
+          "transfer_server_pqc_ssh_kex_enabled",
+          "elbv2_ssl_listeners",
+          "s3_bucket_secure_transport_policy"
+        ],
+        "aws_config": [
+          "ELB_TLS_HTTPS_LISTENERS_ONLY",
+          "ALB_HTTP_TO_HTTPS_REDIRECTION_CHECK",
+          "S3_BUCKET_SSL_REQUESTS_ONLY",
+          "OPENSEARCH_HTTPS_REQUIRED",
+          "OPENSEARCH_NODE_TO_NODE_ENCRYPTION_CHECK",
+          "REDSHIFT_REQUIRE_TLS_SSL",
+          "API_GW_SSL_ENABLED"
+        ]
+      }
+    },
+    "SEC09-BP03": {
+      "assessability": "partial",
+      "assessability_rationale": "Mutual TLS and signed requests are partly configurable, though service-to-service auth lives in application code.",
+      "checks": [
+        {
+          "id": "SEC09-BP03-C1",
+          "intent": "Entry points require client or caller authentication.",
+          "resource_types": [
+            "aws_api_gateway_method",
+            "aws_apigatewayv2_route",
+            "aws_lb_listener",
+            "aws_apigatewayv2_domain_name"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_api_gateway_method",
+              "attribute_path": "authorization",
+              "operator": "not_equals",
+              "value": "NONE"
+            }
+          ],
+          "pass_rule": "Authorizer or IAM auth set.",
+          "fail_rule": "authorization NONE on non-public routes.",
+          "unknown_when": "Intent for public routes unknown.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": "infragraph-slicer query --db g.db --type aws_api_gateway_method --where authorization=NONE"
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [
+            "apigateway_restapi_authorizers_enabled",
+            "apigatewayv2_api_authorizers_enabled"
+          ],
+          "traps": [
+            "Some routes are meant to be public (health, webhooks)."
+          ],
+          "severity": "medium"
+        }
+      ],
+      "evidence_hints": [
+        "mTLS config",
+        "authorizers"
+      ],
+      "team_questions": [
+        "How do services prove who they are to each other?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC10-BP01": {
+      "assessability": "partial",
+      "assessability_rationale": "Registered security contacts are a Terraform resource, but identifying key people is organizational.",
+      "checks": [
+        {
+          "id": "SEC10-BP01-C1",
+          "intent": "A security alternate contact is registered on the account.",
+          "resource_types": [
+            "aws_account_alternate_contact"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_account_alternate_contact",
+              "attribute_path": "alternate_contact_type",
+              "operator": "equals",
+              "value": "SECURITY"
+            }
+          ],
+          "pass_rule": "SECURITY contact resource exists.",
+          "fail_rule": "No contact resource.",
+          "unknown_when": "Set via console or org.",
+          "default_behavior": null,
+          "scope": "account",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [
+            "account_security_contact_information_is_registered"
+          ],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "aws_account_alternate_contact",
+        "on-call config"
+      ],
+      "team_questions": [
+        "Who is paged for a security event and who is the external escalation?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "account_maintain_current_contact_details",
+          "account_security_contact_information_is_registered",
+          "account_security_questions_are_registered_in_the_aws_account",
+          "iam_support_role_created"
+        ],
+        "aws_config": []
+      }
+    },
+    "SEC10-BP02": {
+      "assessability": "process",
+      "assessability_rationale": "Incident plans are written documents and rehearsed practice.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "Is there a written incident management plan and where is it?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC10-BP03": {
+      "assessability": "process",
+      "assessability_rationale": "Playbooks are documents and exercises.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "Which scenarios have playbooks and when were they last used?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC10-BP04": {
+      "assessability": "process",
+      "assessability_rationale": "Simulations are scheduled team exercises.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "When did you last run a game day or tabletop?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC10-BP05": {
+      "assessability": "process",
+      "assessability_rationale": "Learning from incidents is a review culture.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "How do post-incident findings reach the backlog?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC11-BP01": {
+      "assessability": "process",
+      "assessability_rationale": "Ownership and training are team practice.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "Who owns application security in each team?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC11-BP02": {
+      "assessability": "process",
+      "assessability_rationale": "Secure coding guidelines are documents and review habits.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "Which secure-coding standard do you follow?"
+      ],
+      "external_mappings": {
+        "prowler": [
+          "ecr_repositories_scan_images_on_push_enabled",
+          "ecr_repositories_scan_vulnerabilities_in_latest_image"
+        ],
+        "aws_config": []
+      }
+    },
+    "SEC11-BP03": {
+      "assessability": "process",
+      "assessability_rationale": "Test automation lives in CI and source repos, outside infrastructure config.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "Which security tests run in CI and do they block release?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC11-BP04": {
+      "assessability": "process",
+      "assessability_rationale": "Penetration tests are scheduled engagements.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "When was the last pen test and what remains open?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC11-BP05": {
+      "assessability": "process",
+      "assessability_rationale": "Code review is a source-control workflow.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "Is review mandatory and by whom?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC11-BP06": {
+      "assessability": "partial",
+      "assessability_rationale": "Central artifact repositories can be declared, but enforcement of their use is a pipeline matter.",
+      "checks": [
+        {
+          "id": "SEC11-BP06-C1",
+          "intent": "A private package repository is provisioned.",
+          "resource_types": [
+            "aws_codeartifact_domain",
+            "aws_codeartifact_repository",
+            "aws_ecr_repository"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_codeartifact_repository",
+              "attribute_path": "domain",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "CodeArtifact or private registry present.",
+          "fail_rule": "None declared.",
+          "unknown_when": "Third-party registry used.",
+          "default_behavior": null,
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "codeartifact repos",
+        "upstream config"
+      ],
+      "team_questions": [
+        "Do builds pull straight from public registries?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    },
+    "SEC11-BP07": {
+      "assessability": "partial",
+      "assessability_rationale": "Deployment pipeline resources show up in config but whether all changes go through them is practice.",
+      "checks": [
+        {
+          "id": "SEC11-BP07-C1",
+          "intent": "Deployments flow through a managed pipeline.",
+          "resource_types": [
+            "aws_codepipeline",
+            "aws_codedeploy_app",
+            "aws_codebuild_project"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_codebuild_project",
+              "attribute_path": "environment.privileged_mode",
+              "operator": "falsy",
+              "value": null
+            }
+          ],
+          "pass_rule": "Pipeline present and builds unprivileged.",
+          "fail_rule": "Privileged build or no pipeline.",
+          "unknown_when": "CI is external (GitHub Actions etc.).",
+          "default_behavior": "privileged_mode false",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [],
+            "query": null
+          },
+          "aws_config_rules": [
+            "CODEBUILD_PROJECT_ENVVAR_AWSCRED_CHECK",
+            "CODEBUILD_PROJECT_ARTIFACT_ENCRYPTION"
+          ],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "low"
+        }
+      ],
+      "evidence_hints": [
+        "CI system",
+        "deploy roles"
+      ],
+      "team_questions": [
+        "Can anyone deploy by hand to prod?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": [
+          "CODEBUILD_PROJECT_ENVVAR_AWSCRED_CHECK"
+        ]
+      }
+    },
+    "SEC11-BP08": {
+      "assessability": "process",
+      "assessability_rationale": "Pipeline security assessment is a periodic review.",
+      "checks": [],
+      "evidence_hints": [],
+      "team_questions": [
+        "How do you review pipeline permissions and integrity?"
+      ],
+      "external_mappings": {
+        "prowler": [],
+        "aws_config": []
+      }
+    }
+  }
+}

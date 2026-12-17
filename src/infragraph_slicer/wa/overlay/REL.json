@@ -1,0 +1,2560 @@
+{
+ "pillar": "REL",
+ "lens_version_seen": "Well-Architected Framework (10-04-2026)",
+ "best_practices": {
+  "REL01-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Knowing which quotas bind the design is a human review of limits against expected growth; Terraform holds no limit awareness.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which service quotas could we hit at 2x and 10x current load?",
+    "Where is the quota inventory kept and who owns it?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL01-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Quota increase requests and templates can be declared in code, but whether coverage spans every account and region is an org fact.",
+   "checks": [
+    {
+     "id": "REL01-BP02-C1",
+     "intent": "Quota increases are codified instead of requested by hand",
+     "resource_types": [
+      "aws_servicequotas_service_quota"
+     ],
+     "companion_resources": [
+      "aws_servicequotas_template",
+      "aws_servicequotas_template_association"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_servicequotas_service_quota",
+       "attribute_path": "value",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Quota resources exist for services the workload is known to stress",
+     "fail_rule": "No quota resources found where the workload clearly needs raised limits",
+     "unknown_when": "Quota need is not known from config alone",
+     "default_behavior": "Account defaults apply when absent",
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Presence of a quota resource does not show it covers every region or account in use"
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Quota resources per region/provider alias",
+    "Service quota templates at the org level"
+   ],
+   "team_questions": [
+    "How do new accounts and regions get their quota baseline?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL01-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Designing around hard limits is an architectural judgment about the workload, not a property of any single resource block.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which limits are fixed and not raisable, and how does the design stay under them?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL01-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Alarms on quota usage can be declared, but whether the right quotas are watched and acted on is a team practice.",
+   "checks": [
+    {
+     "id": "REL01-BP04-C1",
+     "intent": "Quota utilisation is alarmed",
+     "resource_types": [
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "companion_resources": [
+      "aws_servicequotas_service_quota",
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "namespace",
+       "operator": "equals",
+       "value": "AWS/Usage"
+      }
+     ],
+     "pass_rule": "At least one alarm on the AWS/Usage namespace with an alarm action",
+     "fail_rule": "No usage-namespace alarms in a workload with scaled resources",
+     "unknown_when": "Namespace comes from an unresolved variable",
+     "default_behavior": "No quota alarms by default",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "dynamodb-throughput-limit-check"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Alarm with no alarm_actions notifies nobody"
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "AWS/Usage alarms and their actions"
+   ],
+   "team_questions": [
+    "Who is paged when a quota crosses its threshold?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "dynamodb-throughput-limit-check"
+    ]
+   }
+  },
+  "REL01-BP05": {
+   "assessability": "partial",
+   "assessability_rationale": "Code can request quota changes, but whether quota handling is truly automated end to end depends on tooling outside the config.",
+   "checks": [
+    {
+     "id": "REL01-BP05-C1",
+     "intent": "Quota raises are driven by code or a pipeline",
+     "resource_types": [
+      "aws_servicequotas_service_quota",
+      "aws_servicequotas_template"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_servicequotas_service_quota",
+       "attribute_path": "value",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Quota resources or templates present",
+     "fail_rule": "Quotas are managed only by hand",
+     "unknown_when": "Automation may live in an external pipeline",
+     "default_behavior": "Not managed",
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Quota resources or templates in the repo"
+   ],
+   "team_questions": [
+    "Is there a pipeline that watches quota usage and files increases?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL01-BP06": {
+   "assessability": "process",
+   "assessability_rationale": "Judging whether headroom covers failover load needs capacity numbers and failover plans that config does not encode.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "If one AZ or Region fails, do remaining quotas absorb its load?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL02-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Config shows multi-AZ endpoints and DNS failover, but whether the whole public path is highly available is a design judgment.",
+   "checks": [
+    {
+     "id": "REL02-BP01-C1",
+     "intent": "Public load balancers span at least two AZs",
+     "resource_types": [
+      "aws_lb",
+      "aws_alb"
+     ],
+     "companion_resources": [
+      "aws_subnet"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_lb",
+       "attribute_path": "subnets",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_lb",
+       "attribute_path": "subnet_mapping",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Internet-facing load balancer attaches subnets in two or more distinct AZs",
+     "fail_rule": "Single subnet or single-AZ load balancer",
+     "unknown_when": "Subnet AZs cannot be resolved from variables",
+     "default_behavior": "No default; subnets are required for ALB/NLB",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_lb --where internal!=true"
+     },
+     "aws_config_rules": [
+      "elbv2-multiple-az",
+      "clb-multiple-az"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Count subnets by distinct availability_zone, not by number of subnet ids",
+      "Gateway and network LBs may use subnet_mapping instead of subnets",
+      "internal defaults to false, so omitting it means internet-facing; filter with internal!=true, not internal=false."
+     ],
+     "severity": "high"
+    },
+    {
+     "id": "REL02-BP01-C2",
+     "intent": "DNS in front of public endpoints has health checking or failover",
+     "resource_types": [
+      "aws_route53_record"
+     ],
+     "companion_resources": [
+      "aws_route53_health_check"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_route53_record",
+       "attribute_path": "failover_routing_policy",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_route53_record",
+       "attribute_path": "health_check_id",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Records for public endpoints use health checks or a failover/multi-value policy",
+     "fail_rule": "Single static record to a single endpoint",
+     "unknown_when": "Record target is a data source",
+     "default_behavior": "Simple routing",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Alias records may use evaluate_target_health instead of a health check id"
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "AZ spread of subnets under each public LB",
+    "Route 53 policy for public names"
+   ],
+   "team_questions": [
+    "What happens to public traffic if one AZ or DNS provider fails?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "clb-multiple-az",
+     "elbv2-multiple-az"
+    ]
+   }
+  },
+  "REL02-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Redundant VPN tunnels or links are visible in config, but physical path diversity is not.",
+   "checks": [
+    {
+     "id": "REL02-BP02-C1",
+     "intent": "VPN connections have redundancy",
+     "resource_types": [
+      "aws_vpn_connection",
+      "aws_customer_gateway",
+      "aws_dx_connection"
+     ],
+     "companion_resources": [
+      "aws_dx_gateway",
+      "aws_ec2_transit_gateway"
+     ],
+     "conditions": [],
+     "pass_rule": "More than one VPN connection, or a Direct Connect link plus VPN backup",
+     "fail_rule": "Exactly one connectivity resource to on-prem",
+     "unknown_when": "Hybrid link may be managed in another repo",
+     "default_behavior": "One connection means one point of failure",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "vpc-vpn-2-tunnels-up"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "A single aws_vpn_connection already has two tunnels; check tunnels are both used and in separate customer gateways or devices",
+      "tunnel2_inside_cidr is an optional CIDR override, not a redundancy signal; redundancy means more than one aws_vpn_connection or a Direct Connect plus VPN backup."
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "Count of VPN and Direct Connect resources",
+    "Customer gateway distribution"
+   ],
+   "team_questions": [
+    "Do on-prem links use separate devices and carriers?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "vpc-vpn-2-tunnels-up"
+    ]
+   }
+  },
+  "REL03-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Choosing service boundaries is a design decision that Terraform cannot grade.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Where is this documented and who reviews changes to it?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL03-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Domain-focused services are an organizational and code-design property outside infrastructure config.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Where is this documented and who reviews changes to it?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL03-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "API contracts live in API specs and team agreements, not in resource settings.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Where is this documented and who reviews changes to it?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL04-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Classifying dependencies as hard or soft real-time or batch is analysis done by people.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which dependencies are synchronous and which are queued or batched?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL04-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Queues, topics and event buses show decoupling intent, yet whether a given call path is really loosely coupled needs app knowledge.",
+   "checks": [
+    {
+     "id": "REL04-BP02-C1",
+     "intent": "Messaging primitives exist between components",
+     "resource_types": [
+      "aws_sqs_queue",
+      "aws_sns_topic",
+      "aws_cloudwatch_event_rule",
+      "aws_kinesis_stream"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_sqs_queue",
+       "attribute_path": "name",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Messaging resources exist and are referenced by producers and consumers",
+     "fail_rule": "No messaging resources in a multi-component workload",
+     "unknown_when": "Components may talk over HTTP outside this repo",
+     "default_behavior": "None",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_sqs_queue --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Producer/consumer references to queues and topics"
+   ],
+   "team_questions": [
+    "Which service calls are synchronous with no buffer?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL04-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Constant-work design is about how code behaves under load, invisible in config.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Does load on this path change the amount of work per cycle?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL04-BP04": {
+   "assessability": "process",
+   "assessability_rationale": "Idempotency is implemented in application logic and APIs.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which mutating calls can be retried safely and how is that proven?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL05-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Degrading gracefully is application behavior; infra cannot show a soft dependency.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What does the user see when each dependency is down?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL05-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Throttle settings are visible on gateways and usage plans, but whether the limits are right is unknowable from config.",
+   "checks": [
+    {
+     "id": "REL05-BP02-C1",
+     "intent": "API stages have throttling configured",
+     "resource_types": [
+      "aws_api_gateway_method_settings",
+      "aws_api_gateway_usage_plan",
+      "aws_apigatewayv2_stage"
+     ],
+     "companion_resources": [
+      "aws_wafv2_web_acl"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_api_gateway_method_settings",
+       "attribute_path": "settings.throttling_rate_limit",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_apigatewayv2_stage",
+       "attribute_path": "default_route_settings.throttling_rate_limit",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Each public API stage sets a rate limit or has a usage plan",
+     "fail_rule": "Public API stage with no throttling settings",
+     "unknown_when": "Limit values come from variables",
+     "default_behavior": "Account-level default throttle applies",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_api_gateway_stage --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Account default throttle exists, so absence is a weak signal not a hard failure",
+      "WAF rate rules are an alternative control",
+      "WAF rate limiting is a rate_based_statement inside an aws_wafv2_web_acl rule; there is no aws_wafv2_rate_based_rule resource."
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "Throttle values per API stage",
+    "WAF rate-based rules"
+   ],
+   "team_questions": [
+    "How were the throttle numbers chosen?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL05-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Retry limits and backoff are implemented in client code and SDK settings.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Do callers use capped, jittered retries?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL05-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Queue length caps and retention are configurable, but fail-fast behavior is in code.",
+   "checks": [
+    {
+     "id": "REL05-BP04-C1",
+     "intent": "Queues bound retention and use dead-letter handling",
+     "resource_types": [
+      "aws_sqs_queue"
+     ],
+     "companion_resources": [
+      "aws_sqs_queue_redrive_policy"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_sqs_queue",
+       "attribute_path": "redrive_policy",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_sqs_queue",
+       "attribute_path": "message_retention_seconds",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Queue sets a redrive policy and explicit retention",
+     "fail_rule": "Queue with no redrive policy",
+     "unknown_when": "Policy is built from unresolved JSON",
+     "default_behavior": "Retention 345600 seconds (4 days); no DLQ",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "lambda-dlq-check"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "redrive_policy may be set via aws_sqs_queue_redrive_policy separately"
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Queue retention and DLQ wiring"
+   ],
+   "team_questions": [
+    "What happens to requests when a queue is deep?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "lambda-dlq-check"
+    ]
+   }
+  },
+  "REL05-BP05": {
+   "assessability": "partial",
+   "assessability_rationale": "Function and integration timeouts are set in config, but correct values depend on dependency latency data.",
+   "checks": [
+    {
+     "id": "REL05-BP05-C1",
+     "intent": "Timeouts are set explicitly on functions and integrations",
+     "resource_types": [
+      "aws_lambda_function",
+      "aws_api_gateway_integration",
+      "aws_lb_target_group"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_lambda_function",
+       "attribute_path": "timeout",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_api_gateway_integration",
+       "attribute_path": "timeout_milliseconds",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Timeouts explicitly set",
+     "fail_rule": "Left at defaults on latency-sensitive paths",
+     "unknown_when": "Value is variable-driven",
+     "default_behavior": "Lambda 3 seconds; API Gateway 29000 ms",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Default Lambda timeout of 3s may be too short or fine; not a verdict"
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Timeout values vs measured p99 latency"
+   ],
+   "team_questions": [
+    "Do clients set their own timeouts?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL05-BP06": {
+   "assessability": "process",
+   "assessability_rationale": "Statelessness is decided in application design.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Where is session or local state kept?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL05-BP07": {
+   "assessability": "process",
+   "assessability_rationale": "Emergency levers are operational switches and runbooks.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which levers can we pull in an incident and who may?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL06-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Logging and metric switches are visible per resource, but coverage of all components is a judgment.",
+   "checks": [
+    {
+     "id": "REL06-BP01-C1",
+     "intent": "Components emit logs or metrics to CloudWatch",
+     "resource_types": [
+      "aws_lb",
+      "aws_api_gateway_stage",
+      "aws_db_instance",
+      "aws_cloudwatch_log_group"
+     ],
+     "companion_resources": [
+      "aws_flow_log",
+      "aws_cloudtrail"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_lb",
+       "attribute_path": "access_logs.enabled",
+       "operator": "truthy",
+       "value": null
+      },
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "enabled_cloudwatch_logs_exports",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "monitoring_interval",
+       "operator": "gte",
+       "value": 1
+      }
+     ],
+     "pass_rule": "Load balancers, databases and API stages have logging or monitoring enabled",
+     "fail_rule": "Component with logging absent or disabled",
+     "unknown_when": "Value from variable",
+     "default_behavior": "Logging off by default for ALB access logs, RDS exports and API access logs",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [
+       "HRD007"
+      ],
+      "query": null
+     },
+     "aws_config_rules": [
+      "elb-logging-enabled",
+      "rds-logging-enabled",
+      "rds-enhanced-monitoring-enabled",
+      "api-gw-execution-logging-enabled",
+      "vpc-flow-logs-enabled",
+      "cloud-trail-cloud-watch-logs-enabled"
+     ],
+     "prowler_checks": [
+      "apigateway_restapi_logging_enabled",
+      "apigatewayv2_api_access_logging_enabled",
+      "awslambda_function_invoke_api_operations_cloudtrail_logging_enabled",
+      "cloudtrail_cloudwatch_logging_enabled",
+      "elb_logging_enabled",
+      "opensearch_service_domains_audit_logging_enabled",
+      "opensearch_service_domains_cloudwatch_logging_enabled",
+      "rds_instance_enhanced_monitoring_enabled",
+      "rds_instance_integration_cloudwatch_logs",
+      "ec2_confidential_workload_host_not_running"
+     ],
+     "traps": [
+      "access_logs block present with enabled=false",
+      "Log group retention_in_days unset keeps logs forever, which is not a monitoring failure"
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "Per-resource logging flags",
+    "Log group list"
+   ],
+   "team_questions": [
+    "Which components are not monitored at all?"
+   ],
+   "external_mappings": {
+    "prowler": [
+     "apigateway_restapi_logging_enabled",
+     "apigatewayv2_api_access_logging_enabled",
+     "awslambda_function_invoke_api_operations_cloudtrail_logging_enabled",
+     "cloudtrail_cloudwatch_logging_enabled",
+     "ec2_confidential_workload_host_not_running",
+     "elb_logging_enabled",
+     "opensearch_service_domains_audit_logging_enabled",
+     "opensearch_service_domains_cloudwatch_logging_enabled",
+     "rds_instance_enhanced_monitoring_enabled",
+     "rds_instance_integration_cloudwatch_logs"
+    ],
+    "aws_config": [
+     "api-gw-execution-logging-enabled",
+     "cloud-trail-cloud-watch-logs-enabled",
+     "elb-logging-enabled",
+     "rds-enhanced-monitoring-enabled",
+     "rds-logging-enabled",
+     "vpc-flow-logs-enabled"
+    ]
+   }
+  },
+  "REL06-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Metric filters and alarms on custom metrics are declarable, but which metrics matter is a team choice.",
+   "checks": [
+    {
+     "id": "REL06-BP02-C1",
+     "intent": "Custom metrics are derived from logs or emitted for key signals",
+     "resource_types": [
+      "aws_cloudwatch_log_metric_filter",
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_log_metric_filter",
+       "attribute_path": "pattern",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Metric filters or alarms on workload KPIs exist",
+     "fail_rule": "No derived metrics at all",
+     "unknown_when": "Metrics emitted by app code only",
+     "default_behavior": "None",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Metric filters and dashboards"
+   ],
+   "team_questions": [
+    "Which business or SLO metrics are tracked?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL06-BP03": {
+   "assessability": "partial",
+   "assessability_rationale": "Alarms with actions are checkable; whether thresholds and routing fit reality is not.",
+   "checks": [
+    {
+     "id": "REL06-BP03-C1",
+     "intent": "Alarms notify someone",
+     "resource_types": [
+      "aws_cloudwatch_metric_alarm"
+     ],
+     "companion_resources": [
+      "aws_sns_topic",
+      "aws_sns_topic_subscription"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "alarm_actions",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Every alarm has at least one alarm action",
+     "fail_rule": "Alarm with empty or missing alarm_actions",
+     "unknown_when": "Actions are resolved from variables",
+     "default_behavior": "No actions by default",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_cloudwatch_metric_alarm --where 'alarm_actions?' --count"
+     },
+     "aws_config_rules": [
+      "cloudwatch-alarm-action-check"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Topic with no subscriptions pages nobody"
+     ],
+     "severity": "high"
+    }
+   ],
+   "evidence_hints": [
+    "Alarm to SNS to subscription chain"
+   ],
+   "team_questions": [
+    "Who receives alarms and how fast do they respond?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "cloudwatch-alarm-action-check"
+    ]
+   }
+  },
+  "REL06-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Alarm-triggered automation targets can be declared, but whether the response works is operational.",
+   "checks": [
+    {
+     "id": "REL06-BP04-C1",
+     "intent": "Alarms trigger automated action",
+     "resource_types": [
+      "aws_cloudwatch_metric_alarm",
+      "aws_autoscaling_policy"
+     ],
+     "companion_resources": [
+      "aws_autoscaling_policy",
+      "aws_cloudwatch_event_rule"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_metric_alarm",
+       "attribute_path": "alarm_actions",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Alarms target scaling policies, SSM, Lambda or EC2 actions",
+     "fail_rule": "All alarms only notify humans",
+     "unknown_when": "Target ARN unresolved",
+     "default_behavior": "None",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Alarm action ARNs by type"
+   ],
+   "team_questions": [
+    "Which alarms have an automated fix?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL06-BP05": {
+   "assessability": "partial",
+   "assessability_rationale": "Log retention and query tooling are in config, but analysis itself is practice.",
+   "checks": [
+    {
+     "id": "REL06-BP05-C1",
+     "intent": "Logs are stored with defined retention and are queryable",
+     "resource_types": [
+      "aws_cloudwatch_log_group",
+      "aws_cloudwatch_query_definition",
+      "aws_athena_workgroup"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_log_group",
+       "attribute_path": "retention_in_days",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Log groups set retention",
+     "fail_rule": "Log groups with no retention for high-volume sources",
+     "unknown_when": "Retention from variable",
+     "default_behavior": "Never expire",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "cloud-trail-cloud-watch-logs-enabled"
+     ],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Retention per log group",
+    "Saved queries or Athena tables"
+   ],
+   "team_questions": [
+    "Who reviews logs and how often?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "cloud-trail-cloud-watch-logs-enabled"
+    ]
+   }
+  },
+  "REL06-BP06": {
+   "assessability": "process",
+   "assessability_rationale": "Reviewing monitoring scope on a schedule is a team routine.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "When was monitoring last reviewed against the current architecture?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL06-BP07": {
+   "assessability": "partial",
+   "assessability_rationale": "Tracing switches exist on several services, but end-to-end coverage needs app instrumentation.",
+   "checks": [
+    {
+     "id": "REL06-BP07-C1",
+     "intent": "Tracing is enabled on request-path services",
+     "resource_types": [
+      "aws_lambda_function",
+      "aws_api_gateway_stage",
+      "aws_apigatewayv2_stage"
+     ],
+     "companion_resources": [
+      "aws_xray_sampling_rule"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_lambda_function",
+       "attribute_path": "tracing_config.mode",
+       "operator": "equals",
+       "value": "Active"
+      },
+      {
+       "resource_type": "aws_api_gateway_stage",
+       "attribute_path": "xray_tracing_enabled",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "Lambda tracing Active and API stage xray enabled",
+     "fail_rule": "Request-path services with tracing off",
+     "unknown_when": "Mode from variable",
+     "default_behavior": "Lambda PassThrough; API Gateway tracing off",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "api-gw-xray-enabled"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "PassThrough only traces if upstream sampled"
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Tracing flags per service"
+   ],
+   "team_questions": [
+    "Is trace context propagated by app code?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "api-gw-xray-enabled"
+    ]
+   }
+  },
+  "REL07-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Auto scaling resources are visible, but whether all scalable parts use them is a design check.",
+   "checks": [
+    {
+     "id": "REL07-BP01-C1",
+     "intent": "Scalable tiers use automatic scaling",
+     "resource_types": [
+      "aws_autoscaling_group",
+      "aws_appautoscaling_target",
+      "aws_appautoscaling_policy"
+     ],
+     "companion_resources": [
+      "aws_autoscaling_policy",
+      "aws_appautoscaling_policy"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "min_size",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "ASG or app-autoscaling target with a policy for each variable-load tier",
+     "fail_rule": "Fixed-size fleet for variable load",
+     "unknown_when": "Sizing from variables",
+     "default_behavior": "Fixed capacity",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "dynamodb-autoscaling-enabled"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "ASG with min=max and no policy is not scaling"
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "Scaling policies per ASG/ECS service/table"
+   ],
+   "team_questions": [
+    "Which tiers are manually sized?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "dynamodb-autoscaling-enabled"
+    ]
+   }
+  },
+  "REL07-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Replacement on impairment is configured via health checks, but recovery behavior needs testing.",
+   "checks": [
+    {
+     "id": "REL07-BP02-C1",
+     "intent": "Groups replace unhealthy instances using load balancer health",
+     "resource_types": [
+      "aws_autoscaling_group"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "health_check_type",
+       "operator": "equals",
+       "value": "ELB"
+      }
+     ],
+     "pass_rule": "ASG behind a load balancer uses ELB health checks",
+     "fail_rule": "ASG behind a load balancer left at EC2 health checks",
+     "unknown_when": "Value from variable",
+     "default_behavior": "EC2 health check type",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "autoscaling-group-elb-healthcheck-required"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "health_check_type is irrelevant when ASG has no load balancer"
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "ASG health check type and grace period"
+   ],
+   "team_questions": [
+    "Has an instance failure been simulated?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "autoscaling-group-elb-healthcheck-required"
+    ]
+   }
+  },
+  "REL07-BP03": {
+   "assessability": "partial",
+   "assessability_rationale": "Demand-driven policies are declarable, but their adequacy is not.",
+   "checks": [
+    {
+     "id": "REL07-BP03-C1",
+     "intent": "Scaling policies react to load signals",
+     "resource_types": [
+      "aws_autoscaling_policy",
+      "aws_appautoscaling_policy"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_policy",
+       "attribute_path": "policy_type",
+       "operator": "in",
+       "value": [
+        "TargetTrackingScaling",
+        "StepScaling"
+       ]
+      }
+     ],
+     "pass_rule": "Target-tracking or step policies exist",
+     "fail_rule": "Scheduled or no policies for variable load",
+     "unknown_when": "Policy type from variable",
+     "default_behavior": "SimpleScaling",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Policy types and metrics"
+   ],
+   "team_questions": [
+    "Do scale-out times fit traffic ramp?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL07-BP04": {
+   "assessability": "process",
+   "assessability_rationale": "Load testing is an activity with results, not a configuration.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "When was the last load test and what did it show?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL08-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Runbooks are documents and practice. Terraform alone cannot prove they exist or run.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Where is the evidence this happens on every deploy?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL08-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "Functional tests belong to the CI pipeline and test suites. Terraform alone cannot prove they exist or run.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Where is the evidence this happens on every deploy?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL08-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Resilience tests in a pipeline are procedures, not resource attributes. Terraform alone cannot prove they exist or run.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Where is the evidence this happens on every deploy?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL08-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Immutable patterns show up as image-based launches and no in-place changes, but runtime mutation cannot be ruled out.",
+   "checks": [
+    {
+     "id": "REL08-BP04-C1",
+     "intent": "Instances launch from baked images and are replaced on change",
+     "resource_types": [
+      "aws_launch_template",
+      "aws_instance",
+      "aws_autoscaling_group"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "instance_refresh",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_launch_template",
+       "attribute_path": "image_id",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "ASG uses launch template with image and instance refresh",
+     "fail_rule": "Long-lived instances configured via user_data or provisioners",
+     "unknown_when": "AMI id from data source",
+     "default_behavior": "No instance refresh",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "remote-exec provisioners signal mutable servers"
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Provisioner usage",
+    "Instance refresh blocks"
+   ],
+   "team_questions": [
+    "Are servers ever patched in place?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL08-BP05": {
+   "assessability": "process",
+   "assessability_rationale": "Whether deploys are automated is about pipelines and permissions outside the Terraform files.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Can anyone deploy by hand to production?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL09-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Resources that hold data can be listed from config, but whether each is backed up or reproducible is a data-owner call.",
+   "checks": [
+    {
+     "id": "REL09-BP01-C1",
+     "intent": "Data stores are covered by a backup plan or built-in backup",
+     "resource_types": [
+      "aws_db_instance",
+      "aws_dynamodb_table",
+      "aws_efs_file_system",
+      "aws_ebs_volume",
+      "aws_s3_bucket",
+      "aws_backup_selection"
+     ],
+     "companion_resources": [
+      "aws_backup_plan",
+      "aws_backup_selection"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_backup_selection",
+       "attribute_path": "resources",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Each data store is selected by a backup plan or has its own backup enabled",
+     "fail_rule": "Data store with no backup path",
+     "unknown_when": "Selection by tag resolved at runtime",
+     "default_behavior": "Varies by service",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "rds-in-backup-plan",
+      "dynamodb-in-backup-plan",
+      "ebs-in-backup-plan",
+      "efs-in-backup-plan",
+      "aurora-resources-protected-by-backup-plan",
+      "ec2-resources-protected-by-backup-plan"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Tag-based selections cannot be matched statically"
+     ],
+     "severity": "high"
+    }
+   ],
+   "evidence_hints": [
+    "Backup selections and tags",
+    "Data store inventory"
+   ],
+   "team_questions": [
+    "Which data is reproducible and which is not?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "aurora-resources-protected-by-backup-plan",
+     "dynamodb-in-backup-plan",
+     "ebs-in-backup-plan",
+     "ec2-resources-protected-by-backup-plan",
+     "efs-in-backup-plan",
+     "rds-in-backup-plan",
+     "s3-bucket-versioning-enabled"
+    ]
+   }
+  },
+  "REL09-BP02": {
+   "assessability": "static",
+   "assessability_rationale": "Encryption of backup vaults, snapshots and storage is a plain attribute on the resources.",
+   "checks": [
+    {
+     "id": "REL09-BP02-C1",
+     "intent": "Backup vaults use a customer key",
+     "resource_types": [
+      "aws_backup_vault"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_backup_vault",
+       "attribute_path": "kms_key_arn",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "kms_key_arn is set",
+     "fail_rule": "kms_key_arn absent",
+     "unknown_when": "Value is unresolved reference",
+     "default_behavior": "Backup service key is used",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_backup_vault --format json"
+     },
+     "aws_config_rules": [
+      "backup-recovery-point-encrypted"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Absence still encrypts with the AWS managed key; severity is policy-dependent",
+      "--where 'kms_key_arn?' lists vaults that DO set a key; vaults without it are the findings, so read the attribute per row."
+     ],
+     "severity": "low"
+    },
+    {
+     "id": "REL09-BP02-C2",
+     "intent": "Database storage that feeds backups is encrypted",
+     "resource_types": [
+      "aws_db_instance",
+      "aws_rds_cluster"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "storage_encrypted",
+       "operator": "truthy",
+       "value": null
+      },
+      {
+       "resource_type": "aws_rds_cluster",
+       "attribute_path": "storage_encrypted",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "storage_encrypted true",
+     "fail_rule": "storage_encrypted false or absent",
+     "unknown_when": "Value from variable",
+     "default_behavior": "false",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [
+       "HRD002"
+      ],
+      "query": "infragraph-slicer query --db g.db --type aws_db_instance --where storage_encrypted!=true"
+     },
+     "aws_config_rules": [
+      "rds-storage-encrypted",
+      "rds-snapshot-encrypted"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Aurora clusters default encryption differently from instances; replicas inherit from source"
+     ],
+     "severity": "high"
+    },
+    {
+     "id": "REL09-BP02-C3",
+     "intent": "EFS and EBS used for data are encrypted",
+     "resource_types": [
+      "aws_efs_file_system",
+      "aws_ebs_volume"
+     ],
+     "companion_resources": [
+      "aws_ebs_encryption_by_default"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_efs_file_system",
+       "attribute_path": "encrypted",
+       "operator": "truthy",
+       "value": null
+      },
+      {
+       "resource_type": "aws_ebs_volume",
+       "attribute_path": "encrypted",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "EBS encrypted true (or account default on); EFS encrypted omitted or true",
+     "fail_rule": "aws_ebs_volume encrypted false or omitted with no aws_ebs_encryption_by_default; aws_efs_file_system encrypted explicitly false",
+     "unknown_when": "Account-level EBS default encryption may apply",
+     "default_behavior": "EFS encrypted defaults to true (AWS encrypts all new file systems); EBS volume encrypted defaults to false unless the account default is on",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "efs-encrypted-check",
+      "encrypted-volumes",
+      "ec2-ebs-encryption-by-default"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "aws_ebs_encryption_by_default can satisfy EBS regionally"
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "backup-recovery-point-encrypted",
+     "ec2-ebs-encryption-by-default",
+     "efs-encrypted-check",
+     "encrypted-volumes",
+     "rds-snapshot-encrypted",
+     "rds-storage-encrypted"
+    ]
+   }
+  },
+  "REL09-BP03": {
+   "assessability": "static",
+   "assessability_rationale": "Backup schedules, retention and enablement are set directly in resource attributes.",
+   "checks": [
+    {
+     "id": "REL09-BP03-C1",
+     "intent": "RDS instances keep automated backups",
+     "resource_types": [
+      "aws_db_instance"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "backup_retention_period",
+       "operator": "gte",
+       "value": 1
+      }
+     ],
+     "pass_rule": "backup_retention_period >= 1 (replicas excluded)",
+     "fail_rule": "backup_retention_period = 0",
+     "unknown_when": "Value from variable or replicate_source_db set",
+     "default_behavior": "Provider default is 0 (automated backups off) when backup_retention_period is omitted, so omission fails.",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_db_instance --format json"
+     },
+     "aws_config_rules": [
+      "db-instance-backup-enabled"
+     ],
+     "prowler_checks": [
+      "rds_instance_backup_enabled"
+     ],
+     "traps": [
+      "Read replicas legitimately have 0 or inherit",
+      "Aurora backup retention is on aws_rds_cluster",
+      "--where backup_retention_period=0 misses instances that omit it (default 0); read the attribute from each row. Skip instances with replicate_source_db."
+     ],
+     "severity": "high"
+    },
+    {
+     "id": "REL09-BP03-C2",
+     "intent": "DynamoDB tables have point-in-time recovery",
+     "resource_types": [
+      "aws_dynamodb_table"
+     ],
+     "companion_resources": [
+      "aws_backup_selection"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_dynamodb_table",
+       "attribute_path": "point_in_time_recovery.enabled",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "enabled true",
+     "fail_rule": "block absent or false",
+     "unknown_when": "Value from variable",
+     "default_behavior": "Off",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_dynamodb_table"
+     },
+     "aws_config_rules": [
+      "dynamodb-pitr-enabled"
+     ],
+     "prowler_checks": [
+      "dynamodb_tables_pitr_enabled"
+     ],
+     "traps": [
+      "Backup plan can cover tables instead of PITR"
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "REL09-BP03-C3",
+     "intent": "Backup plans define a schedule and lifecycle",
+     "resource_types": [
+      "aws_backup_plan"
+     ],
+     "companion_resources": [
+      "aws_backup_selection"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_backup_plan",
+       "attribute_path": "rule.schedule",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_backup_plan",
+       "attribute_path": "rule.lifecycle.delete_after",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Each rule has a schedule and retention",
+     "fail_rule": "Rule lacks schedule",
+     "unknown_when": "Rule block built dynamically",
+     "default_behavior": "No expiry if lifecycle omitted",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "backup-plan-min-frequency-and-min-retention-check",
+      "backup-recovery-point-minimum-retention-check"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Plan without a selection protects nothing"
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "REL09-BP03-C4",
+     "intent": "Elasticache and Redshift keep automatic snapshots",
+     "resource_types": [
+      "aws_elasticache_replication_group",
+      "aws_redshift_cluster"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_elasticache_replication_group",
+       "attribute_path": "snapshot_retention_limit",
+       "operator": "gte",
+       "value": 1
+      },
+      {
+       "resource_type": "aws_redshift_cluster",
+       "attribute_path": "automated_snapshot_retention_period",
+       "operator": "gte",
+       "value": 1
+      }
+     ],
+     "pass_rule": "Retention >= 1",
+     "fail_rule": "0",
+     "unknown_when": "Variable value",
+     "default_behavior": "ElastiCache 0 (off); Redshift 1",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "elasticache-redis-cluster-automatic-backup-check",
+      "redshift-backup-enabled"
+     ],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [],
+   "external_mappings": {
+    "prowler": [
+     "cloudformation_stacks_termination_protection_enabled",
+     "dynamodb_tables_pitr_enabled",
+     "rds_instance_backup_enabled",
+     "rds_instance_deletion_protection"
+    ],
+    "aws_config": [
+     "backup-plan-min-frequency-and-min-retention-check",
+     "backup-recovery-point-minimum-retention-check",
+     "db-instance-backup-enabled",
+     "dynamodb-pitr-enabled",
+     "elasticache-redis-cluster-automatic-backup-check",
+     "redshift-backup-enabled"
+    ]
+   }
+  },
+  "REL09-BP04": {
+   "assessability": "process",
+   "assessability_rationale": "Recovery tests are exercises with outcomes; config does not show they were run.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "When was a restore last performed and timed?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL09-BP05": {
+   "assessability": "partial",
+   "assessability_rationale": "Vault lock, object lock and cross-account copies exist in config, yet the threat model they answer is a judgment.",
+   "checks": [
+    {
+     "id": "REL09-BP05-C1",
+     "intent": "Backups are protected against deletion",
+     "resource_types": [
+      "aws_backup_vault_lock_configuration",
+      "aws_s3_bucket_object_lock_configuration",
+      "aws_backup_logically_air_gapped_vault"
+     ],
+     "companion_resources": [
+      "aws_backup_vault_policy",
+      "aws_backup_plan"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_backup_vault_lock_configuration",
+       "attribute_path": "min_retention_days",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Vault lock or object lock configured on backup storage",
+     "fail_rule": "Backup vault without lock",
+     "unknown_when": "Lock set outside this repo",
+     "default_behavior": "No lock",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "s3-bucket-default-lock-enabled"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Lock with changeable_for_days not elapsed can still be removed"
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "REL09-BP05-C2",
+     "intent": "Backups copy to another account or Region",
+     "resource_types": [
+      "aws_backup_plan"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_backup_plan",
+       "attribute_path": "rule.copy_action.destination_vault_arn",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Copy action present",
+     "fail_rule": "No copy action",
+     "unknown_when": "Destination ARN unresolved",
+     "default_behavior": "None",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "Vault lock settings",
+    "Copy actions in backup plans"
+   ],
+   "team_questions": [
+    "Can a compromised admin delete all backups?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "s3-bucket-default-lock-enabled",
+     "s3-bucket-replication-enabled"
+    ]
+   }
+  },
+  "REL10-BP01": {
+   "assessability": "static",
+   "assessability_rationale": "Multi-AZ and multi-subnet placement is declared through resource attributes.",
+   "checks": [
+    {
+     "id": "REL10-BP01-C1",
+     "intent": "Relational databases run in multiple AZs",
+     "resource_types": [
+      "aws_db_instance",
+      "aws_rds_cluster"
+     ],
+     "companion_resources": [
+      "aws_rds_cluster_instance"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "multi_az",
+       "operator": "truthy",
+       "value": null
+      },
+      {
+       "resource_type": "aws_rds_cluster",
+       "attribute_path": "availability_zones",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "multi_az true, or cluster with instances in 2+ AZs",
+     "fail_rule": "multi_az false or absent on non-replica production instance",
+     "unknown_when": "Value from variable; replica or Aurora instance",
+     "default_behavior": "false",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_db_instance --where multi_az!=true"
+     },
+     "aws_config_rules": [
+      "rds-multi-az-support",
+      "rds-cluster-multi-az-enabled"
+     ],
+     "prowler_checks": [
+      "rds_instance_multi_az"
+     ],
+     "traps": [
+      "Aurora gets HA from cluster instance count, not multi_az",
+      "Dev or test instances may deliberately be single-AZ",
+      "aws_rds_cluster.availability_zones lists storage AZs (RDS assigns 3), not instance placement; count aws_rds_cluster_instance per cluster in distinct AZs."
+     ],
+     "severity": "high"
+    },
+    {
+     "id": "REL10-BP01-C2",
+     "intent": "Autoscaling groups span subnets in 2+ AZs",
+     "resource_types": [
+      "aws_autoscaling_group"
+     ],
+     "companion_resources": [
+      "aws_subnet"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "vpc_zone_identifier",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "availability_zones",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Subnets resolve to 2+ AZs",
+     "fail_rule": "One subnet or one AZ",
+     "unknown_when": "Subnet AZs unresolved",
+     "default_behavior": "Single AZ if neither set",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_autoscaling_group"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Distinct AZ count, not subnet id count"
+     ],
+     "severity": "high"
+    },
+    {
+     "id": "REL10-BP01-C3",
+     "intent": "Load balancers and caches span AZs",
+     "resource_types": [
+      "aws_lb",
+      "aws_elasticache_replication_group",
+      "aws_opensearch_domain"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_elasticache_replication_group",
+       "attribute_path": "multi_az_enabled",
+       "operator": "truthy",
+       "value": null
+      },
+      {
+       "resource_type": "aws_opensearch_domain",
+       "attribute_path": "cluster_config.zone_awareness_enabled",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "Multi-AZ enabled",
+     "fail_rule": "Disabled",
+     "unknown_when": "Variable",
+     "default_behavior": "false",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "elbv2-multiple-az",
+      "opensearch-data-node-fault-tolerance",
+      "lambda-vpc-multi-az-check",
+      "elb-cross-zone-load-balancing-enabled"
+     ],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [],
+   "external_mappings": {
+    "prowler": [
+     "rds_instance_multi_az"
+    ],
+    "aws_config": [
+     "elb-cross-zone-load-balancing-enabled",
+     "elbv2-multiple-az",
+     "lambda-vpc-multi-az-check",
+     "opensearch-data-node-fault-tolerance",
+     "rds-cluster-multi-az-enabled",
+     "rds-multi-az-support"
+    ]
+   }
+  },
+  "REL10-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Self-healing for single-location parts can be configured, but a design review decides which parts are single-location.",
+   "checks": [
+    {
+     "id": "REL10-BP02-C1",
+     "intent": "Single-instance components sit in a group that replaces them",
+     "resource_types": [
+      "aws_instance",
+      "aws_autoscaling_group"
+     ],
+     "companion_resources": [
+      "aws_cloudwatch_metric_alarm",
+      "aws_autoscaling_group"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_instance",
+       "attribute_path": "id",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Standalone aws_instance has auto recovery alarm or lives in an ASG",
+     "fail_rule": "Bare instance with no recovery path",
+     "unknown_when": "Recovery may be handled elsewhere",
+     "default_behavior": "No recovery",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db g.db --type aws_instance --count"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Pet instances in test accounts"
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "Standalone EC2 instances"
+   ],
+   "team_questions": [
+    "Which components can only exist in one AZ?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL10-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Bulkhead design (cells, shards, account splits) is architectural and cannot be graded from attributes.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What is the blast radius of one bad request or tenant?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL11-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Health checks and alarms are visible, but completeness across all components is a review.",
+   "checks": [
+    {
+     "id": "REL11-BP01-C1",
+     "intent": "Load balancer targets have health checks",
+     "resource_types": [
+      "aws_lb_target_group",
+      "aws_route53_health_check"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_lb_target_group",
+       "attribute_path": "health_check.enabled",
+       "operator": "truthy",
+       "value": null
+      },
+      {
+       "resource_type": "aws_lb_target_group",
+       "attribute_path": "health_check.path",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Health check configured sensibly",
+     "fail_rule": "Disabled or default path unrelated to app health",
+     "unknown_when": "Block dynamic",
+     "default_behavior": "Health check enabled on root path",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Shallow checks pass while dependencies are down"
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "Health check paths and thresholds"
+   ],
+   "team_questions": [
+    "Do health checks verify dependencies?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL11-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Failover wiring (DNS failover, multi-AZ standby) is declarable but failover correctness needs testing.",
+   "checks": [
+    {
+     "id": "REL11-BP02-C1",
+     "intent": "Failover paths exist at the DNS or data layer",
+     "resource_types": [
+      "aws_route53_record",
+      "aws_rds_global_cluster",
+      "aws_db_instance"
+     ],
+     "companion_resources": [
+      "aws_route53_health_check",
+      "aws_globalaccelerator_accelerator"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_route53_record",
+       "attribute_path": "failover_routing_policy",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Failover record sets or multi-AZ standby",
+     "fail_rule": "No failover configuration",
+     "unknown_when": "Config elsewhere",
+     "default_behavior": "None",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "Failover records and health checks"
+   ],
+   "team_questions": [
+    "When did we last fail over for real or in a drill?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL11-BP03": {
+   "assessability": "partial",
+   "assessability_rationale": "Healing settings exist on compute and containers, but coverage of every layer needs judgment.",
+   "checks": [
+    {
+     "id": "REL11-BP03-C1",
+     "intent": "Compute layers self-heal",
+     "resource_types": [
+      "aws_autoscaling_group",
+      "aws_ecs_service",
+      "aws_lb_target_group"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "health_check_type",
+       "operator": "equals",
+       "value": "ELB"
+      },
+      {
+       "resource_type": "aws_ecs_service",
+       "attribute_path": "deployment_circuit_breaker.enable",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "ASG ELB health check or ECS service with circuit breaker/health check",
+     "fail_rule": "No automated replacement",
+     "unknown_when": "Variables",
+     "default_behavior": "EC2 health checks only",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "autoscaling-group-elb-healthcheck-required"
+     ],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "Health checks and restart policies"
+   ],
+   "team_questions": [
+    "What fixes a hung process without a human?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "autoscaling-group-elb-healthcheck-required"
+    ]
+   }
+  },
+  "REL11-BP04": {
+   "assessability": "process",
+   "assessability_rationale": "Choosing data plane over control plane operations in recovery is a runbook and design property.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Does recovery depend on control-plane calls during an outage?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL11-BP05": {
+   "assessability": "partial",
+   "assessability_rationale": "Over-provisioned multi-AZ capacity is visible in sizes, but static stability is a design property.",
+   "checks": [
+    {
+     "id": "REL11-BP05-C1",
+     "intent": "Capacity is pre-provisioned across AZs rather than created on failure",
+     "resource_types": [
+      "aws_autoscaling_group"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "min_size",
+       "operator": "gte",
+       "value": 2
+      }
+     ],
+     "pass_rule": "min_size >= 2 across 2+ AZs",
+     "fail_rule": "min_size < 2",
+     "unknown_when": "Size from variable",
+     "default_behavior": "min_size required",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "min_size 2 in one AZ is not statically stable"
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Min capacity per AZ"
+   ],
+   "team_questions": [
+    "Does failover need new capacity or only traffic shift?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL11-BP06": {
+   "assessability": "partial",
+   "assessability_rationale": "Event subscriptions for health and availability events can be declared; whether the right people get them is operational.",
+   "checks": [
+    {
+     "id": "REL11-BP06-C1",
+     "intent": "Availability events route to notification targets",
+     "resource_types": [
+      "aws_cloudwatch_event_rule",
+      "aws_sns_topic"
+     ],
+     "companion_resources": [
+      "aws_cloudwatch_event_target"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_event_rule",
+       "attribute_path": "event_pattern",
+       "operator": "contains",
+       "value": "aws.health"
+      }
+     ],
+     "pass_rule": "Rule matching health events with a target",
+     "fail_rule": "No health event routing",
+     "unknown_when": "Pattern unresolved",
+     "default_behavior": "None",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "Event rules for aws.health"
+   ],
+   "team_questions": [
+    "How do customers learn about incidents?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL11-BP07": {
+   "assessability": "process",
+   "assessability_rationale": "Availability targets and SLAs come from business agreements and calculations over the whole system.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What is the SLA and how was it derived?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL12-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "This is a team practice with documents and test records, not infrastructure state.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What recent artifact proves this was done?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL12-BP02": {
+   "assessability": "process",
+   "assessability_rationale": "This is a team practice with documents and test records, not infrastructure state.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What recent artifact proves this was done?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL12-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "This is a team practice with documents and test records, not infrastructure state.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What recent artifact proves this was done?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL12-BP04": {
+   "assessability": "process",
+   "assessability_rationale": "This is a team practice with documents and test records, not infrastructure state.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What recent artifact proves this was done?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL12-BP05": {
+   "assessability": "process",
+   "assessability_rationale": "This is a team practice with documents and test records, not infrastructure state.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What recent artifact proves this was done?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL13-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "RTO and RPO are business decisions recorded in documents.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "What are the RTO and RPO per workload and who approved them?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL13-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Cross-Region replicas, replication and standby stacks show a strategy, but whether it meets the objectives needs the objectives.",
+   "checks": [
+    {
+     "id": "REL13-BP02-C1",
+     "intent": "Data is replicated or copied to a recovery Region",
+     "resource_types": [
+      "aws_s3_bucket_replication_configuration",
+      "aws_dynamodb_table",
+      "aws_rds_global_cluster",
+      "aws_db_instance_automated_backups_replication",
+      "aws_backup_plan"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_dynamodb_table",
+       "attribute_path": "replica",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_s3_bucket_replication_configuration",
+       "attribute_path": "rule",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Replication or cross-Region copy present for critical data",
+     "fail_rule": "No cross-Region copy for data",
+     "unknown_when": "Provider alias for second Region may be elsewhere",
+     "default_behavior": "None",
+     "scope": "region",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [
+      "s3-bucket-replication-enabled"
+     ],
+     "prowler_checks": [],
+     "traps": [
+      "Replication rules with status Disabled"
+     ],
+     "severity": "medium"
+    }
+   ],
+   "evidence_hints": [
+    "Provider aliases for a second Region",
+    "Replication configs"
+   ],
+   "team_questions": [
+    "Which DR strategy applies (backup, pilot light, warm, active)?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": [
+     "s3-bucket-replication-enabled"
+    ]
+   }
+  },
+  "REL13-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "DR testing is an exercise with results.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "When was the last full DR test?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL13-BP04": {
+   "assessability": "process",
+   "assessability_rationale": "Drift at a DR site shows up only when comparing live state, which config alone cannot do.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "How do we know the DR site matches production?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "REL13-BP05": {
+   "assessability": "partial",
+   "assessability_rationale": "Infrastructure as code for recovery exists, yet automated failover triggering is operational.",
+   "checks": [
+    {
+     "id": "REL13-BP05-C1",
+     "intent": "Recovery stack is defined in code with automation hooks",
+     "resource_types": [
+      "aws_route53_health_check",
+      "aws_cloudwatch_event_rule",
+      "aws_ssm_document"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_ssm_document",
+       "attribute_path": "document_type",
+       "operator": "equals",
+       "value": "Automation"
+      }
+     ],
+     "pass_rule": "Automation documents or event-driven recovery exist",
+     "fail_rule": "Manual recovery only",
+     "unknown_when": "Automation held elsewhere",
+     "default_behavior": "None",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "SSM automation documents",
+    "DR stack module"
+   ],
+   "team_questions": [
+    "Can recovery run with one command or trigger?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  }
+ }
+}

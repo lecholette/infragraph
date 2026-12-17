@@ -1,0 +1,734 @@
+{
+ "pillar": "SUS",
+ "lens_version_seen": "Well-Architected Framework (10-04-2026)",
+ "best_practices": {
+  "SUS01-BP01": {
+   "assessability": "process",
+   "assessability_rationale": "Efficiency ratios need real usage and business-output numbers that Terraform config does not contain.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which business output (requests, orders, users) do you divide resource use by?",
+    "Where is that ratio tracked and who reviews it?",
+    "Do you have a target and a trend for it?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS01-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Config can show a dashboard or cost/usage export exists but not whether it joins efficiency with environmental data.",
+   "checks": [
+    {
+     "id": "SUS01-BP02-C1",
+     "intent": "Evidence that a dashboard or usage export is provisioned as code",
+     "resource_types": [
+      "aws_cloudwatch_dashboard",
+      "aws_cur_report_definition",
+      "aws_bcmdataexports_export"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_dashboard",
+       "attribute_path": "dashboard_body",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "At least one dashboard or usage export resource exists in the stack.",
+     "fail_rule": "None exist; absence only suggests the dashboards live outside this code.",
+     "unknown_when": "Dashboards are made in the console or in another repo; body content is a rendered expression.",
+     "default_behavior": null,
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_cloudwatch_dashboard --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "A dashboard existing says nothing about carbon or efficiency content.",
+      "Dashboard may live in a different stack."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "aws_cloudwatch_dashboard bodies that reference utilization metrics",
+    "aws_cur_report_definition or aws_bcmdata_export resources"
+   ],
+   "team_questions": [
+    "Do dashboards show usage per unit of business output?",
+    "Who looks at the carbon footprint data and how often?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS01-BP03": {
+   "assessability": "partial",
+   "assessability_rationale": "Region choice is visible in provider and resource config, but whether it fits sustainability goals depends on org goals and data constraints.",
+   "checks": [
+    {
+     "id": "SUS01-BP03-C1",
+     "intent": "Evidence of which regions the stack deploys into",
+     "resource_types": [
+      "aws_instance",
+      "aws_db_instance",
+      "aws_s3_bucket"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "provider.aws",
+       "attribute_path": "region",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Regions are explicit and match the organization's approved low-carbon list (list supplied by the team).",
+     "fail_rule": "Region is outside the supplied list.",
+     "unknown_when": "No list of preferred regions was supplied, or region comes from an unresolved variable.",
+     "default_behavior": "Provider region from AWS_REGION or profile at apply time.",
+     "scope": "region",
+     "infragraph": {
+      "rule_ids": [],
+      "query": null
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Latency, residency and service availability can legitimately override carbon.",
+      "Region may be injected by terragrunt inputs."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "provider region blocks and terragrunt region inputs",
+    "replica or DR regions"
+   ],
+   "team_questions": [
+    "Which regions are approved for sustainability and why?",
+    "Was carbon intensity weighed against latency and residency?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS02-BP01": {
+   "assessability": "static",
+   "assessability_rationale": "Whether capacity can follow demand is visible as scaling resources, schedules, or serverless and on-demand choices in config.",
+   "checks": [
+    {
+     "id": "SUS02-BP01-C1",
+     "intent": "Fleet resources have a mechanism to scale with demand",
+     "resource_types": [
+      "aws_autoscaling_group",
+      "aws_ecs_service"
+     ],
+     "companion_resources": [
+      "aws_autoscaling_policy",
+      "aws_appautoscaling_target",
+      "aws_appautoscaling_policy",
+      "aws_autoscaling_schedule"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_policy",
+       "attribute_path": "policy_type",
+       "operator": "exists",
+       "value": null
+      },
+      {
+       "resource_type": "aws_appautoscaling_target",
+       "attribute_path": "max_capacity",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Each ASG or ECS service has a scaling policy, scheduled action, or autoscaling target pointing at it.",
+     "fail_rule": "A fixed-size ASG or ECS service has no scaling policy, schedule, or target.",
+     "unknown_when": "Scaling is attached through a module or target ARN that cannot be resolved.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_autoscaling_group --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Intentionally fixed baseload fleets are valid (see SUS02-BP04).",
+      "Predictive scaling or Karpenter may sit outside Terraform."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "SUS02-BP01-C2",
+     "intent": "DynamoDB tables use demand-based capacity or autoscaling",
+     "resource_types": [
+      "aws_dynamodb_table"
+     ],
+     "companion_resources": [
+      "aws_appautoscaling_target"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_dynamodb_table",
+       "attribute_path": "billing_mode",
+       "operator": "in",
+       "value": [
+        "PAY_PER_REQUEST"
+       ]
+      }
+     ],
+     "pass_rule": "billing_mode is PAY_PER_REQUEST, or provisioned with an autoscaling target for the table.",
+     "fail_rule": "Provisioned mode with no autoscaling target.",
+     "unknown_when": "Autoscaling target defined elsewhere.",
+     "default_behavior": "PROVISIONED",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_dynamodb_table --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Steady traffic can be cheaper and greener on provisioned capacity."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS02-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Schedules that stop or shrink non-production can be seen in config, but telling which stacks are non-production needs naming or tagging conventions.",
+   "checks": [
+    {
+     "id": "SUS02-BP02-C1",
+     "intent": "Evidence that non-production compute is scheduled down",
+     "resource_types": [
+      "aws_autoscaling_group",
+      "aws_instance",
+      "aws_db_instance"
+     ],
+     "companion_resources": [
+      "aws_autoscaling_schedule",
+      "aws_scheduler_schedule",
+      "aws_cloudwatch_event_rule"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_schedule",
+       "attribute_path": "desired_capacity",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Non-production stacks contain a schedule or scheduler resource that reduces capacity off-hours.",
+     "fail_rule": "Non-production always-on compute with no schedule.",
+     "unknown_when": "Environment cannot be identified from tags, names or stack path.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_autoscaling_schedule --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Environment detection is heuristic.",
+      "Ephemeral per-PR environments need no schedule."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "environment tag values",
+    "stack paths like dev/staging",
+    "ephemeral environment pipelines"
+   ],
+   "team_questions": [
+    "Are test environments created on demand and torn down?",
+    "What shuts off dev capacity at night?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS02-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Matching service levels to business need is a product and requirements decision with no config signature.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which service levels were relaxed to save resources?",
+    "Are availability and latency targets reviewed against actual need?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS02-BP04": {
+   "assessability": "partial",
+   "assessability_rationale": "Steady capacity is visible in min and desired sizes, but whether it is the right baseload and covered by commitments needs usage data.",
+   "checks": [
+    {
+     "id": "SUS02-BP04-C1",
+     "intent": "Evidence of a fixed baseload and any capacity commitments",
+     "resource_types": [
+      "aws_autoscaling_group",
+      "aws_ec2_capacity_reservation"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_autoscaling_group",
+       "attribute_path": "min_size",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "ASGs have an explicit min_size reflecting baseload; commitments are tracked outside code.",
+     "fail_rule": "min_size is 0 or absent on a service that runs continuously.",
+     "unknown_when": "Usage history is needed to judge.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_autoscaling_group --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Savings Plans are not managed through Terraform in most orgs."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "min_size and desired_capacity values",
+    "capacity reservations"
+   ],
+   "team_questions": [
+    "How was baseload determined and how often is it revisited?",
+    "Which commitments cover it?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS03-BP01": {
+   "assessability": "partial",
+   "assessability_rationale": "Instance sizing and optimizer enrollment are config evidence, but whether utilization is high needs metrics.",
+   "checks": [
+    {
+     "id": "SUS03-BP01-C1",
+     "intent": "Right-sizing tooling is enabled for the account",
+     "resource_types": [
+      "aws_computeoptimizer_enrollment_status"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_computeoptimizer_enrollment_status",
+       "attribute_path": "status",
+       "operator": "equals",
+       "value": "Active"
+      }
+     ],
+     "pass_rule": "Compute Optimizer enrollment status is Active.",
+     "fail_rule": "Enrollment resource exists with another status, or none exists.",
+     "unknown_when": "Enrollment done in console or at organization level.",
+     "default_behavior": null,
+     "scope": "account",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_computeoptimizer_enrollment_status --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Enrollment alone does not mean recommendations are acted on."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "instance families and sizes",
+    "autoscaling target utilization values"
+   ],
+   "team_questions": [
+    "What is average CPU and memory use of the main fleets?",
+    "Who acts on right-sizing recommendations?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS03-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Buffers and queues that smooth load are visible in config, but whether demand is actually spiky and smoothed is runtime behavior.",
+   "checks": [
+    {
+     "id": "SUS03-BP02-C1",
+     "intent": "Evidence of queues or streams absorbing bursty work",
+     "resource_types": [
+      "aws_sqs_queue",
+      "aws_kinesis_stream",
+      "aws_sns_topic"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_sqs_queue",
+       "attribute_path": "name",
+       "operator": "exists",
+       "value": null
+      }
+     ],
+     "pass_rule": "Async buffering resources exist in front of bursty consumers.",
+     "fail_rule": "None present where peaks are known.",
+     "unknown_when": "Peak behavior unknown.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_sqs_queue --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Presence of a queue does not prove it flattens peaks."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "SQS or Kinesis between producers and consumers",
+    "scheduled batch jobs"
+   ],
+   "team_questions": [
+    "Which workloads have the highest peak to average ratio?",
+    "Can batch work move to quiet hours?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS03-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Choosing the simplest effective computational approach is a design judgment about code and models.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Was a simpler approach considered before heavier compute or model use?",
+    "Are request paths profiled for waste?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS03-BP04": {
+   "assessability": "static",
+   "assessability_rationale": "Processor architecture and instance family are explicit config values that can be pattern-checked.",
+   "checks": [
+    {
+     "id": "SUS03-BP04-C1",
+     "intent": "Lambda functions use arm64",
+     "resource_types": [
+      "aws_lambda_function"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_lambda_function",
+       "attribute_path": "architectures",
+       "operator": "contains",
+       "value": "arm64"
+      }
+     ],
+     "pass_rule": "architectures includes arm64.",
+     "fail_rule": "architectures omitted or only x86_64.",
+     "unknown_when": "Architecture comes from an unresolved variable.",
+     "default_behavior": "x86_64",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_lambda_function --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Native dependencies may lack arm64 builds."
+     ],
+     "severity": "low"
+    },
+    {
+     "id": "SUS03-BP04-C2",
+     "intent": "EC2 and launch templates use Graviton families",
+     "resource_types": [
+      "aws_instance",
+      "aws_launch_template"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_instance",
+       "attribute_path": "instance_type",
+       "operator": "matches",
+       "value": "^[a-z]+[0-9]+g[a-z]*\\."
+      }
+     ],
+     "pass_rule": "instance_type family has a g suffix (Graviton) or is a purpose-built accelerator chosen deliberately.",
+     "fail_rule": "Previous-generation or x86 family where arm would do.",
+     "unknown_when": "Instance type is a variable or mixed instances policy.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_instance --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Software compatibility and licensing can require x86.",
+      "ASGs using mixed_instances_policy need override checks."
+     ],
+     "severity": "low"
+    },
+    {
+     "id": "SUS03-BP04-C3",
+     "intent": "RDS classes use Graviton",
+     "resource_types": [
+      "aws_db_instance",
+      "aws_rds_cluster_instance"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_db_instance",
+       "attribute_path": "instance_class",
+       "operator": "matches",
+       "value": "^db\\.[a-z]+[0-9]+g[a-z]*\\."
+      }
+     ],
+     "pass_rule": "instance_class is a Graviton class.",
+     "fail_rule": "x86 class.",
+     "unknown_when": "Class is a variable.",
+     "default_behavior": null,
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_db_instance --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Some engine versions lack Graviton classes."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS04-BP01": {
+   "assessability": "static",
+   "assessability_rationale": "Retention, expiry and lifecycle settings on data stores are explicit config attributes.",
+   "checks": [
+    {
+     "id": "SUS04-BP01-C1",
+     "intent": "Log groups expire",
+     "resource_types": [
+      "aws_cloudwatch_log_group"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudwatch_log_group",
+       "attribute_path": "retention_in_days",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "retention_in_days is set to a nonzero value.",
+     "fail_rule": "Attribute omitted or 0 (never expire).",
+     "unknown_when": "Value is an unresolved variable.",
+     "default_behavior": "Logs never expire",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_cloudwatch_log_group --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Compliance may require long retention."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "SUS04-BP01-C2",
+     "intent": "S3 buckets have a lifecycle rule",
+     "resource_types": [
+      "aws_s3_bucket"
+     ],
+     "companion_resources": [
+      "aws_s3_bucket_lifecycle_configuration"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_s3_bucket_lifecycle_configuration",
+       "attribute_path": "rule.status",
+       "operator": "equals",
+       "value": "Enabled"
+      }
+     ],
+     "pass_rule": "A lifecycle configuration with an enabled rule targets the bucket.",
+     "fail_rule": "No lifecycle configuration for the bucket.",
+     "unknown_when": "Bucket is referenced by an external module or lifecycle rule is in the legacy inline block.",
+     "default_behavior": "Objects kept indefinitely",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_s3_bucket --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Legacy inline lifecycle_rule on aws_s3_bucket also counts.",
+      "Archive or audit buckets may intentionally keep data."
+     ],
+     "severity": "medium"
+    },
+    {
+     "id": "SUS04-BP01-C3",
+     "intent": "DynamoDB TTL and ECR lifecycle",
+     "resource_types": [
+      "aws_dynamodb_table",
+      "aws_ecr_repository"
+     ],
+     "companion_resources": [
+      "aws_ecr_lifecycle_policy"
+     ],
+     "conditions": [
+      {
+       "resource_type": "aws_dynamodb_table",
+       "attribute_path": "ttl.enabled",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "TTL enabled on expiring-data tables; ECR repositories have a lifecycle policy.",
+     "fail_rule": "Neither present.",
+     "unknown_when": "Table data is permanent by design.",
+     "default_behavior": "TTL disabled",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_dynamodb_table --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Not every table holds expiring data."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [],
+   "team_questions": [],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS04-BP02": {
+   "assessability": "partial",
+   "assessability_rationale": "Compression and format conversion settings appear in config, but whether formats suit the data is a data-level judgment.",
+   "checks": [
+    {
+     "id": "SUS04-BP02-C1",
+     "intent": "Evidence of compression or columnar conversion",
+     "resource_types": [
+      "aws_cloudfront_distribution",
+      "aws_kinesis_firehose_delivery_stream"
+     ],
+     "companion_resources": [],
+     "conditions": [
+      {
+       "resource_type": "aws_cloudfront_distribution",
+       "attribute_path": "default_cache_behavior.compress",
+       "operator": "truthy",
+       "value": null
+      }
+     ],
+     "pass_rule": "Distributions compress responses and Firehose streams convert to a columnar format where applicable.",
+     "fail_rule": "Compression off.",
+     "unknown_when": "Cache policy handles compression.",
+     "default_behavior": "false",
+     "scope": "resource",
+     "infragraph": {
+      "rule_ids": [],
+      "query": "infragraph-slicer query --db DB --kind resource --type aws_cloudfront_distribution --format json"
+     },
+     "aws_config_rules": [],
+     "prowler_checks": [],
+     "traps": [
+      "Cache policy with compression flags overrides the behavior attribute."
+     ],
+     "severity": "low"
+    }
+   ],
+   "evidence_hints": [
+    "compress on CloudFront behaviors",
+    "Firehose data_format_conversion_configuration"
+   ],
+   "team_questions": [
+    "What formats do large datasets use and why?",
+    "Is data compressed at rest and in transit?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  },
+  "SUS04-BP03": {
+   "assessability": "process",
+   "assessability_rationale": "Where to split or place distributed components is an architecture decision not decidable from resource attributes.",
+   "checks": [],
+   "evidence_hints": [],
+   "team_questions": [
+    "Which components are distributed and was the cost in network traffic weighed?",
+    "Are chatty services co-located?"
+   ],
+   "external_mappings": {
+    "prowler": [],
+    "aws_config": []
+   }
+  }
+ }
+}
