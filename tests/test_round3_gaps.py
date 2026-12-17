@@ -202,3 +202,128 @@ def test_gap7_malformed_action_fails_closed(tmp_path: Path) -> None:
         "policy action" in unknown["why"]
         for unknown in result.unknown_values
     )
+
+
+TRUST_ROLE_TF = """
+resource "aws_iam_role" "r" {
+  name = "r"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect    = "Allow"
+        Principal = { AWS = "arn:aws:iam::999999999999:root" }
+        Action    = "sts:AssumeRole"
+      },
+      {
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "sts:AssumeRole"
+        Condition = %s
+      }
+    ]
+  })
+}
+"""
+
+
+def test_round3d_bypassable_externalid_deny_reports_exp003(
+    tmp_path: Path,
+) -> None:
+    condition = (
+        '{ StringNotEquals = { "sts:ExternalId" = "partner" }, '
+        'IpAddress = { "aws:SourceIp" = "203.0.113.0/24" } }'
+    )
+    text = TRUST_ROLE_TF % condition
+    result = _evaluate_tf(tmp_path, "bypassable_externalid", text)
+    findings = _by_rule(result, "EXP003")
+    assert _anchors(result, "EXP003") == {"aws_iam_role.r"}
+    assert findings[0].confidence == "confirmed"
+
+
+def test_round3d_single_condition_externalid_deny_mitigates(
+    tmp_path: Path,
+) -> None:
+    condition = '{ StringNotEquals = { "sts:ExternalId" = "partner" } }'
+    text = TRUST_ROLE_TF % condition
+    result = _evaluate_tf(tmp_path, "single_externalid", text)
+    assert "EXP003" not in _rule_ids(result)
+
+
+def test_round3d_unresolved_externalid_deny_is_possible(
+    tmp_path: Path,
+) -> None:
+    condition = '{ StringNotEquals = { "sts:ExternalId" = var.x } }'
+    text = 'variable "x" {}\n' + (TRUST_ROLE_TF % condition)
+    result = _evaluate_tf(tmp_path, "unresolved_externalid", text)
+    findings = _by_rule(result, "EXP003")
+    assert findings and findings[0].confidence == "possible"
+
+
+def test_round3d_ifequals_source_scope_is_possible_exp002(
+    tmp_path: Path,
+) -> None:
+    text = SQS_POLICY_TF % "${aws_sns_topic.t.arn}"
+    mutated = text.replace(
+        '{"ArnEquals":{"aws:SourceArn":"${aws_sns_topic.t.arn}"}}',
+        '{"ArnLikeIfExists":{"aws:SourceArn":"'
+        'arn:aws:sqs:us-east-1:123456789012:q"}}',
+    )
+    assert mutated != text
+    result = _evaluate_tf(tmp_path, "ifexists_source", mutated)
+    findings = _by_rule(result, "EXP002")
+    assert findings and findings[0].confidence == "possible"
+
+
+def test_round3d_foranyvalue_source_scope_is_possible_exp002(
+    tmp_path: Path,
+) -> None:
+    text = SQS_POLICY_TF % "${aws_sns_topic.t.arn}"
+    mutated = text.replace(
+        '{"ArnEquals":{"aws:SourceArn":"${aws_sns_topic.t.arn}"}}',
+        '{"ForAnyValue:ArnEquals":{"aws:SourceArn":['
+        '"arn:aws:sqs:us-east-1:123456789012:q"]}}',
+    )
+    assert mutated != text
+    result = _evaluate_tf(tmp_path, "foranyvalue_source", mutated)
+    findings = _by_rule(result, "EXP002")
+    assert findings and findings[0].confidence == "possible"
+
+
+PREFIX_ENTRY_TF = """
+resource "aws_ec2_managed_prefix_list" "pl" {
+  name        = "pl"
+  max_entries = 5
+}
+
+resource "aws_ec2_managed_prefix_list_entry" "open" {
+  prefix_list_id = aws_ec2_managed_prefix_list.pl.id
+  cidr           = "0.0.0.0/0"
+}
+
+resource "aws_security_group" "sg" {
+  name = "sg"
+
+  ingress {
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    prefix_list_ids = [aws_ec2_managed_prefix_list.pl.id]
+  }
+}
+
+resource "aws_db_instance" "db" {
+  identifier             = "db"
+  publicly_accessible    = false
+  storage_encrypted      = true
+  vpc_security_group_ids = [aws_security_group.sg.id]
+}
+"""
+
+
+def test_round3d_prefix_list_entry_resources(tmp_path: Path) -> None:
+    result = _evaluate_tf(tmp_path, "prefix_entry", PREFIX_ENTRY_TF)
+    findings = _by_rule(result, "EXP001")
+    assert findings
+    assert findings[0].anchor == "aws_db_instance.db"
+    assert findings[0].confidence == "confirmed"

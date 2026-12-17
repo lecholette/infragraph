@@ -1736,43 +1736,63 @@ def _base_condition_operator(operator: str) -> str:
     return op[:-len("ifexists")] if op.endswith("ifexists") else op
 
 
-def _concrete_source_scope(statement: iam.Statement) -> bool:
+CONCRETE_SCOPE_OPERATORS = frozenset(
+    {"stringequals", "stringlike", "arnequals", "arnlike"}
+)
+
+
+def _scope_condition_matches(
+    operator: str, values: list[str], checker: Callable[[str], bool]
+) -> bool:
+    base = _base_condition_operator(operator)
+    return (
+        base in CONCRETE_SCOPE_OPERATORS
+        and iam.non_wildcard_values(values)
+        and all(
+            value == IN_STACK_SCOPE_MARK or checker(value)
+            for value in values
+        )
+    )
+
+
+def _concrete_source_scope(statement: iam.Statement) -> tuple[bool, bool]:
     if statement.conditions_unknown:
-        return False
+        return False, False
     checkers = {
         "aws:sourceaccount": _concrete_account_value,
         "aws:sourcearn": _concrete_arn_account_value,
     }
+    concrete = possible = False
     for variable, operator, values in iam.normalized_conditions(statement):
         if variable not in checkers:
             continue
-        if _base_condition_operator(operator) not in ("stringequals", "stringlike", "arnequals", "arnlike"):
+        if not _scope_condition_matches(operator, values, checkers[variable]):
             continue
-        if iam.non_wildcard_values(values) and all(
-            value == IN_STACK_SCOPE_MARK or checkers[variable](value)
-            for value in values
-        ):
-            return True
-    return False
+        if operator.strip().lower() == _base_condition_operator(operator):
+            concrete = True
+        else:
+            possible = True
+    return concrete, possible and not concrete
 
 
-def _service_principal_exposed(statement: iam.Statement) -> bool:
+def _service_principal_exposure(statement: iam.Statement) -> tuple[bool, bool]:
     if not _has_service_principal(statement):
-        return False
-    if _concrete_source_scope(statement):
-        return False
-    if statement.conditions_unknown:
-        return True
+        return False, False
+    concrete, uncertain = _concrete_source_scope(statement)
+    if concrete:
+        return False, False
+    if uncertain or statement.conditions_unknown:
+        return True, True
     for variable, _operator, _values in iam.restricting_conditions(statement):
         if variable not in ("aws:sourcearn", "aws:sourceaccount"):
-            return False
-    return True
+            return False, False
+    return True, False
 
 
 def _exp002_match(statement: iam.Statement) -> bool:
     if not _statement_may_allow(statement):
         return False
-    if _service_principal_exposed(statement):
+    if _service_principal_exposure(statement)[0]:
         return True
     if iam.restricting_conditions(statement):
         return False
@@ -1837,7 +1857,7 @@ def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             if not _exp002_match(statement):
                 continue
             _, possible_public = _principal_public_state(statement)
-            service = _service_principal_exposed(statement)
+            service, service_possible = _service_principal_exposure(statement)
             targets = _rule_targets(graph, statement)
             why = (
                 "Allow to Service principal without concrete "
@@ -1860,10 +1880,13 @@ def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                 for target in targets
             )
             anchor = targets[0].id if targets else node.id
-            possible = bool(
-                statement.possible
-                or statement.effect_unknown
-                or possible_public
+            possible = any(
+                (
+                    statement.possible,
+                    statement.effect_unknown,
+                    possible_public,
+                    service_possible,
+                )
             )
             out.append(_finding(meta, anchor, path, possible=possible))
 
@@ -1974,34 +1997,61 @@ def _deny_assume_action_matches(statement: iam.Statement) -> bool:
     )
 
 
-def _deny_externalid_condition(statement: iam.Statement) -> bool:
+def _deny_externalid_condition_state(
+    statement: iam.Statement,
+) -> tuple[bool, bool]:
     if statement.conditions_unknown:
-        return False
-    for variable, operator, values in iam.normalized_conditions(statement):
-        if variable != "sts:externalid":
-            continue
-        if _base_condition_operator(operator) != "stringnotequals":
-            continue
-        if iam.non_wildcard_values(values):
-            return True
-    return False
-
-
-def _trust_deny_externalid(statement: iam.Statement) -> bool:
-    if statement.effect_unknown or statement.effect != "Deny":
-        return False
-    return (
-        _principal_allows_public(statement.principals)
-        and _deny_assume_action_matches(statement)
-        and _deny_externalid_condition(statement)
+        return False, True
+    entries = iam.normalized_conditions(statement)
+    if len(entries) != 1:
+        return False, False
+    variable, operator, values = entries[0]
+    ok = (
+        variable == "sts:externalid"
+        and _base_condition_operator(operator) == "stringnotequals"
+        and iam.non_wildcard_values(values)
     )
+    return ok, False
+
+
+def _deny_principal_shape(statement: iam.Statement) -> tuple[bool, bool]:
+    if statement.principals in ([("*", "*")], [("AWS", "*")]):
+        return True, True
+    if _principal_allows_public(statement.principals) or statement.principals_unknown:
+        return True, False
+    return False, False
+
+
+def _trust_deny_externalid(statement: iam.Statement) -> tuple[bool, bool]:
+    shape, principal_ok = _deny_principal_shape(statement)
+    if not shape:
+        return False, False
+    if statement.effect_unknown:
+        return False, True
+    if statement.effect != "Deny":
+        return False, False
+    condition_ok, condition_possible = _deny_externalid_condition_state(
+        statement
+    )
+    if not condition_ok and not condition_possible:
+        return False, False
+    action_ok = (
+        not statement.actions_unknown
+        and _deny_assume_action_matches(statement)
+    )
+    if not action_ok and not statement.actions_unknown:
+        return False, False
+    confirmed = all((principal_ok, action_ok, condition_ok)) and not statement.possible
+    return confirmed, not confirmed
 
 
 def _rule_exp003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for role in graph.resources("aws_iam_role"):
         statements = graph.statements(role.id)
-        if any(_trust_deny_externalid(stmt) for stmt in statements):
+        guards = [_trust_deny_externalid(stmt) for stmt in statements]
+        if any(confirmed for confirmed, _possible in guards):
             continue
+        guard_possible = any(possible for _confirmed, possible in guards)
         for statement in statements:
             allows, allows_possible = _trust_allows_assume(statement)
             if not allows:
@@ -2034,6 +2084,7 @@ def _rule_exp003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                         allows_possible
                         or foreign_possible
                         or statement.possible
+                        or guard_possible
                     ),
                 )
             )
@@ -3047,19 +3098,73 @@ def _render_legends(findings: list[Finding]) -> list[str]:
     return lines
 
 
-def _render_group(members: list[Finding]) -> list[str]:
+def _hop_key(hop: Hop) -> tuple[str, str, int, str]:
+    return (hop.node, hop.file, hop.line, hop.why)
+
+
+def _member_key(finding: Finding) -> tuple[Any, ...]:
+    sink = _hop_key(finding.path[-1]) if finding.path else None
+    return (len(finding.path), sink, finding.anchor)
+
+
+def _merge_groups(
+    groups: dict[tuple[Any, ...], list[Finding]],
+) -> list[tuple[list[Hop], list[Finding]]]:
+    merged: dict[tuple[Any, ...], tuple[list[Hop], list[Finding]]] = {}
+    for members in groups.values():
+        first = members[0]
+        if len(first.path) < 2:
+            key: tuple[Any, ...] = (
+                False,
+                *_finding_group_key(first),
+            )
+            merged.setdefault(key, ([], members))
+            continue
+        shared = tuple(_hop_key(hop) for hop in first.path[1:-1])
+        key = (
+            True,
+            first.rule_id,
+            first.severity,
+            first.confidence,
+            first.title,
+            first.remediation,
+            shared,
+            tuple(_member_key(finding) for finding in members),
+        )
+        entry = merged.get(key)
+        if entry is None:
+            merged[key] = ([first.path[0]], members)
+        elif first.path[0] not in entry[0]:
+            entry[0].append(first.path[0])
+    return list(merged.values())
+
+
+def _render_group(causes: list[Hop], members: list[Finding]) -> list[str]:
     first = members[0]
+    merged = len(causes) > 1
     confidence = (
         " (possible: value unresolved)"
         if first.confidence == "possible"
         else ""
     )
+    causes_note = f" ({len(causes)} causes)" if merged else ""
     lines = [
         f"### {safe_inline(first.rule_id)} "
-        f"[{safe_inline(first.severity)}] x{len(members)}{confidence}",
+        f"[{safe_inline(first.severity)}] "
+        f"x{len(members)}{causes_note}{confidence}",
         "",
     ]
-    for hop in first.path[:-1]:
+    if merged:
+        lines.append("- via any of:")
+        for hop in causes:
+            lines.append(
+                f"  - `{safe_inline(hop.node)}` "
+                f"{safe_inline(hop.file)}:{hop.line} — {safe_inline(hop.why)}"
+            )
+        shared = first.path[1:-1]
+    else:
+        shared = first.path[:-1]
+    for hop in shared:
         lines.append(
             f"- via: `{safe_inline(hop.node)}` "
             f"{safe_inline(hop.file)}:{hop.line} — {safe_inline(hop.why)}"
@@ -3080,8 +3185,8 @@ def render_markdown(result: ExposureResult) -> str:
         lines.extend(["## Rules", ""])
         lines.extend(_render_legends(result.findings))
         lines.append("")
-        for members in groups.values():
-            lines.extend(_render_group(members))
+        for causes, members in _merge_groups(groups):
+            lines.extend(_render_group(causes, members))
     if result.unknown_values:
         lines.extend(["## Coverage", ""])
         for unknown in result.unknown_values:

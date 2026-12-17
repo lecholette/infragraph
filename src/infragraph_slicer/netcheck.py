@@ -245,12 +245,31 @@ def _ref_targets(graph: GraphLike, node: NodeRecord, value: Any) -> list[NodeRec
     return out
 
 
+def _prefix_entry_sources(
+    graph: GraphLike, target: NodeRecord
+) -> list[tuple[NodeRecord, Any]]:
+    entries = _as_dicts(target.attrs.get("entry")) + _as_dicts(
+        target.attrs.get("entries")
+    )
+    sources: list[tuple[NodeRecord, Any]] = [
+        (target, entry.get("cidr") if isinstance(entry, dict) else entry)
+        for entry in entries
+    ]
+    for node in graph.nodes:
+        if node.kind != "resource":
+            continue
+        if node.type != "aws_ec2_managed_prefix_list_entry":
+            continue
+        targets = _ref_targets(graph, node, node.attrs.get("prefix_list_id"))
+        if any(item.id == target.id for item in targets):
+            sources.append((node, node.attrs.get("cidr")))
+    return sources
+
+
 def _prefix_list_cidrs(graph: GraphLike, target: NodeRecord) -> tuple[list[str], str]:
-    entries = _as_dicts(target.attrs.get("entry")) + _as_dicts(target.attrs.get("entries"))
     cidrs: list[str] = []
-    for entry in entries:
-        raw = entry.get("cidr") if isinstance(entry, dict) else entry
-        result = _resolve_value(graph, target, raw)
+    for node, raw in _prefix_entry_sources(graph, target):
+        result = _resolve_value(graph, node, raw)
         if result.unresolved:
             return [], "prefix list entry unresolved"
         for candidate in result.values:
