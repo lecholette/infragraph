@@ -8,39 +8,58 @@ terragrunt or terraform, never fetches a module and never calls a cloud API.
   `--name`, `--refs-to/--refs-from` also accept `stack.<dir relative to the synced root>`.
 - `inputs` become the module call's arguments. Only names the module declares bind; a variable
   marked `sensitive` is redacted, as is any key that looks like a secret.
-- Remote sources are mapped to a local checkout with `--module-source PREFIX=LOCAL_DIR`
-  (repeatable; ssh, scp-style and https spellings of one repository compare equal). Unmapped
-  sources stay a `REMOTE_MODULE` gap. `SOURCE_REF_MISMATCH` reports a checkout whose `.git`
-  HEAD does not match `?ref=`, or says it cannot verify.
+- Remote sources are mapped to a local checkout with `--module-source` (repeatable; ssh, scp-style
+  and https spellings of one repository compare equal). Nothing about a checkout's git state is read.
+  - `PREFIX@REF=DIR`: you assert DIR holds exactly REF. Stacks pinned to `?ref=REF` follow it normally.
+  - `PREFIX=DIR`: a substitute for any ref. The stack is followed, but every value, instance and finding
+    derived from it (also through `dependency` outputs into other stacks) is `possible` with the reason
+    `substitute checkout for ref X`, and mitigation proofs over it are withheld.
+  - No mapping for the stack's ref: stack node, dependency edges and a `REMOTE_MODULE` gap.
+  - The requested ref and the mapping used are recorded in the stack metadata (`show`). `..` in the
+    source name or `//subdir` never maps; containment is checked against the mapping's own directory
+    before anything is probed.
 - `get_env()` is UNRESOLVED unless `--tg-env NAME=VALUE`. `run_cmd`, `sops_decrypt_file` and the
   AWS identity functions are never executed (diagnostic `TG_UNEVALUATED_FUNCTION`).
 - `dependency "x" { config_path }` adds a `DEPENDS_ON` edge and `dependency.x.outputs.y` is
   rewritten to the target stack's module output, so it resolves through that stack's graph.
-  `mock_outputs` are recorded in `show` and never used as a value.
-- `generate` blocks that write `.tf` are parsed as extra files of the stack's module instance.
-  `remote_state` is recorded as metadata only.
+  `mock_outputs` are never evaluated, used or stored.
+- `generate` blocks are not evaluated (`TG_GENERATE` at the block). The module files a block could
+  write stay parsed, but findings from them are `possible` (an UNRESOLVED path: every module file).
+  `remote_state` records the backend type only.
+- `extra_arguments` var-files (`-var-file`, `required_var_files`, `optional_var_files`), `-var` and
+  `env_vars` with `TF_VAR_` are not emulated: each is a `TG_UNSUPPORTED_OVERRIDE` and every variable
+  it could set is UNRESOLVED, even when the module has a default. `read_tfvars_file` is not evaluated.
+- An include (or `read_terragrunt_config`) that cannot be applied fails closed: inputs are UNRESOLVED,
+  and so is `terraform.source` unless the stack sets it itself; `try()` never falls back over it.
+- Evaluation of one stack shares a budget (expressions and config files); past it `TG_BUDGET` and the
+  rest is UNRESOLVED.
+- A root `terragrunt.hcl` with no `terraform` source (and no `.tf` files beside it) that another stack
+  includes is shared configuration, not a stack.
+- Nothing sensitive is stored: no remote_state config, no mock outputs, only host/path + subdir + ref
+  of a source (no userinfo or query), and `--tg-env` names (stacks are re-evaluated on every sync
+  while `--tg-env` is given, since its values are not recorded).
+- Rows and `show` for nodes inside a stack carry `stack` (relative path) and `stack_address` (address
+  inside the stack's root module). `query --stack GLOB` filters on the stack path.
 - Reads stay inside the sync boundary (the enclosing git repository, else the synced root) plus
   directories passed with `--module-source`. `find_in_parent_folders` stops at the boundary.
 - Re-sync reparses a stack only when a file it read changed (including `find_in_parent_folders`
-  probes, var files, the module's top-level `.tf` files and the `--module-source` checkout HEAD).
+  probes and the module's top-level `.tf` files).
 
 Diagnostics: `TG_PARSE_ERROR`, `TG_UNEVALUATED_FUNCTION`, `TG_DEPENDENCY_MISSING`,
 `TG_DEPENDENCY_UNRESOLVED`, `TG_INCLUDE_NOT_FOUND`, `TG_READ_NOT_FOUND`, `TG_OUTSIDE_BOUNDARY`,
 `TG_UNSUPPORTED` (including `terragrunt.stack.hcl`), `TG_SOURCE_UNRESOLVED`, `TG_NO_SOURCE`,
-`TG_GENERATE_UNPARSED`, `TG_VARFILE_UNRESOLVED`, `TG_INPUTS_UNRESOLVED`, `SOURCE_REF_MISMATCH`.
+`TG_GENERATE`, `TG_UNSUPPORTED_OVERRIDE`, `TG_INPUTS_UNRESOLVED`, `TG_BUDGET`.
 
 ## Confinement, secrets and staleness
 
-- Every file a stack reads (`terragrunt.hcl`, included and `read_terragrunt_config` files, var-files,
-  `.git` metadata of mapped checkouts) goes through the same confined-read helper as `.tf` files:
+- Every file a stack reads (`terragrunt.hcl`, included and `read_terragrunt_config` files) goes through the same confined-read helper as `.tf` files:
   regular files only, inside the enclosing git repository (or the synced root) or inside a
   `--module-source` directory, under the per-file and per-sync budgets (each file is charged once per
   sync, however many stacks use it). A refused read is a diagnostic (`FILE_OUTSIDE_BOUNDARY`,
   `FILE_NOT_REGULAR`, `FILE_TOO_LARGE`, `SYNC_BUDGET_EXCEEDED`), marks the snapshot incomplete (every
   answer becomes `possible`) and leaves the stack's inputs UNRESOLVED.
-- Inputs and var-file values bound to a variable the module declares `sensitive = true` are replaced
+- Inputs bound to a variable the module declares `sensitive = true` are replaced
   by the redaction marker before the stack is stored; taint then follows the same fixed point as for
   ordinary module calls.
 - `sync`'s staleness check covers every file a stack read, every path it probed for existence
-  (an optional var-file that appears later), the module directories it followed and the git state of
-  mapped checkouts.
+  and the module directories it followed.

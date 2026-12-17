@@ -946,7 +946,6 @@ def _sync_stacks(
             for key, _digest in meta.get("reads") or []:
                 if str(key).startswith("f:"):
                     seen.add(str(key)[2:])
-            gen_files = [str(f) for f in meta.get("gen_files") or []]
             module_dir = None
             if not attrs.get("remote"):
                 module_dir = Path(os.path.normpath(stack_dir / str(attrs.get("source", ""))))
@@ -974,17 +973,9 @@ def _sync_stacks(
             for fname, ok in build.read_files.items():
                 if fname != hcl_rel:
                     store.upsert_file(conn, FileRecord(fname, run.digest(f"f:{fname}"), ok, None))
-            gen_nodes, gen_diags = terragrunt.parse_generated(run, build, sid)
-            gen_files = []
-            for fname, nodes in gen_nodes:
-                store.upsert_file(conn, FileRecord(fname, run.digest(f"f:{fname}"), True, None))
-                store.replace_file(
-                    conn, FileRecord(fname, run.digest(f"f:{fname}"), True, None), nodes, [], [], module_path=sid
-                )
-                gen_files.append(fname)
             conn.executemany(
                 "INSERT INTO diagnostics(file, line, code, message, module_path) VALUES(?, ?, ?, ?, ?)",
-                [(d.file, d.line, d.code, d.message, sid) for d in [*build.diags, *gen_diags]],
+                [(d.file, d.line, d.code, d.message, sid) for d in build.diags],
             )
             conn.commit()
             seen.update(build.read_files)
@@ -995,8 +986,6 @@ def _sync_stacks(
                 allowed.append(build.allowed_dir)
         seen.add(hcl_rel)
         reached.add((hcl_rel, ""))
-        for fname in gen_files:
-            reached.add((fname, sid))
         if module_dir is not None:
             resolved = module_dir.resolve()
             items.append((resolved, sid, ()))
@@ -1253,6 +1242,7 @@ def sync_root(
         stack_dirs, stack_files = terragrunt.discover_stack_dirs(root_path)
         run = terragrunt.TgRun(root_path, options) if stack_dirs or stack_files else None
         if run is not None:
+            stack_dirs = run.select_stacks(stack_dirs)
             run.register_stacks(stack_dirs)
         seen, parsed, skipped = _discover_and_parse(conn, root_path, registry, run, stack_dirs)
         fingerprint = _sensitive_fingerprint(conn)

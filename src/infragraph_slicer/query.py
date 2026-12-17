@@ -49,6 +49,7 @@ class QuerySpec:
     refs_to: str | None = None
     refs_from: str | None = None
     depth: int = 1
+    stack: str | None = None  # glob over the relative path of the Terragrunt stack a node lives in
 
 
 @dataclass
@@ -77,6 +78,8 @@ class Row:
     via: str = ""
     depth: int = 0
     truncated: str = ""
+    stack: str = ""  # relative path of the Terragrunt stack the node lives in
+    stack_address: str = ""  # address relative to that stack's root module
 
 
 def _glob(pattern: str) -> re.Pattern[str]:
@@ -142,8 +145,9 @@ def _own_instances(
 
 
 def entities_of(graph: _Graph, base: NodeRecord) -> list[Entity]:
+    tainted = graph.resolver.stack_possible(base)
     if base.kind not in ("resource", "data", "module"):
-        return [Entity(base.id, base, base)]
+        return [Entity(base.id, base, base, possible=tainted)]
     local = base.id[len(base.module_path) + 1 :] if base.module_path else base.id
     kind = _repeat_kind(base)
     out: list[Entity] = []
@@ -177,6 +181,9 @@ def entities_of(graph: _Graph, base: NodeRecord) -> list[Entity]:
     if capped and not note:
         note = f"{base.id}: instance list truncated at {MAX_ENTITIES_PER_NODE} instances"
     out = out[:MAX_ENTITIES_PER_NODE]
+    if tainted:
+        for e in out:
+            e.possible = e.possible or tainted  # substitute checkout / generate-able file: never a certain answer
     if note:
         for e in out:
             e.truncated = note
@@ -576,6 +583,8 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> Rows:
             reach = {k: (v[0], v[1], v[2] if v[2] == POSSIBLE else both[k][2], v[3] or both[k][3]) for k, v in down.items() if k in both}
     type_rx = _glob(spec.type) if spec.type else None
     name_rx = _glob(spec.name) if spec.name else None
+    stack_rx = _glob(spec.stack) if spec.stack else None
+    stack_of = {sid: path for path, sid in terragrunt.stack_paths(conn).items()}
     rows = Rows()
     incomplete = store.incomplete_codes(conn)
     if incomplete:
@@ -596,6 +605,10 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> Rows:
                 continue
             if spec.module and not _module_ok(spec.module, base.module_path, e.mod_inst):
                 continue
+            root = terragrunt.stack_root_id(base)
+            stack = stack_of.get(root, "")
+            if stack_rx and (not stack or stack_rx.fullmatch(stack) is None):
+                continue
             state, whys = evaluate_where(graph, e, conds) if conds else (YES, [])
             if state == NO:
                 continue
@@ -610,6 +623,7 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> Rows:
                 Row(
                     e.address, base.id, base.kind, base.type, base.file, base.start_line,
                     state, tuple(whys), via, depth, e.truncated,
+                    stack, terragrunt.stack_address(e.address, root) if stack else "",
                 )
             )
     return rows
@@ -629,6 +643,13 @@ def _via_note(row: Row, spec: QuerySpec) -> str:
         return ""
     prefix = f"d{row.depth} " if spec.depth > 1 else ""
     return f"  [{prefix}via {row.via}]" if row.via else f"  [{prefix.strip()}]"
+
+
+def _stack_note(row: Row, single: bool) -> str:
+    if not row.stack:
+        return ""
+    address = row.stack_address if single else _INDEX_RE.sub("", row.stack_address)
+    return f"  [stack {safe_inline(row.stack)}{': ' + safe_inline(address) if address else ''}]"
 
 
 def truncation_notes(rows: list[Row]) -> list[str]:
@@ -668,6 +689,7 @@ def render_query(rows: list[Row], spec: QuerySpec, fmt: str = "markdown", count:
                     "match": r.match,
                     **({"why": list(r.why)} if r.why else {}),
                     **({"via": r.via, "depth": r.depth} if r.depth else {}),
+                    **({"stack": r.stack, "stack_address": r.stack_address} if r.stack else {}),
                 }
                 for r in rows
             ],
@@ -684,8 +706,9 @@ def render_query(rows: list[Row], spec: QuerySpec, fmt: str = "markdown", count:
         first = group[0]
         loc = f"{first.file}:{first.line}"
         kind = first.kind if first.kind == first.type else f"{first.kind}/{first.type}"
+        where = _stack_note(first, len(group) == 1)
         if len(group) == 1:
-            lines.append(f"{safe_inline(first.address)}  {safe_inline(kind)}  {safe_inline(loc)}{_via_note(first, spec)}{safe_inline(_where_note(first))}")
+            lines.append(f"{safe_inline(first.address)}  {safe_inline(kind)}  {safe_inline(loc)}{where}{_via_note(first, spec)}{safe_inline(_where_note(first))}")
             continue
         shown = []
         for row in group[:8]:
@@ -694,7 +717,7 @@ def render_query(rows: list[Row], spec: QuerySpec, fmt: str = "markdown", count:
         more = f", +{len(group) - 8} more" if len(group) > 8 else ""
         lines.append(
             f"{safe_inline(base)}  {safe_inline(kind)}  {safe_inline(loc)}  x{len(group)}: {', '.join(shown)}{more}"
-            f"{_via_note(first, spec)}"
+            f"{where}{_via_note(first, spec)}"
         )
         notes = sorted({w for r in group for w in r.why})
         if notes:
@@ -807,7 +830,13 @@ def show(conn: sqlite3.Connection, address: str) -> dict[str, Any]:
     }
     stack = terragrunt.stack_summary(node)
     if stack is not None:
-        payload["stack"] = stack
+        payload["stack"] = stack  # the stack node itself: its Terragrunt summary
+    else:
+        root = terragrunt.stack_root_id(node)
+        path = {sid: p for p, sid in terragrunt.stack_paths(conn).items()}.get(root, "") if root else ""
+        if path:
+            payload["stack"] = path
+            payload["stack_address"] = terragrunt.stack_address(address, root)
     if ent is None:
         payload["instances"] = [e.address for e in ents]
         if ents and ents[0].truncated:
@@ -853,11 +882,20 @@ def _fmt_attr(a: dict[str, Any]) -> str:
 def _stack_lines(stack: dict[str, Any]) -> list[str]:
     si = safe_inline
     out = [f"terragrunt stack: {si(stack.get('path', ''))}"]
-    raw = stack.get("source_raw")
+    raw = stack.get("source")
     kind = stack.get("source_kind", "")
-    out.append(f"  source: {si(raw) if raw else si(kind)}" + (f"  (ref {si(stack['ref'])})" if stack.get("ref") else ""))
-    if stack.get("mapped_checkout"):
-        out.append(f"  checkout: {si(stack['mapped_checkout'])}")
+    out.append(f"  source: {si(raw) if raw else si(kind)}")
+    mapping = stack.get("mapping")
+    if isinstance(mapping, dict):
+        want = mapping.get("requested_ref")
+        out.append(
+            f"  mapped: {si(mapping.get('kind'))} checkout {si(stack.get('mapped_checkout'))}"
+            f" (prefix {si(mapping.get('prefix'))}, requested ref {si(want) if want else '(none)'}"
+            + (f", asserted ref {si(mapping['ref'])}" if mapping.get("ref") else "")
+            + ")"
+        )
+    if stack.get("substitute"):
+        out.append(f"  POSSIBLE: {si(stack['substitute'])}; every value and finding from this stack is possible, proofs withheld")
     for inc in stack.get("includes") or []:
         flags = ", ".join(x for x in (inc.get("merge_strategy"), "expose" if inc.get("expose") else "") if x)
         status = "" if inc.get("status") == "ok" else f" [{si(inc.get('status'))}]"
@@ -867,9 +905,9 @@ def _stack_lines(stack: dict[str, Any]) -> list[str]:
         target = dep.get("target")
         out.append(f"  {si(label)}: {si(target) if target else 'UNRESOLVED ' + si(dep.get('unresolved') or '')}")
     for gen in stack.get("generates") or []:
-        out.append(f"  generate {si(gen['label'])}: {si(gen['path'])}" + ("" if gen.get("parsed") else " (not parsed)"))
-    if stack.get("var_files"):
-        out.append("  var files: " + ", ".join(si(v) for v in stack["var_files"]))
+        out.append(f"  generate {si(gen['label'])}: {si(gen['path'])} (contents not evaluated; findings from that file are possible)")
+    if stack.get("var_overrides"):
+        out.append("  variables set outside inputs (UNRESOLVED): " + ", ".join(si(v) for v in stack["var_overrides"]))
     remote = stack.get("remote_state")
     if isinstance(remote, dict):
         out.append(f"  remote_state backend: {si(remote.get('backend'))}")
@@ -888,8 +926,10 @@ def render_show(payload: dict[str, Any], fmt: str = "markdown") -> str:
     if payload.get("zero_instances"):
         lines.append("declared, but count/for_each resolves to zero instances")
         return "\n".join(lines) + "\n"
-    if payload.get("stack"):
+    if isinstance(payload.get("stack"), dict):
         lines.extend(_stack_lines(payload["stack"]))
+    elif payload.get("stack"):
+        lines.append(f"stack: {safe_inline(payload['stack'])}" + (f"  stack address: {safe_inline(payload['stack_address'])}" if payload.get("stack_address") else ""))
     if payload["module_chain"]:
         chain = " > ".join(
             f"{safe_inline(m['id'])} ({safe_inline(m['file'])}:{m['line']}, source {safe_inline(m['source'])})"

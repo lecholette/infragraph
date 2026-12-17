@@ -3015,9 +3015,9 @@ def _mark_uncertain_repeats(graph: _Graph, findings: list[Finding]) -> set[int]:
     uncertain: set[str] = set()
     truncated: set[str] = set()
     for node in graph.nodes:
-        cut = graph.resolver.module_truncation(node.module_path)
+        cut = graph.resolver.module_truncation(node.module_path) or graph.resolver.stack_possible(node)
         if cut and node.kind in ("resource", "data", "module"):
-            truncated.add(node.id)
+            truncated.add(node.id)  # substitute checkout / generate-able file: possible, and no mitigation proof
         if node.kind == "resource" and values.has_static_repeat(node):
             expansion = values.expand_instances(node, graph.resolver)
             if expansion.unresolved or expansion.possible: uncertain.add(node.id)
