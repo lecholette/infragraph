@@ -139,7 +139,12 @@ def test_f_kms_public_principal_any_kms_action(tmp_path: Path) -> None:
         "aws_kms_key.restricted",
     }
     for finding in _by_rule(result, "HRD008") + _by_rule(result, "EXP002"):
-        assert finding.status == "active"
+        expected = (
+            "active"
+            if finding.anchor == "aws_kms_key.public"
+            else "mitigated"
+        )
+        assert finding.status == expected
 
 
 def test_g_iam_interpolation_and_policy_attachment(tmp_path: Path) -> None:

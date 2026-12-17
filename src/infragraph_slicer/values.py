@@ -38,6 +38,12 @@ class AccountArn:
 
 
 @dataclass(frozen=True)
+class ManagedRef:
+    node_id: str
+    attr: str
+
+
+@dataclass(frozen=True)
 class Resolution:
     values: tuple[Any, ...] = ()
     reason: str = ""
@@ -59,6 +65,12 @@ def _same_value(left: Any, right: Any) -> bool:
         return bool(left == right)
     except Exception:
         return left is right
+
+
+def _without_managed(result: Resolution) -> Resolution:
+    if result.unresolved and result.values:
+        return failed(result.reason)
+    return result
 
 
 def resolved(*items: Any) -> Resolution:
@@ -276,7 +288,7 @@ def _unquote_hcl(text: str) -> str:
 def _combine_resolution_lists(items: list[Resolution]) -> Resolution:
     for item in items:
         if item.unresolved:
-            return item
+            return _without_managed(item)
     combos = _product([list(item.values) for item in items])
     if combos is None:
         return failed("choice budget")
@@ -330,7 +342,7 @@ class ValueResolver:
             return failed("depth limit")
         if isinstance(value, Resolution):
             return value
-        if isinstance(value, (AccountIdHole, AccountArn)):
+        if isinstance(value, (AccountIdHole, AccountArn, ManagedRef)):
             return resolved(value)
         if isinstance(value, str):
             return self._resolve_string(node, value, env, depth)
@@ -350,7 +362,7 @@ class ValueResolver:
         items = [self._resolve_value(node, value[key], env, depth + 1) for key in keys]
         for item in items:
             if item.unresolved:
-                return item
+                return _without_managed(item)
         combos = _product([list(item.values) for item in items])
         if combos is None:
             return failed("choice budget")
@@ -477,12 +489,12 @@ class ValueResolver:
     def _eval_for(self, node: NodeRecord, parsed: _ForSpec, env: dict[str, Any], depth: int) -> Resolution:
         collection = self._eval_expr(node, parsed.collection, env, depth + 1)
         if collection.unresolved:
-            return collection
+            return _without_managed(collection)
         outcomes: list[Any] = []
         for candidate in collection.values:
             result = self._eval_for_collection(node, parsed, candidate, env, depth)
             if result.unresolved:
-                return result
+                return _without_managed(result)
             outcomes.extend(result.values)
         return resolved(*outcomes) if outcomes else resolved({} if parsed.is_map else [])
 
@@ -505,7 +517,7 @@ class ValueResolver:
                 continue
             item = self._eval_expr(node, parsed.result, iter_env, depth + 1)
             if item.unresolved:
-                return item
+                return _without_managed(item)
             items.append(item)
         return _combine_resolution_lists(items)
 
@@ -552,7 +564,7 @@ class ValueResolver:
         for raw in raw_args:
             result = self._eval_expr(node, raw, env, depth + 1)
             if result.unresolved:
-                return result
+                return _without_managed(result)
             usable = [option for option in result.values if _coalesce_usable(name, option)]
             if len(usable) == len(result.values):
                 return result
@@ -583,17 +595,37 @@ class ValueResolver:
             raw = env[base]
             current = raw if isinstance(raw, Resolution) else resolved(raw)
             return self._apply_chain(current, steps, node, env, depth)
+        if base not in ("data", "module", "var", "local"):
+            managed = self._managed_ref(node, base, steps, env, depth)
+            if managed is not None:
+                return Resolution((managed,), "unknown value")
         return self._eval_named_root(node, base, steps, env, depth)
+
+    def _managed_ref(
+        self, node: NodeRecord, base: str, steps: list[tuple[str, str]],
+        env: dict[str, Any], depth: int,
+    ) -> ManagedRef | None:
+        if len(steps) < 2 or steps[0][0] != "attr" or steps[-1] != ("attr", "arn"):
+            return None
+        for kind, raw in steps[1:-1]:
+            if kind != "index":
+                return None
+            if self._eval_expr(node, raw, env, depth + 1).unresolved:
+                return None
+        target = self.by_id.get(join_id(node.module_path, f"{base}.{steps[0][1]}"))
+        if target is None or target.kind != "resource":
+            return None
+        return ManagedRef(target.id, "arn")
 
     def _eval_named_root(self, node: NodeRecord, base: str, steps: list[tuple[str, str]], env: dict[str, Any], depth: int) -> Resolution:
         if base == "data":
             return self._eval_data(node, steps)
         if base == "module":
-            return self._eval_module_output(node, steps, env, depth)
+            return _without_managed(self._eval_module_output(node, steps, env, depth))
         lookup = {"var": self._lookup_var, "local": self._lookup_local}.get(base)
         if lookup is None or not steps or steps[0][0] != "attr":
             return failed("unknown value")
-        value = lookup(node, steps[0][1], depth + 1)
+        value = _without_managed(lookup(node, steps[0][1], depth + 1))
         return self._apply_chain(value, steps[1:], node, env, depth)
 
     def _eval_data(self, node: NodeRecord, steps: list[tuple[str, str]]) -> Resolution:
@@ -659,7 +691,7 @@ class ValueResolver:
             if not self._consume_step():
                 return failed(self._limit_reason or "step budget")
             if current.unresolved:
-                return current
+                return _without_managed(current)
             current = self._chain_step(current, kind, raw, node, env, depth)
         return current
 
@@ -668,7 +700,7 @@ class ValueResolver:
             return self._attribute_step(current, raw)
         index = self._eval_expr(node, raw, env, depth + 1)
         if index.unresolved:
-            return index
+            return _without_managed(index)
         combos = _product([list(current.values), list(index.values)])
         if combos is None:
             return failed("choice budget")
@@ -1181,7 +1213,7 @@ def _conditional_branches(
 
 def _negate_resolution(result: Resolution) -> Resolution:
     if result.unresolved:
-        return result
+        return _without_managed(result)
     outcomes: list[Any] = []
     for value in result.values:
         truth = _truthy(value)
@@ -1291,9 +1323,9 @@ def _combine_map_entries(
     items: list[Resolution] = []
     for key, value in entries:
         if key.unresolved:
-            return key
+            return _without_managed(key)
         if value.unresolved:
-            return value
+            return _without_managed(value)
         items.extend((key, value))
     combos = _product([list(item.values) for item in items])
     if combos is None:
@@ -1312,7 +1344,7 @@ def _call_with_resolutions(
 ) -> Resolution:
     for arg in args:
         if arg.unresolved:
-            return arg
+            return _without_managed(arg)
     combos = _product([list(arg.values) for arg in args])
     if combos is None:
         return failed("choice budget")
@@ -1329,7 +1361,7 @@ def _lookup_unknown_key(
     mappings: Resolution, default: Resolution | None
 ) -> Resolution:
     if default is not None and default.unresolved:
-        return default
+        return _without_managed(default)
     outcomes: list[Any] = []
     for mapping in mappings.values:
         if not isinstance(mapping, dict):
@@ -1348,7 +1380,7 @@ def _lookup_resolution(
     default: Resolution | None,
 ) -> Resolution:
     if mappings.unresolved:
-        return mappings
+        return _without_managed(mappings)
     if key.unresolved:
         return _lookup_unknown_key(mappings, default)
     combos = _product([list(mappings.values), list(key.values)])
@@ -1365,7 +1397,7 @@ def _lookup_resolution(
         if default is None:
             return failed("unknown key")
         if default.unresolved:
-            return default
+            return _without_managed(default)
         outcomes.extend(default.values)
     return resolved(*outcomes)
 
@@ -1445,7 +1477,7 @@ def _render_template(segments: list[tuple[str, Any]]) -> Resolution:
     ]
     for result in expr_values:
         if result.unresolved:
-            return result
+            return _without_managed(result)
     combos = _product([list(result.values) for result in expr_values])
     if combos is None:
         return failed("choice budget")

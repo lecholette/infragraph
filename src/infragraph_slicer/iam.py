@@ -12,6 +12,7 @@ from lark.exceptions import LarkError
 
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.store import DiagnosticRecord, NodeRecord
+from infragraph_slicer.values import ManagedRef
 
 SERIALIZATION_OPTIONS = hcl2.utils.SerializationOptions(strip_string_quotes=True)
 ACCOUNT_RE = re.compile(r"\b\d{12}\b")
@@ -222,10 +223,13 @@ def _base_operator(operator: str) -> str:
 
 
 def _condition_values(value: Any) -> list[str]:
-    if value is None:
+    if value is None or isinstance(value, ManagedRef):
         return []
     if isinstance(value, list):
-        return [str(item) for item in value if item is not None]
+        return [
+            str(item) for item in value
+            if item is not None and not isinstance(item, ManagedRef)
+        ]
     return [str(value)]
 
 

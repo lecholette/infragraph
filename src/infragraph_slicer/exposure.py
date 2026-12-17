@@ -978,6 +978,12 @@ class _Graph:
             return self._resolve_condition_list(source, node, env)
         result = self.resolve_value(source, node, env)
         if result.unresolved:
+            ref = next(
+                (item for item in result.values
+                 if isinstance(item, values.ManagedRef)), None
+            )
+            if ref is not None:
+                return ref, True, False, result.reason
             return None, True, False, result.reason
         if len(result.values) == 1:
             return result.values[0], False, False, ""
@@ -995,6 +1001,7 @@ class _Graph:
             if unk:
                 unknown = True
                 reason = reason or why
+                out.append(value)
                 continue
             possible = possible or pos
             out.extend(value if isinstance(value, list) else [value])

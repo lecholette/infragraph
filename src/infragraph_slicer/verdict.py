@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import re
 from typing import Any
 
-from infragraph_slicer import iam
+from infragraph_slicer import iam, values
 from infragraph_slicer.store import NodeRecord
 
 
@@ -377,9 +378,115 @@ def _p4_imds_disabled(graph: Any, finding: Any) -> Any | None:
     return _hop(target, graph.line_for_attr(target, "metadata_options"), why)
 
 
+_P5_RULES = frozenset({"EXP002", "EXP006", "HRD008"})
+_P5_OPERATORS = frozenset({"StringEquals", "ArnEquals"})
+_P5_KEYS = frozenset({
+    "aws:principalorgid", "aws:principalaccount", "aws:sourceaccount",
+    "aws:sourceorgid", "aws:sourcevpce", "aws:sourcearn",
+})
+_P5_PATTERNS = {
+    "aws:principalorgid": re.compile(r"o-[a-z0-9]{10,32}"),
+    "aws:sourceorgid": re.compile(r"o-[a-z0-9]{10,32}"),
+    "aws:principalaccount": re.compile(r"\d{12}"),
+    "aws:sourceaccount": re.compile(r"\d{12}"),
+    "aws:sourcevpce": re.compile(r"vpce-[0-9a-f]{8,17}"),
+}
+_P5_ACCOUNT = re.compile(r"\d{12}")
+
+
+def _p5_entries(statement: iam.Statement) -> list[tuple[str, str, Any]]:
+    entries: list[tuple[str, str, Any]] = []
+    for outer, inner in statement.conditions.items():
+        if not isinstance(inner, dict):
+            continue
+        outer_text = str(outer)
+        if iam._base_operator(outer_text) in iam.KNOWN_CONDITION_OPERATORS:
+            for key, value in inner.items():
+                entries.append((outer_text, str(key), value))
+        else:
+            for operator, value in inner.items():
+                entries.append((str(operator), outer_text, value))
+    return entries
+
+
+def _p5_literal_arn(value: Any) -> bool:
+    if not isinstance(value, str) or any(ch in value for ch in ("${", "*", "?")):
+        return False
+    parts = value.split(":")
+    return (len(parts) >= 6 and parts[0] == "arn"
+            and _P5_ACCOUNT.fullmatch(parts[4]) is not None)
+
+
+def _p5_pin_value(key: str, value: Any) -> str | None:
+    if key == "aws:sourcearn" and isinstance(value, values.ManagedRef):
+        return value.node_id if value.attr == "arn" else None
+    if not isinstance(value, str):
+        return None
+    pattern = _P5_PATTERNS.get(key)
+    if pattern is not None:
+        return value if pattern.fullmatch(value) else None
+    if key == "aws:sourcearn":
+        return value if _p5_literal_arn(value) else None
+    return None
+
+
+def _p5_pin(statement: iam.Statement) -> tuple[str, str] | None:
+    for operator, key, raw in _p5_entries(statement):
+        if operator not in _P5_OPERATORS:
+            continue
+        lowered = key.strip().lower()
+        if lowered not in _P5_KEYS:
+            continue
+        items = raw if isinstance(raw, list) else [raw]
+        if not items:
+            continue
+        shown = [_p5_pin_value(lowered, item) for item in items]
+        if any(value is None for value in shown):
+            continue
+        return key, ", ".join(value for value in shown if value is not None)
+    return None
+
+
+def _p5_statement_pin(statement: iam.Statement) -> tuple[str, str] | None:
+    if any((statement.not_principals, statement.not_principal_arns,
+            statement.not_principals_unknown, statement.principals_unknown)):
+        return None
+    return _p5_pin(statement)
+
+
+def _p5_chosen(
+    graph: Any, node: NodeRecord, finding: Any
+) -> tuple[iam.Statement, str, str] | None:
+    chosen: tuple[iam.Statement, str, str] | None = None
+    for statements in _finding_instance_sets(graph, node, finding):
+        for statement in statements:
+            if not _risky_allow(finding.rule_id, statement):
+                continue
+            pin = _p5_statement_pin(statement)
+            if pin is None:
+                return None
+            chosen = chosen or (statement, pin[0], pin[1])
+    return chosen
+
+
+def _p5_condition_pin(graph: Any, finding: Any) -> Any | None:
+    if finding.rule_id not in _P5_RULES or not finding.path:
+        return None
+    node = graph.by_id.get(finding.path[0].node)
+    if node is None:
+        return None
+    chosen = _p5_chosen(graph, node, finding)
+    if chosen is None:
+        return None
+    statement, key, value = chosen
+    source = graph.by_id.get(statement.source_node) or node
+    return _hop(source, statement.line, f"Allow pinned by {key} to {value}")
+
+
 def mitigate(graph: Any, finding: Any) -> Any | None:
     return (
         _p2_same_document_deny(graph, finding)
         or _p3_bucket_pab(graph, finding)
         or _p4_imds_disabled(graph, finding)
+        or _p5_condition_pin(graph, finding)
     )

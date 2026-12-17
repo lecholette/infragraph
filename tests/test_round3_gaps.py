@@ -98,11 +98,13 @@ def test_gap3_service_principal_confused_deputy(tmp_path: Path) -> None:
 def test_gap3_concrete_source_scope_clears(tmp_path: Path) -> None:
     result = _evaluate_fixture("gap3_service_principal_scoped", tmp_path)
     findings = _by_rule(result, "EXP002")
-    assert {finding.anchor for finding in findings} == {
+    by_anchor = {finding.anchor: finding for finding in findings}
+    assert set(by_anchor) == {
         "aws_s3_bucket.account_scoped",
         "aws_s3_bucket.arn_scoped",
     }
-    assert all(finding.status == "active" for finding in findings)
+    assert by_anchor["aws_s3_bucket.account_scoped"].status == "mitigated"
+    assert by_anchor["aws_s3_bucket.arn_scoped"].status == "active"
 
 
 def test_gap4_ecs_service_sink(tmp_path: Path) -> None:
@@ -187,7 +189,11 @@ def test_round3b_in_stack_source_arn_clears_service_principal(
     result = _evaluate_tf(tmp_path, "in_stack_arn", text)
     findings = _by_rule(result, "EXP002")
     assert _anchors(result, "EXP002") == {"aws_sqs_queue.q"}
-    assert findings and findings[0].status == "active"
+    assert findings and findings[0].status == "mitigated"
+    assert findings[0].mitigation is not None
+    assert findings[0].mitigation.why == (
+        "Allow pinned by aws:SourceArn to aws_sns_topic.t"
+    )
 
 
 def test_round3b_variable_source_arn_stays_possible(tmp_path: Path) -> None:
