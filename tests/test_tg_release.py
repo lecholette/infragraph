@@ -245,6 +245,11 @@ def test_terragrunt_files_count_against_the_sync_budget_once(
     assert "SYNC_BUDGET_EXCEEDED" in _codes(db)
     _code, out, _err = _run(capsys, "query", "--db", str(db), "--kind", "resource", "--format", "json")
     payload = json.loads(out)
+    # stack files are read before the shared module: the module the budget cut off yields no resources,
+    # and the answer says so instead of passing for complete
+    assert payload["possible"] == payload["count"] and payload["truncated"]
+    _code, out, _err = _run(capsys, "query", "--db", str(db), "--kind", "module", "--format", "json")
+    payload = json.loads(out)
     assert payload["count"] > 0 and payload["possible"] == payload["count"] and payload["truncated"]
     assert _run(capsys, "query", "--db", str(db), "--count")[0] == 0
     conn = store.connect(str(db))

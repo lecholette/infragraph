@@ -29,7 +29,6 @@ STACK_FILE = "terragrunt.hcl"
 STACK_KEY = "__stack__"
 OUTSIDE_ERROR = "outside the sync boundary"
 BUDGET_MARKER = f"{confine.REJECTED_PREFIX}{confine.SYNC_BUDGET_EXCEEDED}"
-REDACTED = "<redacted>"
 MAX_INCLUDE_DEPTH = 6
 MAX_READ_DEPTH = 8
 TG_CODES = (
@@ -1167,7 +1166,7 @@ def _generate_names(cfg: CfgResult, sink: Sink, hcl_rel: str) -> tuple[list[dict
 
 
 def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
-    from infragraph_slicer.tf_extractor import _clean_dict, _outside_repo
+    from infragraph_slicer.tf_extractor import _outside_repo
 
     rel = rel_posix(stack_dir, run.root)
     name = run.name(rel)
@@ -1294,11 +1293,7 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
                 if declared is None or var in declared:
                     bound[var] = marker
             overridden.update(item.names)
-    if declared is not None:
-        for key, sensitive in declared.items():
-            if sensitive and key in bound:
-                bound[key] = REDACTED
-    attrs.update(_clean_dict(bound))
+    attrs.update(bound)  # raw: sensitivity.compute scrubs the whole graph before anything is persisted
     attrs["remote"] = remote
     attrs["source"] = source_text
     if registry_source:

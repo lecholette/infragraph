@@ -73,26 +73,6 @@ def strip_meta(value: Any) -> Any:
     return value
 
 
-def _clean_dict(body: dict[str, Any]) -> dict[str, Any]:
-    """Evaluation-time guard for the Terragrunt evaluator (terragrunt.py): a secret-named key or a
-    `sensitive(...)` call never enters an evaluated value. Terraform files do not use this."""
-    out: dict[str, Any] = {}
-    for key, value in body.items():
-        if key in META_KEYS:
-            continue
-        if sensitivity.key_is_secret(key, value):
-            out[unquote_label(key)] = REDACTED
-        elif isinstance(value, dict):
-            out[str(key)] = _clean_dict(value)
-        elif isinstance(value, list):
-            out[str(key)] = [_clean_dict(v) if isinstance(v, dict) else v for v in value]
-        elif isinstance(value, str) and sensitivity.has_sensitive_call(value):
-            out[str(key)] = REDACTED
-        else:
-            out[str(key)] = value
-    return out
-
-
 def _join(prefix: str, ident: str) -> str:
     return sensitivity.join_id(prefix, ident)
 
