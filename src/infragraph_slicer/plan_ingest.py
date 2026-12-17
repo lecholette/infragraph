@@ -8,10 +8,10 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from infragraph_slicer import store
+from infragraph_slicer import confine, sensitivity, store
 from infragraph_slicer.refs import extract_refs
 
-REDACTED = "<redacted>"
+REDACTED = sensitivity.REDACTED
 UNKNOWN_AFTER_APPLY = "<unknown after apply>"
 _INSTANCE_RE = re.compile(r"\[[^\]]*\]")
 _MISSING = object()
@@ -23,16 +23,109 @@ _WHOLE_REDACT_KEYS = frozenset(
 )
 
 
+def split_address(address: str) -> list[tuple[str, str | None]]:
+    """A resource address as (identifier, instance key or None) steps; keys keep their quotes off."""
+    steps: list[tuple[str, str | None]] = []
+    ident = ""
+    i, n = 0, len(address)
+    while i < n:
+        ch = address[i]
+        if ch == "[":
+            j = i + 1
+            quoted = False
+            while j < n:
+                if address[j] == "\\" and quoted:
+                    j += 2
+                    continue
+                if address[j] == '"':
+                    quoted = not quoted
+                elif address[j] == "]" and not quoted:
+                    break
+                j += 1
+            raw = address[i + 1 : j].strip()
+            if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+                raw = raw[1:-1]
+            steps.append((ident, raw))
+            ident = ""
+            i = j + 1
+            if i < n and address[i] == ".":
+                i += 1
+            continue
+        if ch == ".":
+            steps.append((ident, None))
+            ident = ""
+        else:
+            ident += ch
+        i += 1
+    if ident:
+        steps.append((ident, None))
+    return steps
+
+
 def strip_instance_keys(address: str) -> tuple[str, str]:
-    keys = re.findall(r"\[([^\]]*)\]", address)
-    node_id = _INSTANCE_RE.sub("", address)
-    instance = ""
-    if keys:
-        raw = keys[-1].strip()
-        if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
-            raw = raw[1:-1]
-        instance = raw
-    return node_id, instance
+    steps = split_address(address)
+    node_id = ".".join(ident for ident, _key in steps if ident)
+    keys = [key for _ident, key in steps if key is not None]
+    return node_id, keys[-1] if keys else ""
+
+
+def _owner_keys(address: str) -> list[tuple[str, str]]:
+    """(id of the node a key belongs to, key) for every instance key in the address."""
+    out: list[tuple[str, str]] = []
+    idents: list[str] = []
+    for ident, key in split_address(address):
+        if ident:
+            idents.append(ident)
+        if key is not None:
+            out.append((".".join(idents), key))
+    return out
+
+
+class _Masker:
+    """Instance keys that derive from a secret become stable opaque labels (`<redacted:1>`)."""
+
+    def __init__(self, addresses: list[str], closure: sensitivity.Closure | None) -> None:
+        self.opaque = closure.opaque_ids if closure is not None else frozenset()
+        keys: dict[str, set[str]] = {}
+        if self.opaque:
+            for address in addresses:
+                for owner, key in _owner_keys(address):
+                    if owner in self.opaque:
+                        keys.setdefault(owner, set()).add(key)
+        self.rank = {
+            (owner, key): index + 1
+            for owner, found in keys.items()
+            for index, key in enumerate(sorted(found))
+        }
+
+    def label(self, owner: str, key: str) -> str:
+        rank = self.rank.get((owner, key))
+        return key if rank is None else f"<redacted:{rank}>"
+
+    def address(self, address: str) -> str:
+        if not self.opaque:
+            return address
+        parts: list[str] = []
+        idents: list[str] = []
+        for ident, key in split_address(address):
+            text = ident
+            if ident:
+                idents.append(ident)
+            if key is not None:
+                text += f'["{self.label(".".join(idents), key)}"]'
+            if not ident and key is not None and parts:
+                parts[-1] += text
+            else:
+                parts.append(text)
+        return ".".join(parts)
+
+    def node_and_instance(self, address: str) -> tuple[str, str]:
+        node_id, instance = strip_instance_keys(address)
+        owners = _owner_keys(address)
+        if owners:
+            owner, key = owners[-1]
+            instance = self.label(owner, key)
+        return node_id, instance
 
 
 def _redact(value: Any, sensitive: Any) -> Any:
@@ -51,12 +144,10 @@ def _redact(value: Any, sensitive: Any) -> Any:
 
 
 def _sensitive_key(key: str) -> bool:
-    from infragraph_slicer import tf_extractor
-
-    if key in tf_extractor.NON_SECRET_KEYS:
+    if key in sensitivity.NON_SECRET_KEYS:
         return False
     return bool(
-        tf_extractor.SENSITIVE_KEY_RE.search(key)
+        sensitivity.SENSITIVE_KEY_RE.search(key)
         or _EXTRA_SENSITIVE_KEY_RE.search(key)
     )
 
@@ -347,15 +438,56 @@ def _plan_actions(change: dict[str, Any]) -> list[str]:
     return [str(item) for item in raw]
 
 
-def ingest_plan(conn: sqlite3.Connection, plan_path: str | Path) -> int:
+def _read_json(path: Path, label: str) -> dict[str, Any]:
+    """A plan/state file the caller named: confined to a regular file within the size limit."""
+    read = confine.read_authorized(path)
+    if read.data is None:
+        raise ValueError(f"{label} file not read: {read.message}")
+    try:
+        data: Any = json.loads(read.data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError(f"{label} file is not valid JSON: {path.name}") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} file is not a JSON object: {path.name}")
+    return data
+
+
+def _union_mask(a: Any, b: Any) -> Any:
+    """Combine two sensitivity masks: sensitive in either is sensitive."""
+    if a is True or b is True:
+        return True
+    if isinstance(a, dict) and isinstance(b, dict):
+        return {key: _union_mask(a.get(key), b.get(key)) for key in {*a, *b}}
+    if isinstance(a, list) and isinstance(b, list):
+        return [
+            _union_mask(a[i] if i < len(a) else None, b[i] if i < len(b) else None)
+            for i in range(max(len(a), len(b)))
+        ]
+    return a if a not in (None, False) else b
+
+
+def _scrub_values(value: Any, sensitive: Any, node_id: str, closure: sensitivity.Closure | None) -> Any:
+    """Plan/state values with everything the closure found secret removed, before persistence."""
+    out = _redact_sensitive_keys(_redact(value, sensitive))
+    if closure is not None and isinstance(out, dict):
+        for attr in closure.secret_attrs.get(node_id, ()):
+            if attr in out and out[attr] != UNKNOWN_AFTER_APPLY:
+                out[attr] = REDACTED
+    return out
+
+
+def ingest_plan(
+    conn: sqlite3.Connection,
+    plan_path: str | Path,
+    closure: sensitivity.Closure | None = None,
+) -> int:
     """Ingest resource_changes from a plan JSON file. Returns matched count."""
     path = Path(plan_path)
-    data: Any = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"plan file is not a JSON object: {path}")
+    data = _read_json(path, "plan")
     changes = data.get("resource_changes")
-    entries = changes if isinstance(changes, list) else []
+    entries = [e for e in (changes if isinstance(changes, list) else []) if isinstance(e, dict)]
     node_ids = _node_ids(conn)
+    masker = _Masker([str(e.get("address", "")) for e in entries], closure)
     conn.execute(
         "DELETE FROM diagnostics WHERE code = 'PLAN_UNMATCHED' AND file = ?",
         (str(path),),
@@ -363,18 +495,11 @@ def ingest_plan(conn: sqlite3.Connection, plan_path: str | Path) -> int:
     matched = 0
     diagnostics: list[tuple[str, int, str, str]] = []
     for entry in entries:
-        if not isinstance(entry, dict):
-            continue
         address = str(entry.get("address", ""))
-        node_id, instance = strip_instance_keys(address)
+        node_id, instance = masker.node_and_instance(address)
         if node_id not in node_ids:
             diagnostics.append(
-                (
-                    str(path),
-                    0,
-                    "PLAN_UNMATCHED",
-                    f"unmatched plan address: {address}",
-                )
+                (str(path), 0, "PLAN_UNMATCHED", f"unmatched plan address: {node_id}")
             )
             continue
         change = entry.get("change")
@@ -383,9 +508,9 @@ def ingest_plan(conn: sqlite3.Connection, plan_path: str | Path) -> int:
         raw_planned = _apply_unknown(
             change_map.get("after"), change_map.get("after_unknown")
         )
-        planned = _redact(raw_planned, change_map.get("after_sensitive"))
-        planned = _redact_sensitive_keys(planned)
-        _upsert_plan_row(conn, node_id, instance, address, actions, planned)
+        mask = _union_mask(change_map.get("after_sensitive"), change_map.get("before_sensitive"))
+        planned = _scrub_values(raw_planned, mask, node_id, closure)
+        _upsert_plan_row(conn, node_id, instance, masker.address(address), actions, planned)
         matched += 1
     conn.executemany(
         "INSERT INTO diagnostics(file, line, code, message) VALUES(?, ?, ?, ?)",
@@ -423,12 +548,14 @@ def _state_address(module_address: str, resource: dict[str, Any]) -> str:
     return f"{module_address}.{ident}" if module_address else ident
 
 
-def ingest_state(conn: sqlite3.Connection, state_path: str | Path) -> int:
+def ingest_state(
+    conn: sqlite3.Connection,
+    state_path: str | Path,
+    closure: sensitivity.Closure | None = None,
+) -> int:
     """Ingest state values recursively from a state JSON file."""
     path = Path(state_path)
-    data: Any = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"state file is not a JSON object: {path}")
+    data = _read_json(path, "state")
     values_root = data.get("values")
     root_module = (
         values_root.get("root_module")
@@ -441,30 +568,23 @@ def ingest_state(conn: sqlite3.Connection, state_path: str | Path) -> int:
         _state_resources(root_module, "") if isinstance(root_module, dict) else []
     )
     node_ids = _node_ids(conn)
+    addresses = [_state_address(module_address, resource) for module_address, resource in sources]
+    masker = _Masker(addresses, closure)
     conn.execute(
         "DELETE FROM diagnostics WHERE code = 'PLAN_UNMATCHED' AND file = ?",
         (str(path),),
     )
     matched = 0
     diagnostics: list[tuple[str, int, str, str]] = []
-    for module_address, resource in sources:
-        address = _state_address(module_address, resource)
-        node_id, instance = strip_instance_keys(address)
+    for address, (_module_address, resource) in zip(addresses, sources):
+        node_id, instance = masker.node_and_instance(address)
         if node_id not in node_ids:
             diagnostics.append(
-                (
-                    str(path),
-                    0,
-                    "PLAN_UNMATCHED",
-                    f"unmatched state address: {address}",
-                )
+                (str(path), 0, "PLAN_UNMATCHED", f"unmatched state address: {node_id}")
             )
             continue
-        redacted = _redact(
-            resource.get("values"), resource.get("sensitive_values")
-        )
-        redacted = _redact_sensitive_keys(redacted)
-        _upsert_state_row(conn, node_id, instance, address, redacted)
+        redacted = _scrub_values(resource.get("values"), resource.get("sensitive_values"), node_id, closure)
+        _upsert_state_row(conn, node_id, instance, masker.address(address), redacted)
         matched += 1
     conn.executemany(
         "INSERT INTO diagnostics(file, line, code, message) VALUES(?, ?, ?, ?)",

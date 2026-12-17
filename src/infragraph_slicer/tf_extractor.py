@@ -17,7 +17,7 @@ import hcl2
 from lark.exceptions import LarkError
 
 from infragraph_slicer import __version__
-from infragraph_slicer import cli_extractor, confine, plan_ingest, store, values
+from infragraph_slicer import cli_extractor, confine, plan_ingest, sensitivity, store, tg_source, values
 from infragraph_slicer.refs import extract_refs_with_meta
 from infragraph_slicer.store import (
     DiagnosticRecord,
@@ -26,39 +26,29 @@ from infragraph_slicer.store import (
     NodeRecord,
 )
 
-META_KEYS = frozenset({"__is_block__", "__start_line__", "__end_line__"})
-NON_INPUT_ATTRS = frozenset(
-    {"source", "version", "providers", "count", "for_each", "depends_on", "__stack__"}
-)
+META_KEYS = sensitivity.META_KEYS
+NON_INPUT_ATTRS = sensitivity.NON_INPUT_ATTRS
 SKIP_DIRS = frozenset({".terraform", ".infragraph", "__pycache__"})
-SENSITIVE_KEY_RE = re.compile(
-    r"(password|passwd|secret|token|private_key|access_key|api_?key|credential|connection_string|(?:^|[_-])(?:pass|pwd)(?:$|[_-]))",
-    re.IGNORECASE,
-)
-NON_SECRET_KEYS = frozenset({"http_tokens"})
-REDACTED = "<redacted>"
+SENSITIVE_KEY_RE = sensitivity.SENSITIVE_KEY_RE
+NON_SECRET_KEYS = sensitivity.NON_SECRET_KEYS
+REDACTED = sensitivity.REDACTED
 SERIALIZATION_OPTIONS = hcl2.utils.SerializationOptions(
     with_meta=True, strip_string_quotes=True
 )
-DERIVED_CODES = (
-    "UNRESOLVED_REF",
-    "DYNAMIC_REF",
-    "CLI_DYNAMIC_ARG",
-    "CLI_UNRESOLVED_TARGET",
-    "TG_DEPENDENCY_MISSING",
-)
+PARSE_ERROR_MESSAGE = "file could not be parsed (syntax error)"
+
+
+def parse_error_line(exc: BaseException) -> int:
+    """The line a parse failure points at (0 when unknown). Never any source text."""
+    line = getattr(exc, "line", None)
+    return line if isinstance(line, int) and line > 0 else 0
 
 
 def safe_parse_message(exc: BaseException) -> str:
-    """A parse-failure description that never quotes source text (it may sit next to a secret)."""
+    """A parse-failure description that is fixed text: source next to a secret is never quoted."""
     if isinstance(exc, UnicodeDecodeError):
         return "file is not valid UTF-8"
-    where = ""
-    line = getattr(exc, "line", None)
-    column = getattr(exc, "column", None)
-    if isinstance(line, int) and line > 0:
-        where = f" at line {line}" + (f", column {column}" if isinstance(column, int) and column > 0 else "")
-    return f"syntax error ({type(exc).__name__}){where}"
+    return PARSE_ERROR_MESSAGE
 
 
 def unquote_label(value: str) -> str:
@@ -73,65 +63,38 @@ def _block_lines(body: dict[str, Any]) -> tuple[int, int]:
     return start, end
 
 
-_SENSITIVE_FN_RE = re.compile(r"(?<![A-Za-z0-9_])sensitive\s*\(")
-
-
-def redact_keeping_refs(value: Any) -> str:
-    """The redaction marker for `value`; references it holds survive (as `${ref}`) so edges stay.
-
-    Nothing literal from `value` is kept, so the marker can be stored and printed freely."""
-    info = extract_refs_with_meta(value)
-    parts = [f"${{{ref}}}" for ref in info.refs]
-    if info.uses_each:
-        parts.append("${each.key}")
-    if info.uses_count:
-        parts.append("${count.index}")
-    return REDACTED + "".join(parts)
-
-
-def is_redacted(value: Any) -> bool:
-    return isinstance(value, str) and value.startswith(REDACTED)
-
-
-def _clean_value(value: Any) -> Any:
+def strip_meta(value: Any) -> Any:
+    """Parsed HCL without the parser's bookkeeping keys. Values are kept verbatim: the
+    sensitivity closure (sensitivity.compute) decides what may be persisted."""
     if isinstance(value, dict):
-        return _clean_dict(value)
+        return {str(k): strip_meta(v) for k, v in value.items() if k not in META_KEYS}
     if isinstance(value, list):
-        return [_clean_value(item) for item in value]
-    if isinstance(value, str) and "${" in value and _SENSITIVE_FN_RE.search(value):
-        return redact_keeping_refs(value)  # sensitive(...) wraps a secret: never persist it
+        return [strip_meta(item) for item in value]
     return value
 
 
-_PLAIN_FLAG_RE = re.compile(r"^(?:\$\{)?\s*(?:true|false)\s*\}?$")
-
-
-def _is_plain_flag(value: Any) -> bool:
-    """A boolean is a switch, not a secret, whatever its attribute is called (numbers still redact)."""
-    if isinstance(value, bool):
-        return True
-    return isinstance(value, str) and _PLAIN_FLAG_RE.match(value) is not None
-
-
 def _clean_dict(body: dict[str, Any]) -> dict[str, Any]:
+    """Evaluation-time guard for the Terragrunt evaluator (terragrunt.py): a secret-named key or a
+    `sensitive(...)` call never enters an evaluated value. Terraform files do not use this."""
     out: dict[str, Any] = {}
     for key, value in body.items():
         if key in META_KEYS:
             continue
-        if (
-            isinstance(key, str)
-            and key not in NON_SECRET_KEYS
-            and SENSITIVE_KEY_RE.search(key)
-            and not _is_plain_flag(value)
-        ):
-            out[unquote_label(key)] = redact_keeping_refs(value)
+        if sensitivity.key_is_secret(key, value):
+            out[unquote_label(key)] = REDACTED
+        elif isinstance(value, dict):
+            out[str(key)] = _clean_dict(value)
+        elif isinstance(value, list):
+            out[str(key)] = [_clean_dict(v) if isinstance(v, dict) else v for v in value]
+        elif isinstance(value, str) and sensitivity.has_sensitive_call(value):
+            out[str(key)] = REDACTED
         else:
-            out[str(key)] = _clean_value(value)
+            out[str(key)] = value
     return out
 
 
 def _join(prefix: str, ident: str) -> str:
-    return f"{prefix}.{ident}" if prefix else ident
+    return sensitivity.join_id(prefix, ident)
 
 
 def _skip_dir(name: str) -> bool:
@@ -194,7 +157,7 @@ def _collect_typed(
                         prefix,
                         rel_path,
                         body,
-                        _clean_dict(body),
+                        strip_meta(body),
                     )
                 )
     return nodes
@@ -213,13 +176,7 @@ def _collect_simple(
             if name_raw in META_KEYS or not isinstance(body, dict):
                 continue
             name = unquote_label(str(name_raw))
-            attrs = _clean_dict(body)
-            if singular_type == "variable" and attrs.get("sensitive") is True:
-                if "default" in attrs:
-                    attrs["default"] = REDACTED
-            if singular_type == "output" and attrs.get("sensitive") is True and "value" in attrs:
-                if not is_redacted(attrs["value"]):
-                    attrs["value"] = redact_keeping_refs(attrs["value"])
+            attrs = strip_meta(body)
             id_kind = "var" if kind == "variable" else kind
             nodes.append(
                 _make_node(
@@ -254,7 +211,7 @@ def _collect_locals(
                     prefix,
                     rel_path,
                     block,
-                    {"value": _clean_value(value)},
+                    {"value": strip_meta(value)},
                 )
             )
     return nodes
@@ -269,7 +226,7 @@ def _collect_providers(
             if name_raw in META_KEYS or not isinstance(body, dict):
                 continue
             pname = unquote_label(str(name_raw))
-            attrs = _clean_dict(body)
+            attrs = strip_meta(body)
             alias_raw = attrs.get("alias")
             alias = unquote_label(alias_raw) if isinstance(alias_raw, str) else None
             ident = f"provider.{pname}" + (f".{alias}" if alias else "")
@@ -305,7 +262,7 @@ def load_registry_modules(root_path: Path) -> dict[str, tuple[Path, str]]:
     ctx = confine.current()
     boundary = ctx.boundary if ctx is not None else confine.sync_boundary(root_path)
     manifest = root_path / ".terraform" / "modules" / "modules.json"
-    read = confine.read_confined(manifest, boundary)
+    read = confine.read_sync(manifest, boundary)
     if read.data is None:
         return {}
     try:
@@ -341,8 +298,9 @@ def declared_variables(target_dir: Path) -> dict[str, bool]:
     except OSError:
         files = []
     for path in files:
-        read = confine.read_confined(path, boundary, None, confine.extra_roots())
+        read = confine.read_sync(path, boundary)
         if read.data is None:
+            _note_rejection(_rel_to_sync_root(path), read)
             continue
         try:
             data = hcl2.loads(read.data.decode("utf-8"), serialization_options=SERIALIZATION_OPTIONS)
@@ -359,9 +317,9 @@ def declared_variables(target_dir: Path) -> dict[str, bool]:
     return found
 
 
-def _sensitive_input_names(target_dir: Path) -> frozenset[str]:
-    """Names of the variables a module directory declares `sensitive = true`."""
-    return frozenset(name for name, sensitive in declared_variables(target_dir).items() if sensitive)
+def _rel_to_sync_root(path: Path) -> str:
+    root = _SYNC_ROOT.get()
+    return Path(os.path.relpath(path, root)).as_posix() if root is not None else path.name
 
 
 def _module_key(node_id: str) -> str:
@@ -382,7 +340,7 @@ def _collect_modules(
             if name_raw in META_KEYS or not isinstance(body, dict):
                 continue
             name = unquote_label(str(name_raw))
-            attrs = _clean_dict(body)
+            attrs = strip_meta(body)
             source = attrs.get("source", "")
             source_str = source if isinstance(source, str) else str(source)
             attrs["source"] = source_str
@@ -399,10 +357,9 @@ def _collect_modules(
                 attrs["source"] = source_str
                 remote = False
             attrs["remote"] = remote
-            if not remote and not _outside_repo(base_dir, base_dir / source_str):
-                for key in _sensitive_input_names((base_dir / source_str).resolve()):
-                    if key in attrs and key not in NON_INPUT_ATTRS and not is_redacted(attrs[key]):
-                        attrs[key] = redact_keeping_refs(attrs[key])  # bound to a sensitive variable
+            if remote:
+                source_str = tg_source.scrub_source(source_str)  # no credentials in a persisted or printed URL
+                attrs["source"] = source_str
             node = _make_node(
                 _join(prefix, f"module.{name}"),
                 "module",
@@ -483,7 +440,7 @@ def parse_tf_text(
     try:
         data = hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
     except Exception as exc:  # noqa: BLE001 - untrusted input must never raise
-        return [], [DiagnosticRecord(rel_path, 0, "PARSE_ERROR", safe_parse_message(exc))]
+        return [], [DiagnosticRecord(rel_path, parse_error_line(exc), "PARSE_ERROR", safe_parse_message(exc))]
     diagnostics: list[DiagnosticRecord] = []
     nodes: list[NodeRecord] = []
     nodes += _collect_typed(data.get("resource"), "resource", module_prefix, rel_path)
@@ -510,14 +467,7 @@ def _strip_expr(value: str) -> str:
 
 
 def _resolve_ref(ref: str, prefix: str, node_ids: set[str]) -> str | None:
-    candidate = _join(prefix, ref)
-    if ref.startswith("module."):
-        parts = ref.split(".")
-        if len(parts) == 3:
-            candidate = _join(prefix, f"module.{parts[1]}.output.{parts[2]}")
-        elif len(parts) == 2:
-            candidate = _join(prefix, ref)
-    return candidate if candidate in node_ids else None
+    return sensitivity.resolve_ref(ref, prefix, node_ids)
 
 
 def _iter_attr_refs(
@@ -560,8 +510,8 @@ def _line_resolver(
         if root_path is None or not attr:
             return node.start_line
         if node.file not in cache:
-            text = confine.read_text_confined(Path(root_path) / node.file)
-            cache[node.file] = text.splitlines() if text is not None else []
+            read = confine.read_sync(Path(root_path) / node.file)
+            cache[node.file] = read.data.decode("utf-8", errors="replace").splitlines() if read.data is not None else []
         return _attr_line(cache[node.file], node, attr)
 
     return resolve
@@ -685,8 +635,6 @@ def resolve_graph(
     for node in nodes:
         if node.kind == "module":
             e, d = _resolve_module_node(node, node_ids, line_for)
-        elif node.kind == "cli_call":
-            e, d = cli_extractor.resolve_cli_edges(node, nodes)
         elif node.kind == "provider":
             e, d = [], []
         else:
@@ -695,65 +643,6 @@ def resolve_graph(
         edges.extend(_provided_by_edges(node, node_ids))
         diags.extend(d)
     return edges, diags
-
-
-def _recompute_graph(
-    conn: sqlite3.Connection, root_path: Path | None = None
-) -> None:
-    rows = conn.execute(
-        "SELECT id, kind, type, name, module_path, file, start_line, end_line, "
-        "attrs_json FROM nodes ORDER BY id"
-    ).fetchall()
-    nodes: list[NodeRecord] = []
-    for row in rows:
-        node_id, kind, node_type, name, module_path, file_name, start, end, raw = row
-        parsed: Any = json.loads(raw or "{}")
-        nodes.append(
-            NodeRecord(
-                str(node_id),
-                str(kind),
-                str(node_type),
-                str(name),
-                str(module_path),
-                str(file_name),
-                int(start),
-                int(end),
-                parsed if isinstance(parsed, dict) else {},
-            )
-        )
-    edges, diags = resolve_graph(nodes, root_path)
-    placeholders = ", ".join("?" for _ in DERIVED_CODES)
-    conn.execute(
-        f"DELETE FROM diagnostics WHERE code IN ({placeholders})", DERIVED_CODES
-    )
-    store.replace_edges(conn, edges)
-    conn.executemany(
-        "INSERT INTO diagnostics(file, line, code, message) VALUES(?, ?, ?, ?)",
-        [(d.file, d.line, d.code, d.message) for d in diags],
-    )
-    conn.commit()
-
-
-def _module_meta(raw: Any) -> tuple[str, bool]:
-    if not isinstance(raw, dict):
-        return "", False
-    return str(raw.get("source", "")), bool(raw.get("remote"))
-
-
-def _stored_modules(
-    conn: sqlite3.Connection, rel_path: str, prefix: str
-) -> list[tuple[str, str, bool]]:
-    rows = conn.execute(
-        "SELECT id, attrs_json FROM nodes "
-        "WHERE file = ? AND module_path = ? AND kind = 'module'",
-        (rel_path, prefix),
-    ).fetchall()
-    out: list[tuple[str, str, bool]] = []
-    for row in rows:
-        node_id, attrs_json = row[0], row[1]
-        source, remote = _module_meta(json.loads(attrs_json or "{}"))
-        out.append((str(node_id), source, remote))
-    return out
 
 
 def _module_refs_from_nodes(nodes: list[NodeRecord]) -> list[tuple[str, str, bool]]:
@@ -792,32 +681,31 @@ def _parse_cached(
     return _reprefix(hit[0], prefix), list(hit[1])
 
 
+Ledger = dict[tuple[str, str], str]
+
+
 def _process_file(
-    conn: sqlite3.Connection,
+    col: store.Collector,
     root_path: Path,
     path: Path,
     prefix: str,
-    stored_sha: dict[tuple[str, str], str],
+    ledger: Ledger,
     registry: dict[str, tuple[Path, str]],
 ) -> tuple[bool, list[tuple[str, str, bool]]]:
+    """Parse one file instance into `col` (memory only). Returns (changed since the last sync, module calls)."""
     rel = Path(os.path.relpath(path, root_path)).as_posix()  # modules may live above root (source = "../..")
     read = confine.read_sync(path)
     sha = read.digest()
-    if stored_sha.get((rel, prefix)) == sha and not read.ok:
-        _note_rejection(rel, read)
-        return False, []
-    if stored_sha.get((rel, prefix)) == sha:
-        return False, _stored_modules(conn, rel, prefix)
+    changed = ledger.get((rel, prefix)) != sha
     if read.data is None:
         _note_rejection(rel, read)
-        store.replace_file(conn, FileRecord(rel, sha, False, read.message), [], [], [], module_path=prefix)
-        return True, []
+        col.add_file(FileRecord(rel, sha, False, read.message), [], [], prefix)
+        return changed, []
     nodes, diags = _parse_cached(read.data, path, rel, sha, prefix, registry)
     parse_error = next((d for d in diags if d.code == "PARSE_ERROR"), None)
     error = parse_error.message if parse_error is not None else None
-    record = FileRecord(rel, sha, parse_error is None, error)
-    store.replace_file(conn, record, nodes, [], diags, module_path=prefix)
-    return True, _module_refs_from_nodes(nodes)
+    col.add_file(FileRecord(rel, sha, parse_error is None, error), nodes, diags, prefix)
+    return changed, _module_refs_from_nodes(nodes)
 
 
 TFVARS_PARSE_ERROR = "TFVARS_PARSE_ERROR"
@@ -873,15 +761,14 @@ def _child_targets(
 
 
 def _scan_dir(
-    conn: sqlite3.Connection,
+    col: store.Collector,
     root_path: Path,
     dir_path: Path,
     prefix: str,
     stack: tuple[Path, ...],
-    stored_sha: dict[tuple[str, str], str],
+    ledger: Ledger,
     seen: set[str],
     parsed: set[str],
-    reached: set[tuple[str, str]],
     registry: dict[str, tuple[Path, str]],
 ) -> list[tuple[Path, str, tuple[Path, ...]]]:
     items: list[tuple[Path, str, tuple[Path, ...]]] = []
@@ -891,15 +778,12 @@ def _scan_dir(
             # Terragrunt overwrites (or removes) this file: tracked for staleness, not parsed
             skipped_rel = Path(os.path.relpath(path, root_path)).as_posix()
             seen.add(skipped_rel)
-            store.upsert_file(conn, FileRecord(skipped_rel, _file_sha(path), True, None))
+            col.track_file(FileRecord(skipped_rel, _file_sha(path), True, None))
             continue
         rel = Path(os.path.relpath(path, root_path)).as_posix()
         seen.add(rel)
-        reached.add((rel, prefix))
-        was_parsed, modules = _process_file(
-            conn, root_path, path, prefix, stored_sha, registry
-        )
-        if was_parsed:
+        changed, modules = _process_file(col, root_path, path, prefix, ledger, registry)
+        if changed:
             parsed.add(rel)
         for target, module_id in _child_targets(dir_path, stack, modules):
             items.append((target, module_id, stack))
@@ -907,127 +791,74 @@ def _scan_dir(
 
 
 def _sync_stacks(
-    conn: sqlite3.Connection,
+    col: store.Collector,
     run: Any,
     stack_dirs: list[Path],
-    force: bool,
+    previous: dict[str, dict[str, Any]],
     seen: set[str],
-    reached: set[tuple[str, str]],
 ) -> tuple[list[tuple[Path, str, tuple[Path, ...]]], int, dict[str, tuple[Path, frozenset[str]]], list[Path]]:
-    """Evaluate (or reuse) every Terragrunt stack; returns module dirs to scan, parsed count, overrides."""
+    """Evaluate every Terragrunt stack into `col`; returns module dirs to scan, changed count, overrides.
+
+    A stack is always re-evaluated; `previous` (the last snapshot's stack nodes) only decides whether
+    it counts as changed."""
     from infragraph_slicer import terragrunt
 
-    existing: dict[str, dict[str, Any]] = {}
-    for row in conn.execute(
-        "SELECT id, attrs_json FROM nodes WHERE kind = 'module' AND module_path = '' AND attrs_json LIKE ?",
-        (f'%"{terragrunt.STACK_KEY}"%',),
-    ):
-        try:
-            existing[str(row[0])] = json.loads(row[1])
-        except ValueError:
-            continue
     items: list[tuple[Path, str, tuple[Path, ...]]] = []
     overrides: dict[str, tuple[Path, frozenset[str]]] = {}
     allowed: list[Path] = []
-    parsed = 0
+    changed = 0
     for stack_dir in stack_dirs:
         rel = terragrunt.rel_posix(stack_dir, run.root)
         sid = run.stack_id(rel)
         hcl_rel = terragrunt.rel_posix(stack_dir / terragrunt.STACK_FILE, run.root)
-        attrs = existing.get(sid)
+        attrs = previous.get(sid)
         meta = attrs.get(terragrunt.STACK_KEY) if attrs else None
-        module_dir: Path | None
-        if (
-            not force
-            and isinstance(meta, dict)
-            and run.reads_valid(meta.get("reads") or [], str(meta.get("options", "")))
-        ):
-            assert attrs is not None
-            for key, _digest in meta.get("reads") or []:
-                if str(key).startswith("f:"):
-                    seen.add(str(key)[2:])
-            gen_files = [str(f) for f in meta.get("gen_files") or []]
-            module_dir = None
-            if not attrs.get("remote"):
-                module_dir = Path(os.path.normpath(stack_dir / str(attrs.get("source", ""))))
-            ov = frozenset(str(n) for n in meta.get("overrides") or [])
-            overlay = bool(meta.get("overlay"))
-            checkout = meta.get("mapped_checkout")
-            if checkout:
-                allowed.append(Path(os.path.normpath(run.root / str(checkout))))
-        else:
-            build = terragrunt.build_stack_safe(run, stack_dir)
-            parsed += 1
-            parsed_ok = run.parse(stack_dir / terragrunt.STACK_FILE).data is not None
-            err = None if parsed_ok else run.parse(stack_dir / terragrunt.STACK_FILE).error
-            conn.execute(
-                "DELETE FROM diagnostics WHERE module_path = ? AND file LIKE '%.hcl'", (sid,)
-            )
-            store.replace_file(
-                conn,
-                FileRecord(hcl_rel, run.digest(f"f:{hcl_rel}"), parsed_ok, err),
-                [build.node],
-                [],
-                [],
-                module_path="",
-            )
-            for fname, ok in build.read_files.items():
-                if fname != hcl_rel:
-                    store.upsert_file(conn, FileRecord(fname, run.digest(f"f:{fname}"), ok, None))
-            gen_nodes, gen_diags = terragrunt.parse_generated(run, build, sid)
-            gen_files = []
-            for fname, nodes in gen_nodes:
-                store.upsert_file(conn, FileRecord(fname, run.digest(f"f:{fname}"), True, None))
-                store.replace_file(
-                    conn, FileRecord(fname, run.digest(f"f:{fname}"), True, None), nodes, [], [], module_path=sid
-                )
-                gen_files.append(fname)
-            conn.executemany(
-                "INSERT INTO diagnostics(file, line, code, message, module_path) VALUES(?, ?, ?, ?, ?)",
-                [(d.file, d.line, d.code, d.message, sid) for d in [*build.diags, *gen_diags]],
-            )
-            conn.commit()
-            seen.update(build.read_files)
-            module_dir = build.module_dir
-            ov = frozenset(build.overrides)
-            overlay = bool(build.node.attrs[terragrunt.STACK_KEY].get("overlay"))
-            if build.allowed_dir is not None:
-                allowed.append(build.allowed_dir)
+        unchanged = isinstance(meta, dict) and run.reads_valid(meta.get("reads") or [], str(meta.get("options", "")))
+        build = terragrunt.build_stack_safe(run, stack_dir)
+        if not unchanged:
+            changed += 1
+        parsed_ok = run.parse(stack_dir / terragrunt.STACK_FILE).data is not None
+        err = None if parsed_ok else run.parse(stack_dir / terragrunt.STACK_FILE).error
+        col.add_file(FileRecord(hcl_rel, run.digest(f"f:{hcl_rel}"), parsed_ok, err), [build.node], [], "")
+        for fname, ok in build.read_files.items():
+            if fname != hcl_rel:
+                col.track_file(FileRecord(fname, run.digest(f"f:{fname}"), ok, None))
+        gen_nodes, gen_diags = terragrunt.parse_generated(run, build, sid)
+        for fname, nodes in gen_nodes:
+            col.add_file(FileRecord(fname, run.digest(f"f:{fname}"), True, None), nodes, [], sid)
+        col.add_diagnostics([*build.diags, *gen_diags], sid)
+        seen.update(build.read_files)
+        ov = frozenset(build.overrides)
+        overlay = bool(build.node.attrs[terragrunt.STACK_KEY].get("overlay"))
+        if build.allowed_dir is not None:
+            allowed.append(build.allowed_dir)
         seen.add(hcl_rel)
-        reached.add((hcl_rel, ""))
-        for fname in gen_files:
-            reached.add((fname, sid))
-        if module_dir is not None:
-            resolved = module_dir.resolve()
+        if build.module_dir is not None:
+            resolved = build.module_dir.resolve()
             items.append((resolved, sid, ()))
             if ov:
                 overrides[sid] = (resolved, ov)
         if overlay:
             items.append((stack_dir.resolve(), sid, ()))
-    return items, parsed, overrides, allowed
+    return items, changed, overrides, allowed
 
 
 def _discover_and_parse(
-    conn: sqlite3.Connection,
+    col: store.Collector,
     root_path: Path,
     registry: dict[str, tuple[Path, str]],
+    ledger: Ledger,
+    previous_stacks: dict[str, dict[str, Any]],
     run: Any = None,
     stack_dirs: list[Path] | None = None,
-    force: bool = False,
 ) -> tuple[set[str], int, int]:
-    stored_pairs = store.get_file_prefixes(conn)
-    stored_sha = dict(stored_pairs)
-    if force or store.get_meta(conn, "modules_json") != _registry_fingerprint(registry):
-        stored_sha = {}  # module resolution changed: reparse everything
-        force = True
     seen: set[str] = set()
     parsed: set[str] = set()
-    reached: set[tuple[str, str]] = set()
     walked: set[tuple[Path, str]] = set()
     initial: list[tuple[Path, str, tuple[Path, ...]]] = [] if stack_dirs and root_path in stack_dirs else [(root_path, "", ())]
     stack_parsed = 0
     if run is not None and stack_dirs:
-        items, stack_parsed, overrides, extra_allowed = _sync_stacks(conn, run, stack_dirs, force, seen, reached)
+        items, stack_parsed, overrides, extra_allowed = _sync_stacks(col, run, stack_dirs, previous_stacks, seen)
         _OVERRIDES.set(overrides)
         confine.add_extra_roots(extra_allowed)
         initial.extend(items)
@@ -1038,14 +869,7 @@ def _discover_and_parse(
             continue
         walked.add((dir_path, prefix))
         stack = stack + (dir_path,)
-        queue.extend(
-            _scan_dir(
-                conn, root_path, dir_path, prefix, stack, stored_sha, seen, parsed, reached, registry
-            )
-        )
-    unreached = [pair for pair in stored_pairs if pair not in reached]
-    if unreached:
-        store.delete_file_prefixes(conn, unreached)  # module call removed or dir unreachable
+        queue.extend(_scan_dir(col, root_path, dir_path, prefix, stack, ledger, seen, parsed, registry))
     return seen, len(parsed) + stack_parsed, len(seen - parsed) - stack_parsed
 
 
@@ -1053,18 +877,40 @@ def _registry_fingerprint(registry: dict[str, tuple[Path, str]]) -> str:
     return json.dumps({k: [str(v[0]), v[1]] for k, v in sorted(registry.items())})
 
 
-def _reset_if_outdated(conn: sqlite3.Connection) -> None:
-    current = store.get_meta(conn, "schema_version")
-    if current is None or current == str(store.SCHEMA_VERSION):
-        return
-    conn.execute("DELETE FROM files")
-    conn.execute("DELETE FROM nodes")
-    conn.execute("DELETE FROM edges")
-    conn.execute("DROP TABLE IF EXISTS diagnostics")  # column set changed between versions
-    conn.execute("DROP TABLE IF EXISTS file_prefixes")
-    conn.execute("DELETE FROM plan_data")
-    conn.commit()
-    store.ensure_schema(conn)
+def _previous_snapshot(db_path: Path, registry: dict[str, tuple[Path, str]]) -> tuple[Ledger, dict[str, dict[str, Any]], dict[str, str]]:
+    """What the last sync recorded about file digests and stack evaluations (statistics only: a sync
+    always re-evaluates everything). Unreadable or outdated snapshots count as empty."""
+    if not db_path.is_file():
+        return {}, {}, {}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return {}, {}, {}
+    try:
+        version = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        fingerprint = conn.execute("SELECT value FROM meta WHERE key = 'modules_json'").fetchone()
+        if version is None or str(version[0]) != str(store.SCHEMA_VERSION):
+            return {}, {}, {}
+        if fingerprint is None or str(fingerprint[0]) != _registry_fingerprint(registry):
+            return {}, {}, {}  # module resolution changed: everything counts as changed
+        ledger = {(str(r[0]), str(r[1])): str(r[2]) for r in conn.execute("SELECT path, module_path, sha256 FROM file_prefixes")}
+        files = {str(r[0]): str(r[1]) for r in conn.execute("SELECT path, sha256 FROM files")}
+        stacks: dict[str, dict[str, Any]] = {}
+        for node_id, raw in conn.execute(
+            "SELECT id, attrs_json FROM nodes WHERE kind = 'module' AND module_path = '' AND attrs_json LIKE ?",
+            ('%"__stack__"%',),
+        ):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                stacks[str(node_id)] = parsed
+        return ledger, stacks, files
+    except sqlite3.Error:
+        return {}, {}, {}
+    finally:
+        conn.close()
 
 
 def tfvars_files(root_path: Path) -> list[Path]:
@@ -1083,19 +929,13 @@ def tfvars_files(root_path: Path) -> list[Path]:
 
 
 def tfvars_digests(root_path: Path) -> dict[str, str]:
-    """Confined content digest of every root tfvars file (no sync budget: used for staleness)."""
+    """Confined content digest of every root tfvars file, through the shared sync reader."""
     boundary = confine.sync_boundary(root_path)
-    return {
-        path.name: confine.read_confined(path, boundary).digest()
-        for path in tfvars_files(root_path)
-    }
+    return {path.name: confine.read_sync(path, boundary).digest() for path in tfvars_files(root_path)}
 
 
-def sensitive_variable_ids(nodes: list[NodeRecord]) -> set[str]:
-    return {n.id for n in nodes if n.kind == "variable" and n.attrs.get("sensitive") is True}
-
-
-def _root_tfvars(root_path: Path, sensitive_names: frozenset[str] = frozenset()) -> dict[str, Any]:
+def _root_tfvars(root_path: Path) -> dict[str, Any]:
+    """Merged root tfvars exactly as written (in memory only: the closure scrubs them before persistence)."""
     merged: dict[str, Any] = {}
     for path in tfvars_files(root_path):
         read = confine.read_sync(path)
@@ -1110,87 +950,11 @@ def _root_tfvars(root_path: Path, sensitive_names: frozenset[str] = frozenset())
             merged[values.TFVARS_UNREADABLE] = True  # which variables it set is unknown
             continue
         if isinstance(data, dict):
-            merged.update(_clean_dict(data))
+            merged.update(strip_meta(data))
         else:
             _note_diagnostic(path.name, TFVARS_PARSE_ERROR, f"{path.name}: not a map of variable values")
             merged[values.TFVARS_UNREADABLE] = True
-    for name in sensitive_names:
-        if name in merged:
-            merged[name] = redact_keeping_refs(merged[name])  # declared sensitive: never persisted
     return merged
-
-
-def _redact_sensitive_inputs(conn: sqlite3.Connection) -> frozenset[str]:
-    """Replace every value that feeds a sensitive variable with the redaction marker.
-
-    A module-call input bound to a sensitive child variable is redacted, and so is whatever
-    feeds it: a variable it references is marked sensitive too (so its default and tfvars value
-    are redacted), and a `for_each` whose key or value reaches the input is redacted so no
-    instance label carries the secret. Taint is followed to a fixed point up the module tree.
-    Runs before the graph is recomputed so none of it persists in the clear."""
-    rows = conn.execute(
-        "SELECT id, kind, module_path, attrs_json FROM nodes WHERE kind IN ('variable', 'module')"
-    ).fetchall()
-    attrs_by_id: dict[str, dict[str, Any]] = {}
-    kinds: dict[str, str] = {}
-    mod_path: dict[str, str] = {}
-    for node_id, kind, module_path, raw in rows:
-        parsed: Any = json.loads(raw or "{}")
-        attrs_by_id[str(node_id)] = parsed if isinstance(parsed, dict) else {}
-        kinds[str(node_id)] = str(kind)
-        mod_path[str(node_id)] = str(module_path or "")
-    dirty: set[str] = set()
-    sensitive_ids = {i for i, k in kinds.items() if k == "variable" and attrs_by_id[i].get("sensitive") is True}
-    modules = [i for i, k in kinds.items() if k == "module"]
-    changed = True
-    while changed:
-        changed = False
-        for mid in modules:
-            attrs = attrs_by_id[mid]
-            parent = mod_path[mid]
-            for key in list(attrs):
-                if key in NON_INPUT_ATTRS or key in ("remote", "registry_source"):
-                    continue
-                if f"{mid}.var.{key}" not in sensitive_ids:
-                    continue
-                info = extract_refs_with_meta(attrs[key])
-                targets = [f"var.{r.split('.', 2)[1]}" for r in info.refs if r.startswith("var.") and r.count(".") >= 1]
-                if info.uses_each and "for_each" in attrs and not is_redacted(attrs["for_each"]):
-                    for r in extract_refs_with_meta(attrs["for_each"]).refs:
-                        if r.startswith("var."):
-                            targets.append(f"var.{r.split('.', 2)[1]}")
-                    attrs["for_each"] = redact_keeping_refs(attrs["for_each"])
-                    dirty.add(mid)
-                if not is_redacted(attrs[key]):
-                    attrs[key] = redact_keeping_refs(attrs[key])
-                    dirty.add(mid)
-                for target in targets:
-                    vid = f"{parent}.{target}" if parent else target
-                    if kinds.get(vid) == "variable" and vid not in sensitive_ids:
-                        sensitive_ids.add(vid)
-                        attrs_by_id[vid]["sensitive"] = True
-                        attrs_by_id[vid]["sensitive_inferred"] = True
-                        dirty.add(vid)
-                        changed = True
-    for vid in sensitive_ids:
-        attrs = attrs_by_id[vid]
-        if "default" in attrs and not is_redacted(attrs["default"]):
-            attrs["default"] = redact_keeping_refs(attrs["default"])
-            dirty.add(vid)
-    for node_id in dirty:
-        conn.execute("UPDATE nodes SET attrs_json = ? WHERE id = ?", (json.dumps(attrs_by_id[node_id]), node_id))
-    conn.commit()
-    return frozenset(
-        n.split(".", 1)[1] for n in sensitive_ids if n.startswith("var.")
-    )
-
-
-def _sensitive_fingerprint(conn: sqlite3.Connection) -> str:
-    rows = conn.execute(
-        "SELECT id, attrs_json FROM nodes WHERE kind = 'variable'"
-    ).fetchall()
-    ids = sorted(str(r[0]) for r in rows if json.loads(r[1] or "{}").get("sensitive") is True)
-    return json.dumps(ids)
 
 
 def _record_confinement(conn: sqlite3.Connection, ctx: confine.SyncContext) -> None:
@@ -1204,16 +968,43 @@ def _record_confinement(conn: sqlite3.Connection, ctx: confine.SyncContext) -> N
     store.set_meta(conn, "incomplete", json.dumps(sorted({code for code, _ in ctx.rejections.values()})))
 
 
-def _drop_orphan_stack_diags(conn: sqlite3.Connection, run: Any, stack_dirs: list[Path], root_path: Path) -> None:
-    from infragraph_slicer import terragrunt
+def _link_scripts(conn: sqlite3.Connection) -> None:
+    """aws-cli call nodes (scripts) -> the Terraform resources they name. Reads the persisted,
+    already-scrubbed Terraform nodes."""
+    rows = store.load_nodes(conn)
+    nodes: list[NodeRecord] = []
+    for row in rows:
+        parsed: Any = json.loads(row["attrs_json"] or "{}")
+        nodes.append(
+            NodeRecord(
+                str(row["id"]), str(row["kind"]), str(row["type"]), str(row["name"]), str(row["module_path"]),
+                str(row["file"]), int(row["start_line"]), int(row["end_line"]), parsed if isinstance(parsed, dict) else {},
+            )
+        )
+    edges: list[EdgeRecord] = []
+    diags: list[DiagnosticRecord] = []
+    for node in nodes:
+        if node.kind == "cli_call":
+            e, d = cli_extractor.resolve_cli_edges(node, nodes)
+            edges.extend(e)
+            diags.extend(d)
+    conn.executemany(
+        "INSERT INTO edges(src, dst, kind, attr, file, line) VALUES(?, ?, ?, ?, ?, ?)",
+        [(e.src, e.dst, e.kind, e.attr, e.file, e.line) for e in edges],
+    )
+    conn.executemany(
+        "INSERT INTO diagnostics(file, line, code, message) VALUES(?, ?, ?, ?)",
+        [(d.file, d.line, d.code, d.message) for d in diags],
+    )
+    conn.commit()
 
-    live = {run.stack_id(terragrunt.rel_posix(d, root_path)) for d in stack_dirs} if run is not None else set()
-    rows = conn.execute(
-        "SELECT DISTINCT module_path FROM diagnostics WHERE file LIKE '%.hcl' AND module_path LIKE 'module.stack_%'"
-    ).fetchall()
-    for (mp,) in rows:
-        if mp not in live:
-            conn.execute("DELETE FROM diagnostics WHERE module_path = ? AND file LIKE '%.hcl'", (mp,))
+
+def _cleanup_sidecars(path: Path) -> None:
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        try:
+            Path(str(path) + suffix).unlink()
+        except FileNotFoundError:
+            pass
 
 
 def sync_root(
@@ -1224,19 +1015,23 @@ def sync_root(
     module_sources: list[str] | tuple[str, ...] | None = None,
     tg_env: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, int]:
-    """Index a Terraform root (and Terragrunt stacks) into SQLite, incrementally.
+    """Index a Terraform root (and Terragrunt stacks) into SQLite.
 
-    `module_sources` are PREFIX=LOCAL_DIR pairs mapping remote module sources to local
-    checkouts (those directories become readable); `tg_env` are NAME=VALUE pairs answering
-    Terragrunt's get_env()."""
+    Compute then persist: every file, module instance and Terragrunt stack is parsed and evaluated in
+    memory, the sensitivity closure runs over the whole graph, and only then is anything written, into
+    a fresh database that replaces the old one atomically. `module_sources` are PREFIX=LOCAL_DIR pairs
+    mapping remote module sources to local checkouts (those directories become readable); `tg_env`
+    are NAME=VALUE pairs answering Terragrunt's get_env(). `plan_path` / `state_path` are plan and
+    state JSON files the caller explicitly authorized."""
     from infragraph_slicer import terragrunt
 
     root_path = Path(root).resolve()
+    final_path = Path(db_path)
+    work_path = final_path.with_name(final_path.name + ".sync-tmp")
     options = terragrunt.TgOptions(
         terragrunt.parse_module_sources(list(module_sources or ())),
         terragrunt.parse_tg_env(list(tg_env or ())),
     )
-    conn = store.connect(db_path)
     ctx = confine.SyncContext(
         boundary=confine.sync_boundary(root_path),
         extra_roots=[d for _p, d in options.module_sources],
@@ -1247,83 +1042,80 @@ def sync_root(
         (_RUN_CACHE, _RUN_CACHE.set({"parse": {}})),
         (_OVERRIDES, _OVERRIDES.set({})),
     ]
+    _cleanup_sidecars(work_path)
     try:
-        _reset_if_outdated(conn)
         registry = load_registry_modules(root_path)
+        ledger, previous_stacks, previous_files = _previous_snapshot(final_path, registry)
         stack_dirs, stack_files = terragrunt.discover_stack_dirs(root_path)
         run = terragrunt.TgRun(root_path, options) if stack_dirs or stack_files else None
         if run is not None:
             run.register_stacks(stack_dirs)
-        seen, parsed, skipped = _discover_and_parse(conn, root_path, registry, run, stack_dirs)
-        fingerprint = _sensitive_fingerprint(conn)
-        previous = store.get_meta(conn, "sensitive_vars")
-        if previous is not None and previous != fingerprint:
-            # a variable gained or lost `sensitive = true`: module-call inputs stored earlier
-            # may be redacted (or not) under the old declaration, so rebuild from source
-            ctx.rejections.clear()
-            ctx.notes.clear()
-            ctx.budget = confine.SyncBudget()
-            ctx.reads.clear()
-            ctx.declared_dirs.clear()
-            _RUN_CACHE.set({"parse": {}})
-            if run is not None:
-                run = terragrunt.TgRun(root_path, options)
-                run.register_stacks(stack_dirs)
-            seen, parsed, skipped = _discover_and_parse(conn, root_path, registry, run, stack_dirs, force=True)
-        _drop_orphan_stack_diags(conn, run, stack_dirs, root_path)
-        for unsupported in stack_files:
-            rel = terragrunt.rel_posix(unsupported, root_path)
-            conn.execute("DELETE FROM diagnostics WHERE file = ? AND code = 'TG_UNSUPPORTED'", (rel,))
-            conn.execute(
-                "INSERT INTO diagnostics(file, line, code, message, module_path) VALUES(?, 1, 'TG_UNSUPPORTED', ?, '')",
-                (rel, "terragrunt.stack.hcl (Terragrunt stacks feature) is not supported; its units are not expanded"),
+        col = store.Collector()
+        # phase 1: parse and evaluate everything in memory
+        seen, parsed, skipped = _discover_and_parse(col, root_path, registry, ledger, previous_stacks, run, stack_dirs)
+        raw_nodes = sorted(col.nodes.values(), key=lambda n: n.id)
+        tfvars_raw = _root_tfvars(root_path)
+        edges, derived = resolve_graph(raw_nodes, root_path)  # references become edges before values are scrubbed
+        # phase 2: the sensitivity closure over the whole graph
+        closure = sensitivity.compute(raw_nodes, tfvars_raw)
+        del raw_nodes, tfvars_raw
+        # phase 3: persist only what survived
+        _cleanup_sidecars(work_path)
+        conn = store.connect(work_path)
+        try:
+            col.add_diagnostics(
+                [
+                    DiagnosticRecord(
+                        terragrunt.rel_posix(unsupported, root_path),
+                        1,
+                        "TG_UNSUPPORTED",
+                        "terragrunt.stack.hcl (Terragrunt stacks feature) is not supported; its units are not expanded",
+                    )
+                    for unsupported in stack_files
+                ]
             )
-        conn.commit()
-        script_seen, script_parsed, script_skipped = cli_extractor.sync_scripts(
-            conn, root_path, store.get_files(conn)
-        )
-        seen |= script_seen
-        parsed += script_parsed
-        skipped += script_skipped
-        stored = store.get_files(conn)
-        stale = [rel for rel in stored if rel not in seen]
-        if stale:
-            store.delete_stale_files(conn, stale)
-        sensitive_names = _redact_sensitive_inputs(conn)
-        _recompute_graph(conn, root_path)
-        plan_ingest.reset_ingest(conn)
-        if plan_path is not None:
-            plan_ingest.ingest_plan(conn, plan_path)
-        if state_path is not None:
-            plan_ingest.ingest_state(conn, state_path)
-        store.set_meta(conn, "schema_version", str(store.SCHEMA_VERSION))
-        store.set_meta(conn, "root", str(root_path))
-        store.set_meta(conn, "modules_json", _registry_fingerprint(registry))
-        store.set_meta(conn, "sensitive_vars", _sensitive_fingerprint(conn))
-        store.set_meta(conn, "tg_options", options.fingerprint())
-        store.set_meta(
-            conn,
-            "root_tfvars",
-            json.dumps(_root_tfvars(root_path, sensitive_names), sort_keys=True),
-        )
-        store.set_meta(conn, "tfvars_digests", json.dumps(tfvars_digests(root_path), sort_keys=True))
-        _record_confinement(conn, ctx)
-        store.set_meta(
-            conn, "synced_at", datetime.now(timezone.utc).isoformat(timespec="seconds")
-        )
-        store.set_meta(conn, "tool_version", __version__)
-        conn.commit()
-        return {
-            "files_total": len(seen),
-            "files_parsed": parsed,
-            "files_skipped_unchanged": skipped,
-            "nodes": store.count_nodes(conn),
-            "edges": store.count_edges(conn),
-            "diagnostics": store.count_diagnostics(conn),
-            "stacks": len(stack_dirs),
-        }
+            store.write_snapshot(conn, col, closure.nodes, edges, derived)
+            script_seen, _script_parsed, _script_skipped = cli_extractor.sync_scripts(conn, root_path, {})
+            current_files = store.get_files(conn)
+            for rel in script_seen:
+                if previous_files.get(rel) == current_files.get(rel):
+                    skipped += 1
+                else:
+                    parsed += 1
+            seen |= script_seen
+            _link_scripts(conn)
+            if plan_path is not None:
+                plan_ingest.ingest_plan(conn, plan_path, closure)
+            if state_path is not None:
+                plan_ingest.ingest_state(conn, state_path, closure)
+            store.set_meta(conn, "schema_version", str(store.SCHEMA_VERSION))
+            store.set_meta(conn, "root", str(root_path))
+            store.set_meta(conn, "modules_json", _registry_fingerprint(registry))
+            store.set_meta(conn, "tg_options", options.fingerprint())
+            store.set_meta(conn, "root_tfvars", json.dumps(closure.tfvars, sort_keys=True))
+            store.set_meta(conn, "tfvars_digests", json.dumps(tfvars_digests(root_path), sort_keys=True))
+            _record_confinement(conn, ctx)
+            store.set_meta(conn, "synced_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            store.set_meta(conn, "tool_version", __version__)
+            conn.commit()
+            summary = {
+                "files_total": len(seen),
+                "files_parsed": parsed,
+                "files_skipped_unchanged": skipped,
+                "nodes": store.count_nodes(conn),
+                "edges": store.count_edges(conn),
+                "diagnostics": store.count_diagnostics(conn),
+                "stacks": len(stack_dirs),
+            }
+        finally:
+            conn.close()
+        os.replace(work_path, final_path)
+        _cleanup_sidecars(work_path)
+        return summary
+    except BaseException:
+        _cleanup_sidecars(work_path)
+        raise
     finally:
         for var, token in reversed(tokens):
             var.reset(token)
         confine.reset_context(ctx_token)
-        conn.close()

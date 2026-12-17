@@ -3,7 +3,7 @@ import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from infragraph_slicer import store
+from infragraph_slicer import slicer as slicer_mod, store
 from infragraph_slicer.cli import main
 from infragraph_slicer.slicer import (
     AnchorError,
@@ -21,6 +21,15 @@ def _sync_fixture(fixture: str, tmp_path: Path, db_name: str = "graph.db") -> Pa
     return db
 
 
+def target_cost_of(db: Path, node_id: str) -> int:
+    conn = store.connect(db)
+    try:
+        node = slicer_mod._node_map(conn)[node_id]
+        return slicer_mod.node_cost(node)
+    finally:
+        conn.close()
+
+
 def _copy_fixture(fixture: str, tmp_path: Path) -> Path:
     dest = tmp_path / fixture
     shutil.copytree(FIXTURES / fixture, dest)
@@ -36,16 +45,19 @@ def test_slice_db_instance_includes_sg_and_subnet_group(tmp_path, capsys):
     target = root.find("target")
     assert target is not None
     assert target.get("id") == "aws_db_instance.main"
-    target_source = target.findtext("source") or ""
-    assert "publicly_accessible" in target_source
+    # a slice cites file:lines and graph edges; it never carries source text
+    assert target.find("source") is None
+    assert target.get("file") == "main.tf" and "-" in (target.get("lines") or "")
+    assert "publicly_accessible" not in out
     uses = {node.get("id"): node for node in target.findall("./uses/node")}
     assert "aws_security_group.db" in uses
     assert "aws_db_subnet_group.main" in uses
-    sg_source = uses["aws_security_group.db"].findtext("source") or ""
-    assert "0.0.0.0/0" in sg_source
+    assert uses["aws_security_group.db"].find("source") is None
+    assert uses["aws_security_group.db"].get("edge_line")
+    assert "0.0.0.0/0" not in out
 
 
-def test_redaction_hides_literal_password_in_all_formats(tmp_path, capsys):
+def test_slice_never_carries_source_in_any_format(tmp_path, capsys):
     root = _copy_fixture("open_sg_rds", tmp_path)
     main_tf = root / "main.tf"
     main_tf.write_text(
@@ -73,7 +85,8 @@ def test_redaction_hides_literal_password_in_all_formats(tmp_path, capsys):
         out = capsys.readouterr().out
         assert "hunter2-secret" not in out
         assert "example-not-a-real-password" not in out
-        assert "<redacted>" in out
+        assert "password" not in out.lower().replace("db_password", "")  # no attribute text at all
+        assert "<source" not in out and "```" not in out
 
 
 def test_sensitive_variable_default_is_redacted(tmp_path, capsys):
@@ -92,7 +105,7 @@ def test_sensitive_variable_default_is_redacted(tmp_path, capsys):
     assert main(["slice", "--db", str(db), "var.db_password"]) == 0
     out = capsys.readouterr().out
     assert "top-secret-value" not in out
-    assert "<redacted>" in out
+    assert "<source" not in out
 
 
 def test_file_line_anchor_resolves_to_resource(tmp_path, capsys):
@@ -156,8 +169,8 @@ def test_budget_drops_neighbors_but_keeps_target(tmp_path, capsys):
         == 0
     )
     full = json.loads(capsys.readouterr().out)
-    target_source = full["targets"][0]["source"]
-    target_cost = (len(target_source) + 3) // 4
+    assert "source" not in full["targets"][0]
+    target_cost = target_cost_of(db, "aws_db_instance.main")
     assert (
         main(
             [
@@ -186,8 +199,7 @@ def test_budget_too_small_for_target_exits_2(tmp_path, capsys):
     capsys.readouterr()
     conn = store.connect(db)
     try:
-        result = build_slice(conn, FIXTURES / "open_sg_rds", ["aws_db_instance.main"])
-        target_cost = (len(result.targets[0].node.source) + 3) // 4
+        target_cost = target_cost_of(db, "aws_db_instance.main")
     finally:
         conn.close()
     assert (

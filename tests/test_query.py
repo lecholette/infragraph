@@ -184,7 +184,7 @@ def test_show_instances_and_unresolved(inv_db: Path) -> None:
     assert inst["attributes"][0]["value"] == "required" and y["attributes"][0]["value"] == "optional"
     assert inst["module_chain"][0]["id"] == "module.net"
     tok = legacy["attributes"][0]
-    assert tok["path"] == "metadata_options.http_tokens" and tok["unresolved"] and tok["raw"] == "var.tokens"
+    assert tok["path"] == "metadata_options.http_tokens" and tok["unresolved"] and tok["refs"] == ["var.tokens"] and "raw" not in tok
     assert exc.value.suggestions == ["aws_instance.web[0]", "aws_instance.web[1]"]
 
 

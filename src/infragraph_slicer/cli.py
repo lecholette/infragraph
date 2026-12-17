@@ -120,7 +120,8 @@ Examples:
 
 SHOW_EPILOG = """\
 Prints kind/type, file:line, module call chain, instance addresses, resolved
-attributes (UNRESOLVED ones carry the reason and raw expression), and direct
+attributes (UNRESOLVED ones carry the reason and the references involved, never the
+expression text), and direct
 references in and out with the attribute that carries each. ADDRESS may be a
 base id or an instance address such as aws_x.y["k"]."""
 

@@ -6,11 +6,11 @@ import hashlib
 import json
 import os
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SCRIPT_SUFFIXES = frozenset({".sh", ".bash", ".mk", ".yml", ".yaml"})
 
 
@@ -134,10 +134,6 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def sha256_file(path: Path) -> str:
-    return sha256_bytes(path.read_bytes())
-
-
 def connect(db_path: str | Path) -> sqlite3.Connection:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -170,6 +166,74 @@ def get_files(conn: sqlite3.Connection) -> dict[str, str]:
     """Return stored file path -> sha256."""
     rows = conn.execute("SELECT path, sha256 FROM files").fetchall()
     return {str(r["path"]): str(r["sha256"]) for r in rows}
+
+
+@dataclass
+class Collector:
+    """Everything one sync parsed, held in memory until the sensitivity closure has run.
+
+    Nothing here is written to disk: `write_snapshot` persists the scrubbed result in one pass."""
+
+    files: dict[str, FileRecord] = field(default_factory=dict)
+    prefixes: dict[tuple[str, str], str] = field(default_factory=dict)
+    nodes: dict[str, NodeRecord] = field(default_factory=dict)
+    diagnostics: list[tuple[str, int, str, str, str]] = field(default_factory=list)  # file, line, code, message, module_path
+
+    def add_file(
+        self,
+        record: FileRecord,
+        nodes: Sequence[NodeRecord],
+        diagnostics: Sequence[DiagnosticRecord],
+        module_path: str,
+    ) -> None:
+        self.prefixes[(record.path, module_path)] = record.sha256
+        self.files[record.path] = record
+        for node in nodes:
+            self.nodes[node.id] = node
+        self.diagnostics.extend((d.file, d.line, d.code, d.message, module_path) for d in diagnostics)
+
+    def track_file(self, record: FileRecord) -> None:
+        """A file that yields no nodes of its own (a Terragrunt include or read config)."""
+        self.files[record.path] = record
+
+    def add_diagnostics(self, diagnostics: Sequence[DiagnosticRecord], module_path: str = "") -> None:
+        self.diagnostics.extend((d.file, d.line, d.code, d.message, module_path) for d in diagnostics)
+
+
+def write_snapshot(
+    conn: sqlite3.Connection,
+    collector: Collector,
+    nodes: Sequence[NodeRecord],
+    edges: Sequence[EdgeRecord],
+    diagnostics: Sequence[DiagnosticRecord],
+) -> None:
+    """Persist a finished sync into an empty database. `nodes` are already scrubbed."""
+    conn.executemany(
+        "INSERT INTO files(path, sha256, parsed_ok, error) VALUES(?, ?, ?, ?)",
+        [(r.path, r.sha256, 1 if r.parsed_ok else 0, r.error) for r in collector.files.values()],
+    )
+    conn.executemany(
+        "INSERT INTO file_prefixes(path, module_path, sha256) VALUES(?, ?, ?)",
+        [(path, prefix, sha) for (path, prefix), sha in collector.prefixes.items()],
+    )
+    conn.executemany(
+        "INSERT OR REPLACE INTO nodes(id, kind, type, name, module_path, file, "
+        "start_line, end_line, attrs_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (n.id, n.kind, n.type, n.name, n.module_path, n.file, n.start_line, n.end_line,
+             json.dumps(n.attrs, sort_keys=True, default=str))
+            for n in nodes
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO edges(src, dst, kind, attr, file, line) VALUES(?, ?, ?, ?, ?, ?)",
+        [(e.src, e.dst, e.kind, e.attr, e.file, e.line) for e in edges],
+    )
+    conn.executemany(
+        "INSERT INTO diagnostics(file, line, code, message, module_path) VALUES(?, ?, ?, ?, ?)",
+        [*collector.diagnostics, *[(d.file, d.line, d.code, d.message, "") for d in diagnostics]],
+    )
+    conn.commit()
 
 
 def replace_file(
@@ -347,6 +411,8 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
             before = {}
         now = tf_extractor.tfvars_digests(root_path)
         for name in sorted(set(before) | set(now)):
+            if before.get(name) == budget_marker:
+                continue  # the sync budget was spent before this file; it was never read
             if before.get(name) != now.get(name):
                 changed.add(name)
     from infragraph_slicer import terragrunt

@@ -717,13 +717,6 @@ def _fmt_value(value: Any) -> str:
     return text if len(text) <= 120 else text[:117] + "..."
 
 
-def _strip_expr(raw: Any) -> str:
-    if isinstance(raw, str):
-        m = re.fullmatch(r"\$\{(.*)\}", raw, re.DOTALL)
-        return m.group(1) if m else raw
-    return json.dumps(raw, default=str, separators=(",", ":"))[:80]
-
-
 def _flatten(graph: _Graph, e: Entity, raw: Any, prefix: str, out: list[tuple[str, Any, values.Resolution]]) -> None:
     if isinstance(raw, dict) and raw:
         for key, item in raw.items():
@@ -748,7 +741,7 @@ def _attr_line(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolu
     if res.unresolved:
         by = _computed_by(graph, e, raw) if res.reason == "unknown value" else ""
         reason = f"known after apply, from {by}" if by else res.reason
-        return {"path": path, "unresolved": reason, "raw": _strip_expr(raw)}
+        return {"path": path, "unresolved": reason, "refs": extract_refs(raw)}
     if len(res.values) == 1:
         return {"path": path, "value": res.values[0]}
     return {"path": path, "possible_values": list(res.values)}
@@ -843,7 +836,8 @@ def show(conn: sqlite3.Connection, address: str) -> dict[str, Any]:
 def _fmt_attr(a: dict[str, Any]) -> str:
     path = safe_inline(a["path"])
     if "unresolved" in a:
-        return f"{path} = UNRESOLVED ({safe_inline(a['unresolved'])}): {safe_inline(_strip_expr(a['raw']))}"
+        refs = a.get("refs") or []
+        return f"{path} = UNRESOLVED ({safe_inline(a['unresolved'])})" + (f" via {', '.join(safe_inline(r) for r in refs)}" if refs else "")
     if "possible_values" in a:
         vals = " | ".join(safe_inline(_fmt_value(v)) for v in a["possible_values"])
         return f"{path} = one of: {vals}"
