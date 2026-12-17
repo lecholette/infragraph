@@ -363,39 +363,6 @@ def _single_reference_text(raw: Any) -> str:
     return "" if "${" in text or "{" in text or "}" in text else text
 
 
-MAX_STATIC_INSTANCES = 512
-
-
-def _has_static_repeat(node: NodeRecord) -> bool:
-    return "dynamic" in node.attrs or (
-        "for_each" in node.attrs or "count" in node.attrs
-    )
-
-
-def _count_envs(value: Any) -> list[tuple[str, dict[str, Any]]]:
-    if not isinstance(value, int) or isinstance(value, bool):
-        return []
-    return [
-        (str(index), {"count": {"index": index}})
-        for index in range(min(max(value, 0), MAX_STATIC_INSTANCES))
-    ]
-
-
-def _for_each_items(value: Any) -> list[tuple[Any, Any]]:
-    if isinstance(value, dict):
-        return list(value.items())
-    if isinstance(value, list):
-        return [(item, item) for item in value]
-    return []
-
-
-def _for_each_envs(value: Any) -> list[tuple[str, dict[str, Any]]]:
-    return [
-        (str(key), {"each": {"key": key, "value": item}})
-        for key, item in _for_each_items(value)
-    ]
-
-
 def _iterator_name(raw: Any, default: str) -> str:
     if not isinstance(raw, str) or not raw.strip():
         return default
@@ -509,7 +476,7 @@ class _Graph:
         variants = self._instance_nodes.get(node.id)
         if variants:
             return variants
-        if node.kind == "resource" and _has_static_repeat(node):
+        if node.kind == "resource" and values.has_static_repeat(node):
             return self._static_variants(node)
         return [("", node)]
 
@@ -517,51 +484,13 @@ class _Graph:
         cached = self._static_instances.get(node.id)
         if cached is not None:
             return cached
-        envs = self._static_envs(node)
+        expansion = values.expand_instances(node, self.resolver)
         variants = [
-            (label, self._variant_node(node, env, possible))
-            for label, env, possible in envs
+            (label, self._variant_node(node, env, expansion.possible))
+            for label, env in expansion.envs
         ]
         self._static_instances[node.id] = variants
         return variants
-
-    def _static_envs(
-        self, node: NodeRecord
-    ) -> list[tuple[str, dict[str, Any], str]]:
-        if "for_each" in node.attrs:
-            return self._static_expansion(
-                node, node.attrs.get("for_each"), "for_each"
-            )
-        if "count" in node.attrs:
-            return self._static_expansion(
-                node, node.attrs.get("count"), "count"
-            )
-        return [("", {}, "")]
-
-    def _static_expansion(
-        self, node: NodeRecord, raw: Any, kind: str
-    ) -> list[tuple[str, dict[str, Any], str]]:
-        result = self.resolve_value(node, raw)
-        if result.unresolved:
-            return [
-                ("", self._unknown_iter_env(kind, result.reason), "value unresolved")
-            ]
-        possible = "multiple candidates" if len(result.values) > 1 else ""
-        out: list[tuple[str, dict[str, Any], str]] = []
-        for candidate in result.values:
-            envs = (
-                _for_each_envs(candidate)
-                if kind == "for_each"
-                else _count_envs(candidate)
-            )
-            out.extend((label, env, possible) for label, env in envs)
-        return out
-
-    def _unknown_iter_env(self, kind: str, reason: str) -> dict[str, Any]:
-        marker = values.failed(reason)
-        if kind == "for_each":
-            return {"each": {"key": marker, "value": marker}}
-        return {"count": {"index": marker}}
 
     def _variant_node(
         self, node: NodeRecord, env: dict[str, Any], possible: str = ""
@@ -613,12 +542,14 @@ class _Graph:
         self, iter_name: str, result: values.Resolution
     ) -> tuple[list[dict[str, Any]], str]:
         if result.unresolved:
-            env = {iter_name: self._unknown_iter_env("for_each", result.reason)["each"]}
+            env = {
+                iter_name: values.unknown_iter_env("for_each", result.reason)["each"]
+            }
             return [env], "value unresolved"
         possible = "multiple candidates" if len(result.values) > 1 else ""
         envs: list[dict[str, Any]] = []
         for candidate in result.values:
-            for key, value in _for_each_items(candidate):
+            for key, value in values.for_each_items(candidate):
                 envs.append(
                     {iter_name: {"key": key, "value": value}}
                 )

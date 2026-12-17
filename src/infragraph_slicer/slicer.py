@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from infragraph_slicer import iam, store
+from infragraph_slicer import iam, store, values
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.safe_text import (
     fenced_source,
@@ -132,6 +132,7 @@ class SliceNode:
     end_line: int
     source: str
     role: str = "target"
+    instances: list[str] | str | None = None
 
 
 @dataclass
@@ -146,6 +147,7 @@ class SliceRef:
     node_end: int
     source: str | None
     included: bool
+    instances: list[str] | str | None = None
 
 
 @dataclass
@@ -402,6 +404,9 @@ class _SliceBuilder:
         self.dropped: list[str] = []
         self.dropped_set: set[str] = set()
         self.seen_refs: set[tuple[int, str, bool, str, str, int]] = set()
+        self._records: dict[str, store.NodeRecord] | None = None
+        self._resolver: values.ValueResolver | None = None
+        self._instances: dict[str, list[str] | str | None] = {}
         edges = [_Edge.from_row(row) for row in store.load_edges(conn)]
         self.out_adj, self.in_adj = _build_adjacency(edges)
 
@@ -510,6 +515,31 @@ class _SliceBuilder:
             for parent_id, target_idx in current:
                 next_level.extend(self._expand_parent(parent_id, target_idx))
             current = next_level
+
+    def _instance_labels(self, node_id: str) -> list[str] | str | None:
+        if node_id in self._instances:
+            return self._instances[node_id]
+        node = self.node_map[node_id]
+        if "for_each" not in node.attrs and "count" not in node.attrs:
+            result: list[str] | str | None = None
+        else:
+            records, resolver = self._records, self._resolver
+            if records is None or resolver is None:
+                records = {
+                    nid: _record_from_node(item)
+                    for nid, item in self.node_map.items()
+                }
+                resolver = values.ValueResolver(records)
+                self._records, self._resolver = records, resolver
+            result = values.instance_labels(records[node_id], resolver)
+        self._instances[node_id] = result
+        return result
+
+    def attach_instances(self) -> None:
+        for target in self.targets:
+            target.node.instances = self._instance_labels(target.node.id)
+            for ref in target.uses + target.used_by:
+                ref.instances = self._instance_labels(ref.id)
 
     def frontier(self) -> set[str]:
         result: set[str] = set()
@@ -703,6 +733,7 @@ def build_slice(
     builder = _SliceBuilder(conn, Path(root), resolved, max_tokens)
     builder.init_targets()
     builder.expand(depth)
+    builder.attach_instances()
     coverage = _build_coverage(conn, builder)
     return SliceResult(
         anchors=list(anchors),
@@ -727,12 +758,14 @@ def _ref_payload(ref: SliceRef) -> dict[str, Any]:
     }
     if ref.source is not None:
         payload["source"] = ref.source
+    if ref.instances is not None:
+        payload["instances"] = ref.instances
     return payload
 
 
 def _target_payload(target: TargetSlice) -> dict[str, Any]:
     node = target.node
-    return {
+    payload: dict[str, Any] = {
         "id": node.id,
         "kind": node.kind,
         "type": node.type,
@@ -744,6 +777,9 @@ def _target_payload(target: TargetSlice) -> dict[str, Any]:
         "uses": [_ref_payload(ref) for ref in target.uses],
         "used_by": [_ref_payload(ref) for ref in target.used_by],
     }
+    if node.instances is not None:
+        payload["instances"] = node.instances
+    return payload
 
 
 def slice_payload(result: SliceResult) -> dict[str, Any]:
@@ -780,6 +816,13 @@ def _cdata(text: str) -> str:
     return "<![CDATA[" + safe + "]]>"
 
 
+def _xml_instances_attr(instances: list[str] | str | None) -> str:
+    if instances is None:
+        return ""
+    text = values.instance_text(instances)
+    return f' instances="{_xml_attr(text)}"'
+
+
 def _xml_ref_lines(ref: SliceRef, indent: str) -> list[str]:
     attrs = (
         f'id="{_xml_attr(ref.id)}" file="{_xml_attr(ref.node_file)}" '
@@ -788,6 +831,7 @@ def _xml_ref_lines(ref: SliceRef, indent: str) -> list[str]:
         f'edge_file="{_xml_attr(ref.file)}" edge_line="{ref.line}" '
         f'attr="{_xml_attr(ref.attr)}" '
         f'included="{"true" if ref.included else "false"}"'
+        f"{_xml_instances_attr(ref.instances)}"
     )
     if ref.source is None:
         return [f"{indent}<node {attrs} />"]
@@ -802,7 +846,8 @@ def _xml_target_lines(target: TargetSlice) -> list[str]:
     node = target.node
     lines = [
         f'  <target id="{_xml_attr(node.id)}" file="{_xml_attr(node.file)}" '
-        f'lines="{node.start_line}-{node.end_line}">',
+        f'lines="{node.start_line}-{node.end_line}"'
+        f"{_xml_instances_attr(node.instances)}>",
         f"    <source>{_cdata(node.source)}</source>",
         "    <uses>",
     ]
@@ -901,6 +946,12 @@ def render_xml(result: SliceResult) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _md_instances_suffix(instances: list[str] | str | None) -> str:
+    if instances is None:
+        return ""
+    return f" instances: {safe_inline(values.instance_text(instances))}"
+
+
 def _md_ref_lines(refs: list[SliceRef], title: str) -> list[str]:
     lines = ["", f"### {title}", ""]
     if not refs:
@@ -911,6 +962,7 @@ def _md_ref_lines(refs: list[SliceRef], title: str) -> list[str]:
             f"({safe_inline(ref.edge_kind)} {safe_inline(ref.attr)}) "
             f"{safe_inline(ref.file)}:{ref.line} "
             f"included={str(ref.included).lower()}"
+            f"{_md_instances_suffix(ref.instances)}"
         )
         if ref.source is not None:
             fence, source = fenced_source(ref.source)
@@ -924,7 +976,8 @@ def _md_target_lines(target: TargetSlice) -> list[str]:
     lines = [
         "",
         f"## Target `{safe_inline(node.id)}` "
-        f"({safe_inline(node.file)}:{node.start_line}-{node.end_line})",
+        f"({safe_inline(node.file)}:{node.start_line}-{node.end_line})"
+        f"{_md_instances_suffix(node.instances)}",
         "",
         f"{fence}hcl",
         source,

@@ -740,6 +740,119 @@ class ValueResolver:
         return self._store_memo(self._output_cache, key, result)
 
 
+MAX_STATIC_INSTANCES = 512
+INSTANCE_LABELS_CAP = 32
+
+
+@dataclass(frozen=True)
+class InstanceExpansion:
+    kind: str = ""
+    labels: tuple[str, ...] = ()
+    envs: tuple[tuple[str, dict[str, Any]], ...] = ()
+    total: int = 0
+    unresolved: bool = False
+    possible: str = ""
+
+
+def _instance_kind(node: NodeRecord) -> str:
+    if "for_each" in node.attrs:
+        return "for_each"
+    return "count" if "count" in node.attrs else ""
+
+
+def has_static_repeat(node: NodeRecord) -> bool:
+    return "dynamic" in node.attrs or bool(_instance_kind(node))
+
+
+def for_each_items(value: Any) -> list[tuple[Any, Any]]:
+    if isinstance(value, dict):
+        return list(value.items())
+    if isinstance(value, list):
+        return [(item, item) for item in value]
+    return []
+
+
+def unknown_iter_env(kind: str, reason: str) -> dict[str, Any]:
+    marker = failed(reason)
+    if kind == "for_each":
+        return {"each": {"key": marker, "value": marker}}
+    return {"count": {"index": marker}}
+
+
+def _static_count_envs(value: Any) -> list[tuple[str, dict[str, Any]]]:
+    if not isinstance(value, int) or isinstance(value, bool):
+        return []
+    return [
+        (str(index), {"count": {"index": index}})
+        for index in range(min(max(value, 0), MAX_STATIC_INSTANCES))
+    ]
+
+
+def _static_for_each_envs(value: Any) -> list[tuple[str, dict[str, Any]]]:
+    return [
+        (str(key), {"each": {"key": key, "value": item}})
+        for key, item in for_each_items(value)
+    ]
+
+
+def expand_instances(
+    node: NodeRecord, resolver: ValueResolver
+) -> InstanceExpansion:
+    kind = _instance_kind(node)
+    if not kind:
+        return InstanceExpansion(envs=(("", {}),))
+    result = resolver.resolve(node, node.attrs.get(kind))
+    if result.unresolved:
+        env = unknown_iter_env(kind, result.reason)
+        return InstanceExpansion(
+            kind=kind, envs=(("", env),), unresolved=True,
+            possible="value unresolved",
+        )
+    envs: list[tuple[str, dict[str, Any]]] = []
+    labels: list[str] = []
+    total = 0
+    for candidate in result.values:
+        if kind == "count":
+            envs.extend(_static_count_envs(candidate))
+            if isinstance(candidate, int) and not isinstance(candidate, bool):
+                size = max(candidate, 0)
+                total += size
+                labels.extend(map(str, range(min(size, MAX_STATIC_INSTANCES))))
+        else:
+            envs.extend(_static_for_each_envs(candidate))
+            items = for_each_items(candidate)
+            total += len(items)
+            labels.extend(str(key) for key, _ in items)
+    return InstanceExpansion(
+        kind=kind, labels=tuple(labels), envs=tuple(envs), total=total,
+        possible="multiple candidates" if len(result.values) > 1 else "",
+    )
+
+
+def instance_labels(
+    node: NodeRecord, resolver: ValueResolver
+) -> list[str] | str | None:
+    if not _instance_kind(node):
+        return None
+    expansion = expand_instances(node, resolver)
+    if expansion.unresolved:
+        return "unknown"
+    labels = (
+        [f"[{label}]" for label in expansion.labels]
+        if expansion.kind == "count"
+        else [f"[{json.dumps(key)}]" for key in sorted(expansion.labels)]
+    )
+    shown = labels[:INSTANCE_LABELS_CAP]
+    remaining = expansion.total - len(shown)
+    if remaining > 0:
+        shown.append(f"+{remaining} more")
+    return shown
+
+
+def instance_text(labels: list[str] | str) -> str:
+    return labels if isinstance(labels, str) else ",".join(labels)
+
+
 def _split_map_entry(entry: str) -> tuple[str, str] | None:
     depth = 0
     in_quote = False

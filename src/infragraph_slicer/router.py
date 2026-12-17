@@ -6,7 +6,8 @@ import re
 import sqlite3
 from typing import Any
 
-from infragraph_slicer import store
+from infragraph_slicer import store, values
+from infragraph_slicer.slicer import _Node
 from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
@@ -176,13 +177,54 @@ def _matched_words(prompt: str, words: tuple[str, ...]) -> list[str]:
     return hits
 
 
-def _anchor_payload(score: float, row: dict[str, Any]) -> dict[str, Any]:
-    return {
+def _anchor_payload(
+    score: float,
+    row: dict[str, Any],
+    instances: list[str] | str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "id": str(row["id"]),
         "score": round(score, 2),
         "file": str(row["file"]),
         "line": int(row["start_line"]),
     }
+    if instances is not None:
+        payload["instances"] = instances
+    return payload
+
+
+def _node_record(row: dict[str, Any]) -> store.NodeRecord:
+    node = _Node.from_row(row)
+    return store.NodeRecord(
+        id=node.id,
+        kind=node.kind,
+        type=node.type,
+        name=node.name,
+        module_path=node.module_path,
+        file=node.file,
+        start_line=node.start_line,
+        end_line=node.end_line,
+        attrs=node.attrs,
+    )
+
+
+def _anchor_instances(
+    rows: list[dict[str, Any]], selected: list[dict[str, Any]]
+) -> list[list[str] | str | None]:
+    selected_records = [_node_record(row) for row in selected]
+    if not any(
+        "for_each" in record.attrs or "count" in record.attrs
+        for record in selected_records
+    ):
+        return [None] * len(selected)
+    records: dict[str, store.NodeRecord] = {}
+    for row in rows:
+        record = _node_record(row)
+        records[record.id] = record
+    resolver = values.ValueResolver(records)
+    return [
+        values.instance_labels(record, resolver) for record in selected_records
+    ]
 
 
 def route(conn: sqlite3.Connection, prompt: str, top_k: int = 5) -> dict[str, Any]:
@@ -190,7 +232,12 @@ def route(conn: sqlite3.Connection, prompt: str, top_k: int = 5) -> dict[str, An
     rows = store.load_nodes(conn)
     prompt_tokens = _tokens(prompt)
     scored = _score_nodes(rows, prompt_tokens)
-    anchors = [_anchor_payload(score, row) for score, row in scored[:top_k]]
+    selected = scored[:top_k]
+    instances = _anchor_instances(rows, [row for _, row in selected])
+    anchors = [
+        _anchor_payload(score, row, instance)
+        for (score, row), instance in zip(selected, instances)
+    ]
     security_hits = _matched_words(prompt, SECURITY_WORDS)
     change_hits = _matched_words(prompt, CHANGE_WORDS)
     recommended, reason = _recommend(anchors, security_hits, change_hits)
@@ -236,9 +283,13 @@ def render_route_markdown(payload: dict[str, Any]) -> str:
     if not anchors:
         lines.append("- none")
     for anchor in anchors:
+        suffix = ""
+        if "instances" in anchor:
+            text = values.instance_text(anchor["instances"])
+            suffix = f" instances: {safe_inline(text)}"
         lines.append(
             f"- {safe_inline(anchor['id'])} (score {anchor['score']}) "
-            f"{safe_inline(anchor['file'])}:{anchor['line']}"
+            f"{safe_inline(anchor['file'])}:{anchor['line']}{suffix}"
         )
     return "\n".join(lines) + "\n"
 
