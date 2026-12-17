@@ -59,6 +59,23 @@ class SyncContext:
     rejections: dict[str, tuple[str, str]] = field(default_factory=dict)  # rel path -> (code, message)
     notes: dict[str, tuple[str, str]] = field(default_factory=dict)  # non-confinement diagnostics
     sensitive_dirs: dict[Path, frozenset[str]] = field(default_factory=dict)
+    extra_roots: list[Path] = field(default_factory=list)  # directories the user named on the command line
+    reads: dict[Path, "ConfinedRead"] = field(default_factory=dict)  # one charge per file per sync
+
+
+def extra_roots() -> tuple[Path, ...]:
+    ctx = _CONTEXT.get()
+    return tuple(ctx.extra_roots) if ctx is not None else ()
+
+
+def add_extra_roots(roots: "list[Path] | tuple[Path, ...]") -> None:
+    ctx = _CONTEXT.get()
+    if ctx is None:
+        return
+    for root in roots:
+        real = Path(os.path.realpath(root))
+        if real not in ctx.extra_roots:
+            ctx.extra_roots.append(real)
 
 
 _CONTEXT: contextvars.ContextVar[SyncContext | None] = contextvars.ContextVar(
@@ -109,10 +126,14 @@ def _inside(path: Path, boundary: Path) -> bool:
 
 
 def read_confined(
-    path: Path, boundary: Path, budget: SyncBudget | None = None
+    path: Path,
+    boundary: Path,
+    budget: SyncBudget | None = None,
+    extra_roots: "tuple[Path, ...] | list[Path]" = (),
 ) -> ConfinedRead:
     real = Path(os.path.realpath(path))
-    if not _inside(real, Path(os.path.realpath(boundary))):
+    real_boundary = Path(os.path.realpath(boundary))
+    if not any(_inside(real, root) for root in (real_boundary, *(Path(os.path.realpath(r)) for r in extra_roots))):
         return ConfinedRead(None, FILE_OUTSIDE_BOUNDARY, f"{path.name}: resolves outside the sync boundary")
     try:
         info = os.stat(real)
@@ -147,12 +168,16 @@ def read_sync(path: Path) -> ConfinedRead:
     ctx = current()
     if ctx is None:
         return read_confined(path, sync_boundary(path.parent))
-    return read_confined(path, ctx.boundary, ctx.budget)
+    key = Path(os.path.realpath(path))
+    hit = ctx.reads.get(key)
+    if hit is None:
+        hit = ctx.reads[key] = read_confined(path, ctx.boundary, ctx.budget, ctx.extra_roots)
+    return hit
 
 
 def read_text_confined(path: Path, boundary: Path | None = None) -> str | None:
     """Text of a confined regular file, or None when refused (no budget; for read-time use)."""
-    result = read_confined(path, boundary or sync_boundary(path.parent))
+    result = read_confined(path, boundary or sync_boundary(path.parent), None, extra_roots())
     if result.data is None:
         return None
     return result.data.decode("utf-8", errors="replace")

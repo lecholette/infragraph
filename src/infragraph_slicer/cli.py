@@ -18,6 +18,7 @@ from infragraph_slicer.exposure import (
 from infragraph_slicer.impact import impact, render_impact
 from infragraph_slicer.mapper import render_map
 from infragraph_slicer import query as query_mod
+from infragraph_slicer import terragrunt
 from infragraph_slicer.router import (
     render_route_json,
     render_route_markdown,
@@ -54,6 +55,26 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--db", required=True)
     sync.add_argument("--plan", default=None)
     sync.add_argument("--state", default=None)
+    sync.add_argument(
+        "--module-source",
+        dest="module_source",
+        action="append",
+        default=[],
+        metavar="PREFIX=LOCAL_DIR",
+        help=(
+            "map remote module sources starting with PREFIX to a local checkout (repeatable), "
+            "e.g. git::ssh://git@github.com/org/modules.git=/path/to/checkout. The directory is "
+            "read; nothing is fetched."
+        ),
+    )
+    sync.add_argument(
+        "--tg-env",
+        dest="tg_env",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="value for Terragrunt get_env(NAME) (repeatable); otherwise get_env is UNRESOLVED",
+    )
     map_parser = subparsers.add_parser("map")
     map_parser.add_argument("--db", required=True)
     map_parser.add_argument("--recommend-workflow", action="store_true")
@@ -78,6 +99,8 @@ Filters AND together. Globs: * and ? only (brackets are literal).
   --kind K        resource|data|module|variable|local|output|provider|cli_call
   --type GLOB     e.g. aws_lb_listener, aws_lb*
   --module M      module path prefix or glob, e.g. module.network_000 or 'module.net*'
+                  Terragrunt stacks: stack.<dir relative to the synced root>, e.g.
+                  stack.prod/us-east-1/vpc (same for show, --name, --refs-to/--refs-from)
   --name GLOB     full address; matches base id and per-instance addresses
   --where A=V     repeatable; A may be dotted (metadata_options.http_tokens).
                   Operators: = != ~ (glob) and 'A?' (is set). Compares the
@@ -144,9 +167,10 @@ def _cmd_query(args: argparse.Namespace) -> int:
     conn, _root = _load_snapshot(args)
     if conn is None:
         return 2
+    alias = terragrunt.translate_alias
     spec = query_mod.QuerySpec(
-        args.kind, args.type, args.module, args.name, tuple(args.where),
-        args.refs_to, args.refs_from, args.depth,
+        args.kind, args.type, alias(conn, args.module, glob=True), alias(conn, args.name, glob=True),
+        tuple(args.where), alias(conn, args.refs_to), alias(conn, args.refs_from), args.depth,
     )
     try:
         rows = query_mod.query(conn, spec)
@@ -166,7 +190,8 @@ def _cmd_show(args: argparse.Namespace) -> int:
     if conn is None:
         return 2
     try:
-        print(query_mod.render_show(query_mod.show(conn, args.address), args.format), end="")
+        address = terragrunt.translate_alias(conn, args.address) or args.address
+        print(query_mod.render_show(query_mod.show(conn, address), args.format), end="")
         return 0
     except query_mod.QueryError as exc:
         return _query_error(exc)
@@ -203,6 +228,8 @@ def _add_delta_parser(subparsers: argparse._SubParsersAction) -> None:
         "--fail-on", dest="fail_on", choices=("widening", "none"), default="none"
     )
     delta_parser.add_argument("--full", action="store_true")
+    delta_parser.add_argument("--module-source", dest="module_source", action="append", default=[], metavar="PREFIX=LOCAL_DIR")
+    delta_parser.add_argument("--tg-env", dest="tg_env", action="append", default=[], metavar="NAME=VALUE")
     delta_parser.add_argument(
         "--format", choices=("json", "markdown"), default="json"
     )
@@ -259,6 +286,8 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             args.db,
             plan_path=args.plan,
             state_path=args.state,
+            module_sources=args.module_source,
+            tg_env=args.tg_env,
         )
     except Exception as exc:  # noqa: BLE001 - CLI boundary
         print(f"sync failed: {safe_inline(exc)}", file=sys.stderr)
@@ -467,6 +496,8 @@ def _delta_git(
     full: bool,
     owned_accounts: list[str] | None = None,
     spec_path: str | None = None,
+    module_sources: list[str] | None = None,
+    tg_env: list[str] | None = None,
 ) -> DeltaReport:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -475,8 +506,8 @@ def _delta_git(
         _git_archive(root, git_base, base_tree)
         base_db = tmp_path / "base.db"
         head_db = tmp_path / "head.db"
-        sync_root(base_tree, base_db)
-        sync_root(root, head_db)
+        sync_root(base_tree, base_db, module_sources=module_sources, tg_env=tg_env)
+        sync_root(root, head_db, module_sources=module_sources, tg_env=tg_env)
         base_conn = store.connect(base_db)
         head_conn = store.connect(head_db)
         try:
@@ -546,7 +577,8 @@ def _build_delta_report(args: argparse.Namespace) -> DeltaReport | None:
         return None
     try:
         return _delta_git(
-            args.root, args.git_base, args.full, args.account_id, args.spec
+            args.root, args.git_base, args.full, args.account_id, args.spec,
+            args.module_source, args.tg_env,
         )
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         print(f"error: {safe_inline(exc)}", file=sys.stderr)

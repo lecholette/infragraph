@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from infragraph_slicer import terragrunt
 from infragraph_slicer import store, values
 from infragraph_slicer.exposure import _Graph
 from infragraph_slicer.refs import extract_refs
@@ -804,6 +805,9 @@ def show(conn: sqlite3.Connection, address: str) -> dict[str, Any]:
         "end_line": node.end_line,
         "module_chain": _module_chain(graph, node),
     }
+    stack = terragrunt.stack_summary(node)
+    if stack is not None:
+        payload["stack"] = stack
     if ent is None:
         payload["instances"] = [e.address for e in ents]
         if ents and ents[0].truncated:
@@ -846,6 +850,34 @@ def _fmt_attr(a: dict[str, Any]) -> str:
     return f"{path} = {safe_inline(_fmt_value(a['value']))}" + ("  (varies by instance)" if a.get("varies") else "")
 
 
+def _stack_lines(stack: dict[str, Any]) -> list[str]:
+    si = safe_inline
+    out = [f"terragrunt stack: {si(stack.get('path', ''))}"]
+    raw = stack.get("source_raw")
+    kind = stack.get("source_kind", "")
+    out.append(f"  source: {si(raw) if raw else si(kind)}" + (f"  (ref {si(stack['ref'])})" if stack.get("ref") else ""))
+    if stack.get("mapped_checkout"):
+        out.append(f"  checkout: {si(stack['mapped_checkout'])}")
+    for inc in stack.get("includes") or []:
+        flags = ", ".join(x for x in (inc.get("merge_strategy"), "expose" if inc.get("expose") else "") if x)
+        status = "" if inc.get("status") == "ok" else f" [{si(inc.get('status'))}]"
+        out.append(f"  include {si(inc.get('name') or '(unnamed)')}: {si(inc.get('path') or '?')} ({si(flags)}){status}")
+    for dep in stack.get("dependencies") or []:
+        label = f"dependency {dep['name']}" if dep.get("kind") == "dependency" else "dependencies.paths"
+        target = dep.get("target")
+        out.append(f"  {si(label)}: {si(target) if target else 'UNRESOLVED ' + si(dep.get('unresolved') or '')}")
+    for gen in stack.get("generates") or []:
+        out.append(f"  generate {si(gen['label'])}: {si(gen['path'])}" + ("" if gen.get("parsed") else " (not parsed)"))
+    if stack.get("var_files"):
+        out.append("  var files: " + ", ".join(si(v) for v in stack["var_files"]))
+    remote = stack.get("remote_state")
+    if isinstance(remote, dict):
+        out.append(f"  remote_state backend: {si(remote.get('backend'))}")
+    if stack.get("inputs_unbound"):
+        out.append("  inputs not declared by the module (ignored): " + ", ".join(si(n) for n in stack["inputs_unbound"]))
+    return out
+
+
 def render_show(payload: dict[str, Any], fmt: str = "markdown") -> str:
     if fmt == "json":
         return safe_json_dumps(payload, indent=2, default=str) + "\n"
@@ -856,6 +888,8 @@ def render_show(payload: dict[str, Any], fmt: str = "markdown") -> str:
     if payload.get("zero_instances"):
         lines.append("declared, but count/for_each resolves to zero instances")
         return "\n".join(lines) + "\n"
+    if payload.get("stack"):
+        lines.extend(_stack_lines(payload["stack"]))
     if payload["module_chain"]:
         chain = " > ".join(
             f"{safe_inline(m['id'])} ({safe_inline(m['file'])}:{m['line']}, source {safe_inline(m['source'])})"

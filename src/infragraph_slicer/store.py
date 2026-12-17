@@ -240,6 +240,16 @@ def replace_file(
     conn.commit()
 
 
+def upsert_file(conn: sqlite3.Connection, record: FileRecord) -> None:
+    """Track a file that yields no nodes of its own (a Terragrunt include or read config)."""
+    conn.execute(
+        "INSERT INTO files(path, sha256, parsed_ok, error) VALUES(?, ?, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, "
+        "parsed_ok = excluded.parsed_ok, error = excluded.error",
+        (record.path, record.sha256, 1 if record.parsed_ok else 0, record.error),
+    )
+
+
 def get_file_prefixes(conn: sqlite3.Connection) -> dict[tuple[str, str], str]:
     """Return stored (file, module_path) -> sha256 of the content last parsed."""
     rows = conn.execute("SELECT path, module_path, sha256 FROM file_prefixes").fetchall()
@@ -295,6 +305,16 @@ def incomplete_codes(conn: sqlite3.Connection) -> list[str]:
     return [str(c) for c in data] if isinstance(data, list) else []
 
 
+def _mapped_checkouts(raw: str | None) -> list[Path]:
+    """Directories the last sync was told to read (--module-source), from its recorded options."""
+    try:
+        data = json.loads(raw) if raw else {}
+        pairs = data.get("ms") if isinstance(data, dict) else None
+        return [Path(str(p[1])) for p in pairs or [] if isinstance(p, list) and len(p) == 2]
+    except ValueError:
+        return []
+
+
 def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
     """Compare file hashes on disk against the snapshot; return changed paths.
 
@@ -309,8 +329,10 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
     changed: set[str] = set()
     seen: set[str] = set()
 
+    extra = _mapped_checkouts(get_meta(conn, "tg_options"))
+
     def digest(path: Path) -> str:
-        return confine.read_confined(path, boundary).digest()
+        return confine.read_confined(path, boundary, None, extra).digest()
 
     recorded = get_meta(conn, "modules_json")
     if recorded is not None and recorded != tf_extractor._registry_fingerprint(
@@ -327,7 +349,9 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
         for name in sorted(set(before) | set(now)):
             if before.get(name) != now.get(name):
                 changed.add(name)
-    tracked_dirs = {Path(rel).parent.as_posix() for rel in stored} | {"."}
+    tracked_dirs = {
+        Path(rel).parent.as_posix() for rel in stored if not rel.endswith((".hcl", ".tfvars", ".json"))
+    } | {"."}
     for dirpath, dirnames, filenames in os.walk(root_path):
         dirnames[:] = [
             d
@@ -336,7 +360,7 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
             and d not in (".terraform", ".infragraph", "__pycache__")
         ]
         for name in filenames:
-            if not (name.endswith(".tf") or is_script_name(name)):
+            if not (name.endswith(".tf") or name == "terragrunt.hcl" or is_script_name(name)):
                 continue
             full = Path(dirpath) / name
             rel = full.relative_to(root_path).as_posix()

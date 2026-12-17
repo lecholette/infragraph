@@ -1,0 +1,1438 @@
+"""Native Terragrunt support: each directory with a terragrunt.hcl is a stack.
+
+A stack becomes a synthetic root-level module call (`module.stack_<path>`) whose arguments are
+the evaluated `inputs`, so the shared resolver, graph, query and exposure code work unchanged.
+terragrunt.hcl is parsed with python-hcl2 and evaluated statically by the shared ValueResolver;
+terragrunt / terraform are never run and nothing is fetched. Anything that depends on the
+environment (get_env, run_cmd, AWS identity, sops) stays UNRESOLVED.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Callable
+
+import hcl2
+
+from infragraph_slicer import tg_source, values
+from infragraph_slicer.store import DiagnosticRecord, NodeRecord, sha256_bytes
+
+scrub_source = tg_source.scrub_source
+
+STACK_FILE = "terragrunt.hcl"
+STACK_KEY = "__stack__"
+OUTSIDE_ERROR = "outside the sync boundary"
+REDACTED = "<redacted>"
+MAX_INCLUDE_DEPTH = 6
+MAX_READ_DEPTH = 8
+TG_CODES = (
+    "TG_PARSE_ERROR",
+    "TG_UNEVALUATED_FUNCTION",
+    "TG_DEPENDENCY_MISSING",
+    "TG_DEPENDENCY_UNRESOLVED",
+    "TG_INCLUDE_NOT_FOUND",
+    "TG_READ_NOT_FOUND",
+    "TG_OUTSIDE_BOUNDARY",
+    "TG_UNSUPPORTED",
+    "TG_SOURCE_UNRESOLVED",
+    "TG_NO_SOURCE",
+    "TG_GENERATE_UNPARSED",
+    "TG_VARFILE_UNRESOLVED",
+    "TG_INPUTS_UNRESOLVED",
+    "SOURCE_REF_MISMATCH",
+)
+SKIP_DIRS = frozenset({".terraform", ".infragraph", "__pycache__", ".terragrunt-cache"})
+
+# Evaluated by Terragrunt at run time or against the environment: never executed here.
+RUNTIME_FUNCTIONS = {
+    "run_cmd": "runs a command",
+    "sops_decrypt_file": "decrypts a file",
+    "get_aws_account_id": "calls AWS",
+    "get_aws_caller_identity_arn": "calls AWS",
+    "get_aws_caller_identity_user_id": "calls AWS",
+    "get_terraform_command": "depends on the running command",
+    "get_terraform_cli_args": "depends on the running command",
+    "get_terraform_commands_that_need_vars": "depends on the Terraform version",
+    "get_terraform_commands_that_need_input": "depends on the Terraform version",
+    "get_terraform_commands_that_need_locking": "depends on the Terraform version",
+    "get_terraform_commands_that_need_parallelism": "depends on the Terraform version",
+    "get_default_retryable_errors": "depends on the Terragrunt version",
+    "get_platform": "depends on the host",
+    "get_working_dir": "depends on the run",
+    "get_terragrunt_source_cli_flag": "depends on the command line",
+    "pathexpand": "depends on the host",
+    "file": "reads an arbitrary file",
+    "sha256": "not evaluated",
+    "uuid": "random",
+    "timestamp": "depends on the clock",
+}
+_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_STR_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+_RESERVED_CALLS = frozenset({"if", "for", "in"})
+
+
+# ------------------------------------------------------------------ naming
+
+
+def stack_name(rel: str) -> str:
+    """Module-call name of the stack at `rel` (posix path from the sync root, '.' = root).
+
+    Only [A-Za-z0-9_] so the shared reference extractor can follow it; `/` becomes `__`.
+    Two paths that encode alike are told apart by TgRun.register_stacks."""
+    if rel in ("", "."):
+        return "stack__"
+    return "stack_" + "__".join(re.sub(r"[^A-Za-z0-9_]", "_", seg) for seg in rel.split("/"))
+
+
+def rel_posix(path: Path, root: Path) -> str:
+    return Path(os.path.relpath(path, root)).as_posix()
+
+
+# ------------------------------------------------------------------ discovery
+
+
+def discover_stack_dirs(root: Path) -> tuple[list[Path], list[Path]]:
+    """Directories holding terragrunt.hcl, and terragrunt.stack.hcl files (unsupported)."""
+    stacks: list[Path] = []
+    unsupported: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS)
+        if STACK_FILE in filenames:
+            stacks.append(Path(dirpath))
+        if "terragrunt.stack.hcl" in filenames:
+            unsupported.append(Path(dirpath) / "terragrunt.stack.hcl")
+    return stacks, unsupported
+
+
+# ------------------------------------------------------------------ options
+
+
+@dataclass(frozen=True)
+class TgOptions:
+    module_sources: tuple[tuple[str, Path], ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
+
+    def fingerprint(self) -> str:
+        env = [(k, hashlib.sha256(v.encode()).hexdigest()[:16]) for k, v in sorted(self.env)]
+        return json.dumps({"ms": [[p, str(d)] for p, d in sorted(self.module_sources)], "env": env})
+
+
+def parse_module_sources(items: list[str] | None) -> tuple[tuple[str, Path], ...]:
+    out: list[tuple[str, Path]] = []
+    for item in items or []:
+        prefix, sep, directory = item.rpartition("=")
+        if not sep or not prefix or not directory:
+            raise ValueError(f"--module-source expects PREFIX=LOCAL_DIR, got {item!r}")
+        out.append((prefix, Path(directory).expanduser().resolve()))
+    return tuple(out)
+
+
+def parse_tg_env(items: list[str] | None) -> tuple[tuple[str, str], ...]:
+    out: list[tuple[str, str]] = []
+    for item in items or []:
+        name, sep, value = item.partition("=")
+        if not sep or not name:
+            raise ValueError(f"--tg-env expects NAME=VALUE, got {item!r}")
+        out.append((name, value))
+    return tuple(out)
+
+
+# ------------------------------------------------------------------ run state
+
+
+class OptionalPath(str):
+    """A var-file path from optional_var_files: a missing file is a legitimate no-op."""
+
+
+@dataclass
+class ParsedHcl:
+    path: Path
+    sha: str
+    data: dict[str, Any] | None
+    error: str | None
+    text: str
+
+
+class TgRun:
+    """Per-sync caches and the read boundary."""
+
+    def __init__(self, root: Path, options: TgOptions) -> None:
+        self.root = root
+        self.options = options
+        self.boundary = _boundary(root)
+        self.allowed = [d for _p, d in options.module_sources]
+        self._parsed: dict[Path, ParsedHcl] = {}
+        self._digests: dict[str, str] = {}
+        self._git: dict[Path, tg_source.GitState] = {}
+        self._tf_vars: dict[Path, dict[str, bool]] = {}
+        self.env = dict(options.env)
+        self.names: dict[str, str] = {}
+
+    def register_stacks(self, stack_dirs: list[Path]) -> None:
+        """Fix every stack's module-call name; colliding encodings get a path-hash suffix."""
+        groups: dict[str, list[str]] = {}
+        for stack_dir in stack_dirs:
+            rel = rel_posix(stack_dir, self.root)
+            groups.setdefault(stack_name(rel), []).append(rel)
+        for name, rels in groups.items():
+            for rel in rels:
+                self.names[rel] = name if len(rels) == 1 else f"{name}_x{hashlib.sha1(rel.encode()).hexdigest()[:8]}"
+
+    def name(self, rel: str) -> str:
+        return self.names.get(rel) or stack_name(rel)
+
+    def stack_id(self, rel: str) -> str:
+        return f"module.{self.name(rel)}"
+
+    # -- boundary
+    def inside(self, path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return False
+        return any(resolved == base or resolved.is_relative_to(base) for base in [self.boundary, *self.allowed])
+
+    # -- parsing
+    def parse(self, path: Path) -> ParsedHcl:
+        path = Path(os.path.normpath(path))
+        cached = self._parsed.get(path)
+        if cached is not None:
+            return cached
+        if not self.inside(path):
+            result = ParsedHcl(path, "", None, OUTSIDE_ERROR, "")
+            self._parsed[path] = result
+            return result
+        try:
+            raw = path.read_bytes()
+            text = raw.decode("utf-8", errors="replace")
+            sha = sha256_bytes(raw)
+        except OSError as exc:
+            result = ParsedHcl(path, "", None, str(exc), "")
+        else:
+            try:
+                from infragraph_slicer.tf_extractor import SERIALIZATION_OPTIONS
+
+                data = hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
+                result = ParsedHcl(path, sha, data, None, text)
+            except Exception as exc:  # noqa: BLE001 - untrusted input must never raise
+                result = ParsedHcl(path, sha, None, str(exc).splitlines()[0][:300] if str(exc) else "parse error", text)
+        self._parsed[path] = result
+        return result
+
+    # -- digests of everything an evaluation depended on
+    def digest(self, key: str) -> str:
+        cached = self._digests.get(key)
+        if cached is not None:
+            return cached
+        kind, _, rel = key.partition(":")
+        target = Path(os.path.normpath(self.root / rel))
+        value = "?"
+        if not self.inside(target):
+            value = "outside"  # never touch a path beyond the sync boundary, not even to stat it
+        elif kind == "f":
+            try:
+                value = sha256_bytes(target.read_bytes())
+            except OSError:
+                value = "missing"
+        elif kind == "x":
+            value = "1" if target.exists() else "0"
+        elif kind == "d":
+            value = self._dir_digest(target)
+        elif kind == "g":
+            value = hashlib.sha256(self.git_state(target).fingerprint().encode()).hexdigest()
+        self._digests[key] = value
+        return value
+
+    def _dir_digest(self, directory: Path) -> str:
+        parts: list[str] = []
+        try:
+            names = sorted(p.name for p in directory.iterdir() if p.is_file() and p.suffix == ".tf")
+        except OSError:
+            return "missing"
+        for name in names:
+            try:
+                parts.append(f"{name}:{sha256_bytes((directory / name).read_bytes())}")
+            except OSError:
+                parts.append(f"{name}:unreadable")
+        return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+    def git_state(self, checkout: Path) -> tg_source.GitState:
+        state = self._git.get(checkout)
+        if state is None:
+            state = self._git[checkout] = tg_source.read_git_state(checkout)
+        return state
+
+    def reads_valid(self, reads: list[Any], option_fp: str) -> bool:
+        if option_fp != self.options.fingerprint():
+            return False
+        return all(isinstance(r, list) and len(r) == 2 and self.digest(str(r[0])) == r[1] for r in reads)
+
+    def declared_variables(self, module_dir: Path) -> dict[str, bool]:
+        """variable name -> sensitive, from the module's top-level .tf files."""
+        cached = self._tf_vars.get(module_dir)
+        if cached is not None:
+            return cached
+        found: dict[str, bool] = {}
+        try:
+            files = sorted(p for p in module_dir.iterdir() if p.is_file() and p.suffix == ".tf")
+        except OSError:
+            files = []
+        from infragraph_slicer.tf_extractor import SERIALIZATION_OPTIONS, unquote_label
+
+        for path in files:
+            try:
+                data = hcl2.loads(path.read_text(encoding="utf-8"), serialization_options=SERIALIZATION_OPTIONS)
+            except Exception:  # noqa: BLE001
+                continue
+            for block in data.get("variable") or []:
+                for name, body in block.items():
+                    if isinstance(body, dict):
+                        found[unquote_label(str(name))] = body.get("sensitive") is True
+        self._tf_vars[module_dir] = found
+        return found
+
+
+def _boundary(root: Path) -> Path:
+    for d in (root, *root.parents):
+        if (d / ".git").exists():
+            return d
+    return root
+
+
+# ------------------------------------------------------------------ evaluation
+
+
+@dataclass
+class Scope:
+    cfg_path: Path  # config whose directory get_terragrunt_dir/find_in_parent_folders see
+    original_dir: Path  # the stack directory
+    include_dirs: dict[str, Path] = field(default_factory=dict)  # include name -> dir of included file
+    current_include: str | None = None
+
+
+@dataclass
+class DepSpec:
+    name: str
+    line: int
+    config_path: str | None  # absolute path, None when unresolved
+    target: str | None  # stack path relative to the sync root
+    unresolved: str = ""
+    mock_outputs: Any = None
+    file: str = ""
+
+
+@dataclass
+class GenSpec:
+    label: str
+    path: Any
+    contents: Any
+    if_exists: str
+    file: str
+    line: int
+    disabled: bool = False
+    if_disabled: str = "skip"
+
+
+@dataclass
+class CfgResult:
+    path: Path
+    rel: str
+    locals: dict[str, Any] = field(default_factory=dict)
+    inputs: Any = None  # dict | values.Unknown | None
+    source: Any = None  # str | Unknown | None
+    deps: dict[str, DepSpec] = field(default_factory=dict)
+    dep_paths: list[tuple[str | None, str]] = field(default_factory=list)  # (target, file)
+    generates: dict[str, GenSpec] = field(default_factory=dict)
+    remote_state: dict[str, Any] | None = None
+    var_files: list[Any] = field(default_factory=list)  # str | Unknown
+    includes: list[dict[str, Any]] = field(default_factory=list)
+    incomplete: str = ""  # reason an included parent could not be applied
+    failed: str = ""  # reason this very file could not be read at all (parse error, outside the boundary)
+
+
+def _line_of(text: str, pattern: str) -> int:
+    match = re.search(pattern, text, re.MULTILINE)
+    return text.count("\n", 0, match.start()) + 1 if match else 1
+
+
+def _blocks(data: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    raw = data.get(key)
+    return [b for b in raw if isinstance(b, dict)] if isinstance(raw, list) else []
+
+
+def _labeled(data: dict[str, Any], key: str) -> list[tuple[str, dict[str, Any]]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+    for block in _blocks(data, key):
+        for label, body in block.items():
+            if label.startswith("__") or not isinstance(body, dict):
+                continue
+            out.append((str(label).strip('"'), body))
+    return out
+
+
+def _body_line(body: dict[str, Any], fallback: int = 1) -> int:
+    return int(body.get("__start_line__", fallback) or fallback)
+
+
+def _strip_heredoc(raw: str) -> str:
+    if not raw.startswith("<<"):
+        return raw.replace("\\n", "\n").replace('\\"', '"').replace("\\t", "\t")
+    lines = raw.split("\n")
+    indented = lines[0].startswith("<<-")
+    body = lines[1:-1] if len(lines) >= 2 else []
+    if indented:
+        widths = [len(line) - len(line.lstrip()) for line in body if line.strip()]
+        cut = min(widths) if widths else 0
+        body = [line[cut:] for line in body]
+    return "\n".join(body) + "\n"
+
+
+def _truthy_literal(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return isinstance(value, str) and value.strip().removeprefix("${").removesuffix("}").strip().lower() == "true"
+
+
+class Evaluator:
+    """Evaluates the expressions of one terragrunt config file with Terragrunt's functions."""
+
+    def __init__(self, run: TgRun, file: Path, scope: Scope, locals_raw: dict[str, Any], sink: "Sink", depth: int = 0) -> None:
+        self.run = run
+        self.file = file
+        self.rel = rel_posix(file, run.root)
+        self.scope = scope
+        self.sink = sink
+        self.depth = depth
+        nodes = {
+            f"local.{name}": NodeRecord(f"local.{name}", "local", "local", name, "", self.rel, 1, 1, {"value": raw})
+            for name, raw in locals_raw.items()
+        }
+        self.node = NodeRecord("tg", "module", "module", "tg", "", self.rel, 1, 1, {})
+        self.resolver = values.ValueResolver(nodes, None, self._functions())
+        self.line = 1
+
+    # -- diagnostics / reads
+    def diag(self, code: str, message: str, line: int | None = None) -> None:
+        self.sink.diag(self.rel, line or self.line, code, message)
+
+    def _scan_functions(self, raw: Any, line: int) -> None:
+        if isinstance(raw, str):
+            self._scan_string(raw, line)
+        elif isinstance(raw, list):
+            for item in raw:
+                self._scan_functions(item, line)
+        elif isinstance(raw, dict):
+            for key, item in raw.items():
+                if not str(key).startswith("__"):
+                    self._scan_functions(item, line)
+
+    def _scan_string(self, text: str, line: int) -> None:
+        index = 0
+        while True:
+            start = text.find("${", index)
+            if start < 0:
+                return
+            index = start + 2
+            if start > 0 and text[start - 1] == "$":
+                continue
+            end = values._template_end(text, start)
+            body = _STR_RE.sub('""', text[start + 2 : end])
+            for name in _CALL_RE.findall(body):
+                low = name.lower()
+                if low in _RESERVED_CALLS or low in self.known_functions:
+                    continue
+                reason = RUNTIME_FUNCTIONS.get(low) or ("aws call" if low.startswith(("get_aws_", "aws_")) else "")
+                self.diag(
+                    "TG_UNEVALUATED_FUNCTION",
+                    f"{low}() is not evaluated" + (f" ({reason})" if reason else " (unsupported)") + "; its value is UNRESOLVED",
+                    line,
+                )
+
+    # -- evaluation entry points
+    def ev(self, raw: Any, env: dict[str, Any] | None = None, line: int | None = None) -> Any:
+        """Python value with `values.Unknown` leaves; never raises."""
+        at = line or self.line
+        self._scan_functions(raw, at)
+        try:
+            result = self.resolver.resolve_partial(self.node, raw, env or {})
+        except Exception as exc:  # noqa: BLE001 - the evaluator must never crash a sync
+            return values.Unknown(f"evaluation error: {type(exc).__name__}")
+        if result.unresolved:
+            dep = values._dep_of(result)
+            return dep if dep is not None else values.Unknown(result.reason)
+        if len(result.values) == 1:
+            return result.values[0]
+        return values.Unknown("multiple possible values")
+
+    def ev_str(self, raw: Any, env: dict[str, Any] | None = None, line: int | None = None) -> str | values.Unknown:
+        value = self.ev(raw, env, line)
+        if isinstance(value, values.Unknown):
+            return value
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            return str(value)
+        return values.Unknown("not a string")
+
+    # -- functions
+    @property
+    def known_functions(self) -> frozenset[str]:
+        return _KNOWN
+
+    def _functions(self) -> dict[str, Callable[[list[values.Resolution]], values.Resolution]]:
+        table: dict[str, Callable[[list[values.Resolution]], values.Resolution]] = {
+            "get_env": self._get_env,
+            "find_in_parent_folders": self._find_in_parent,
+            "read_terragrunt_config": self._read_config,
+            "read_tfvars_file": self._read_tfvars,
+            "get_terragrunt_dir": lambda a: values.resolved(str(self.scope.cfg_path.parent)),
+            "get_original_terragrunt_dir": lambda a: values.resolved(str(self.scope.original_dir)),
+            "get_parent_terragrunt_dir": self._parent_dir,
+            "path_relative_to_include": self._rel_to_include,
+            "path_relative_from_include": self._rel_from_include,
+            "get_repo_root": lambda a: values.resolved(str(self.run.boundary)),
+            "get_path_from_repo_root": lambda a: values.resolved(self._relto(self.scope.cfg_path.parent, self.run.boundary)),
+            "get_path_to_repo_root": lambda a: values.resolved(self._relto(self.run.boundary, self.scope.cfg_path.parent)),
+            "dirname": lambda a: self._path_fn(a, lambda s: os.path.dirname(s.rstrip("/")) or "."),
+            "basename": lambda a: self._path_fn(a, lambda s: os.path.basename(s.rstrip("/"))),
+            "abspath": lambda a: self._path_fn(a, lambda s: os.path.normpath(os.path.join(str(self.scope.cfg_path.parent), s))),
+            "mark_as_read": lambda a: a[0] if a else values.failed("unknown value"),
+        }
+        for name, why in RUNTIME_FUNCTIONS.items():
+            table[name] = self._runtime(name, why)
+        return table
+
+    def _runtime(self, name: str, why: str) -> Callable[[list[values.Resolution]], values.Resolution]:
+        def call(_args: list[values.Resolution]) -> values.Resolution:
+            self.diag("TG_UNEVALUATED_FUNCTION", f"{name}() is not evaluated ({why}); its value is UNRESOLVED")
+            return values.failed(f"{name}() is environment-dependent")
+
+        return call
+
+    @staticmethod
+    def _relto(target: Path, start: Path) -> str:
+        return Path(os.path.relpath(target, start)).as_posix()
+
+    def _scalars(self, args: list[values.Resolution]) -> list[Any] | values.Resolution:
+        out: list[Any] = []
+        for arg in args:
+            if arg.unresolved:
+                return values.failed(arg.reason)
+            if len(arg.values) != 1:
+                return values.failed("multiple possible values")
+            out.append(arg.values[0])
+        return out
+
+    def _path_fn(self, args: list[values.Resolution], fn: Callable[[str], str]) -> values.Resolution:
+        got = self._scalars(args)
+        if isinstance(got, values.Resolution):
+            return got
+        if len(got) != 1 or not isinstance(got[0], str):
+            return values.failed("unknown value")
+        return values.resolved(fn(got[0]))
+
+    def _get_env(self, args: list[values.Resolution]) -> values.Resolution:
+        got = self._scalars(args)
+        if isinstance(got, values.Resolution):
+            return got
+        if not got or not isinstance(got[0], str):
+            return values.failed("unknown value")
+        name = got[0]
+        if name in self.run.env:
+            return values.resolved(self.run.env[name])
+        self.diag("TG_UNEVALUATED_FUNCTION", f"get_env({name}) is environment-dependent; pass --tg-env {name}=VALUE to resolve it")
+        return values.failed(f"get_env({name}) is environment-dependent")
+
+    def _include_dir(self, got: list[Any]) -> Path | None | values.Resolution:
+        """Directory of the chosen include; None = no include at all; a failed Resolution when it cannot be chosen."""
+        name = got[0] if got and isinstance(got[0], str) else self.scope.current_include
+        if name is None and len(self.scope.include_dirs) > 1:
+            return values.failed("several includes and no include name given")
+        if name is None and len(self.scope.include_dirs) == 1:
+            name = next(iter(self.scope.include_dirs))
+        if name is None:
+            return None
+        found = self.scope.include_dirs.get(name)
+        return found if found is not None else values.failed(f"include {name} is not available")
+
+    def _parent_dir(self, args: list[values.Resolution]) -> values.Resolution:
+        got = self._scalars(args)
+        if isinstance(got, values.Resolution):
+            return got
+        parent = self._include_dir(got)
+        if isinstance(parent, values.Resolution):
+            return parent
+        return values.resolved(str(parent if parent is not None else self.scope.cfg_path.parent))
+
+    def _rel_to_include(self, args: list[values.Resolution]) -> values.Resolution:
+        got = self._scalars(args)
+        if isinstance(got, values.Resolution):
+            return got
+        parent = self._include_dir(got)
+        if isinstance(parent, values.Resolution):
+            return parent
+        return values.resolved("." if parent is None else self._relto(self.scope.cfg_path.parent, parent))
+
+    def _rel_from_include(self, args: list[values.Resolution]) -> values.Resolution:
+        got = self._scalars(args)
+        if isinstance(got, values.Resolution):
+            return got
+        parent = self._include_dir(got)
+        if isinstance(parent, values.Resolution):
+            return parent
+        return values.resolved("." if parent is None else self._relto(parent, self.scope.cfg_path.parent))
+
+    def _find_in_parent(self, args: list[values.Resolution]) -> values.Resolution:
+        got = self._scalars(args)
+        if isinstance(got, values.Resolution):
+            return got
+        name = got[0] if got and isinstance(got[0], str) else STACK_FILE
+        fallback = got[1] if len(got) > 1 else None
+        current = self.scope.cfg_path.parent.parent
+        boundary = self.run.boundary
+        while current == boundary or current.is_relative_to(boundary):
+            candidate = Path(os.path.normpath(current / name))
+            if not self.run.inside(candidate):
+                self.diag("TG_OUTSIDE_BOUNDARY", f"find_in_parent_folders({name}) leaves the sync boundary, not read")
+                return values.failed("find_in_parent_folders path is outside the sync boundary")
+            exists = candidate.is_file()
+            self.sink.probe(candidate, exists)
+            if exists:
+                return values.resolved(str(candidate))
+            if current == boundary or current.parent == current:
+                break
+            current = current.parent
+        if len(got) > 1:
+            return values.resolved(fallback)
+        self.diag("TG_INCLUDE_NOT_FOUND", f"find_in_parent_folders({name}) found nothing between the stack and the sync boundary")
+        return values.failed(f"find_in_parent_folders({name}) found nothing inside the sync boundary")
+
+    def _locate(self, text: str) -> Path:
+        path = Path(text)
+        return Path(os.path.normpath(path if path.is_absolute() else self.scope.cfg_path.parent / path))
+
+    def _read_config(self, args: list[values.Resolution]) -> values.Resolution:
+        got = self._scalars(args)
+        if isinstance(got, values.Resolution):
+            return got
+        if not got or not isinstance(got[0], str):
+            return values.failed("unknown value")
+        target = self._locate(got[0])
+        default = got[1] if len(got) > 1 else None
+        if not self.run.inside(target):
+            self.diag("TG_OUTSIDE_BOUNDARY", f"read_terragrunt_config({got[0]}) is outside the sync boundary, not read")
+            return values.failed("read outside the sync boundary")
+        if not target.is_file():
+            self.sink.probe(target, False)
+            if len(got) > 1:
+                return values.resolved(default if default is not None else {})
+            self.diag("TG_READ_NOT_FOUND", f"read_terragrunt_config({got[0]}): file not found")
+            return values.failed("read_terragrunt_config: file not found")
+        if self.depth >= MAX_READ_DEPTH:
+            return values.failed("read_terragrunt_config nesting too deep")
+        key = (target, self.scope.original_dir)
+        if key in self.sink.reading:
+            self.diag("TG_UNSUPPORTED", f"read_terragrunt_config({got[0]}) reads a config that is already being read (cycle)")
+            return values.failed("read_terragrunt_config cycle")
+        sub = self.sink.read_cache.get(key)
+        if sub is None:
+            self.sink.reading.append(key)
+            try:
+                sub = _evaluate_file(
+                    self.run, target, Scope(target, self.scope.original_dir), self.sink, self.depth + 1, allow_includes=False
+                )
+            finally:
+                self.sink.reading.pop()
+            self.sink.read_cache[key] = sub
+        obj = _config_object(sub)
+        return obj if isinstance(obj, values.Resolution) else values.resolved(obj)
+
+    def _read_tfvars(self, args: list[values.Resolution]) -> values.Resolution:
+        got = self._scalars(args)
+        if isinstance(got, values.Resolution):
+            return got
+        if not got or not isinstance(got[0], str):
+            return values.failed("unknown value")
+        data = self.sink.read_tfvars(self._locate(got[0]), self)
+        return values.resolved(data) if isinstance(data, dict) else values.failed("tfvars file unreadable")
+
+
+_KNOWN = frozenset(
+    set(values.FUNCTIONS)
+    | {"coalesce", "coalescelist", "lookup", "try", "tg_unresolved", "get_env", "find_in_parent_folders",
+       "read_terragrunt_config", "read_tfvars_file", "get_terragrunt_dir", "get_original_terragrunt_dir",
+       "get_parent_terragrunt_dir", "path_relative_to_include", "path_relative_from_include", "get_repo_root",
+       "get_path_from_repo_root", "get_path_to_repo_root", "dirname", "basename", "abspath", "mark_as_read"}
+)
+
+
+class Sink:
+    """Collects diagnostics and file reads while one stack is evaluated."""
+
+    def __init__(self, run: TgRun) -> None:
+        self.run = run
+        self.diags: list[DiagnosticRecord] = []
+        self.reads: dict[str, str] = {}
+        self.read_files: dict[str, bool] = {}  # rel path -> parsed ok
+        self._seen: set[tuple[str, int, str, str]] = set()
+        self.reading: list[tuple[Path, Path]] = []  # read_terragrunt_config targets being evaluated (cycle guard)
+        self.read_cache: dict[tuple[Path, Path], CfgResult] = {}
+
+    def diag(self, file: str, line: int, code: str, message: str) -> None:
+        key = (file, line, code, message)
+        if key not in self._seen:
+            self._seen.add(key)
+            self.diags.append(DiagnosticRecord(file, line, code, message))
+
+    def read(self, path: Path, ok: bool = True) -> None:
+        rel = rel_posix(path, self.run.root)
+        self.reads[f"f:{rel}"] = self.run.digest(f"f:{rel}")
+        self.read_files[rel] = ok
+
+    def probe(self, path: Path, exists: bool) -> None:
+        rel = rel_posix(path, self.run.root)
+        self.reads[f"x:{rel}"] = self.run.digest(f"x:{rel}")
+        if exists:
+            self.read(path)
+
+    def read_tfvars(self, path: Path, ev: Evaluator) -> dict[str, Any] | None:
+        if not self.run.inside(path):
+            ev.diag("TG_OUTSIDE_BOUNDARY", f"{path.name} is outside the sync boundary, not read")
+            return None
+        data = read_tfvars_file(path)
+        self.read(path, data is not None)
+        if data is None:
+            ev.diag("TG_READ_NOT_FOUND", f"var file not readable: {path.name}")
+        return data
+
+
+def read_tfvars_file(path: Path) -> dict[str, Any] | None:
+    from infragraph_slicer.tf_extractor import SERIALIZATION_OPTIONS, _clean_dict
+
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = json.loads(text) if path.suffix == ".json" else hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
+    except Exception:  # noqa: BLE001
+        return None
+    return _clean_dict(data) if isinstance(data, dict) else None
+
+
+def _config_object(cfg: CfgResult) -> dict[str, Any] | values.Resolution:
+    """What `read_terragrunt_config(...)` / `include.<name>` expose; UNRESOLVED when the file was not read."""
+    if cfg.failed:
+        return values.failed(cfg.failed)
+    inputs = cfg.inputs if isinstance(cfg.inputs, dict) else ({} if cfg.inputs is None else cfg.inputs)
+    return {
+        "locals": dict(cfg.locals),
+        "inputs": inputs,
+        "terraform": {"source": cfg.source},
+        "remote_state": cfg.remote_state or {},
+        "generate": {k: {"path": g.path, "if_exists": g.if_exists} for k, g in cfg.generates.items()},
+        "dependencies": {"paths": [t or "" for t, _f in cfg.dep_paths]},
+    }
+
+
+def _evaluate_file(
+    run: TgRun, path: Path, scope: Scope, sink: Sink, depth: int, *, allow_includes: bool
+) -> CfgResult:
+    parsed = run.parse(path)
+    sink.read(path, parsed.data is not None)
+    rel = rel_posix(path, run.root)
+    cfg = CfgResult(path, rel)
+    if parsed.data is None:
+        if parsed.error == OUTSIDE_ERROR:
+            sink.diag(rel, 1, "TG_OUTSIDE_BOUNDARY", f"{rel} is outside the sync boundary, not read")
+            cfg.failed = cfg.incomplete = f"{rel} is outside the sync boundary"
+        else:
+            sink.diag(rel, 1, "TG_PARSE_ERROR", f"cannot parse {rel}: {parsed.error}")
+            cfg.failed = cfg.incomplete = f"{rel} did not parse"
+        return cfg
+    data, text = parsed.data, parsed.text
+    locals_raw: dict[str, Any] = {}
+    for block in _blocks(data, "locals"):
+        for key, value in block.items():
+            if not key.startswith("__"):
+                locals_raw[key] = value
+    ev = Evaluator(run, path, scope, locals_raw, sink, depth)
+    for key in sorted(data):
+        if key not in _KNOWN_TOP and not key.startswith("__"):
+            ev.diag("TG_UNSUPPORTED", f"unsupported block or attribute `{key}` ignored", _line_of(text, rf"^\s*{re.escape(key)}\b"))
+    # includes
+    include_env: dict[str, Any] = {}
+    merged_parents: list[tuple[CfgResult, str]] = []
+    include_dirs: dict[str, Path] = {}
+    for name, body in _include_blocks(data):
+        line = _body_line(body)
+        ev.line = line
+        if not allow_includes or depth >= MAX_INCLUDE_DEPTH:
+            ev.diag("TG_UNSUPPORTED", "include inside an included or read config is not supported", line)
+            cfg.incomplete = cfg.incomplete or "nested include not followed"
+            continue
+        raw_path = ev.ev_str(body.get("path"), None, line)
+        strategy = ev.ev_str(body.get("merge_strategy", "shallow"), None, line)
+        strategy = strategy if isinstance(strategy, str) else "shallow"
+        expose = _truthy_literal(ev.ev(body.get("expose", False), None, line))
+        info = {"name": name, "line": line, "expose": expose, "merge_strategy": strategy, "path": None, "status": "ok"}
+        cfg.includes.append(info)
+        if isinstance(raw_path, values.Unknown):
+            ev.diag("TG_INCLUDE_NOT_FOUND", f"include {name or '(unnamed)'}: path is UNRESOLVED ({raw_path.reason})", line)
+            info["status"] = "unresolved"
+            cfg.incomplete = cfg.incomplete or f"include {name} unresolved"
+            continue
+        target = ev._locate(raw_path)
+        info["path"] = rel_posix(target, run.root)
+        if not run.inside(target):
+            ev.diag("TG_OUTSIDE_BOUNDARY", f"include {name or '(unnamed)'} is outside the sync boundary, not read: {raw_path}", line)
+            info["status"] = "outside boundary"
+            cfg.incomplete = cfg.incomplete or f"include {name} outside boundary"
+            continue
+        if not target.is_file():
+            sink.probe(target, False)
+            ev.diag("TG_INCLUDE_NOT_FOUND", f"include {name or '(unnamed)'}: file not found: {info['path']}", line)
+            info["status"] = "not found"
+            cfg.incomplete = cfg.incomplete or f"include {name} not found"
+            continue
+        include_dirs[name] = target.parent
+        pscope = Scope(scope.cfg_path, scope.original_dir, dict(include_dirs), name)
+        parent = _evaluate_file(run, target, pscope, sink, depth + 1, allow_includes=False)
+        if strategy == "no_merge":
+            merged_parents.append((parent, "no_merge"))
+        else:
+            merged_parents.append((parent, strategy))
+        if expose:
+            obj = _config_object(parent)
+            if isinstance(obj, values.Resolution):
+                if name:
+                    include_env[name] = obj
+                else:
+                    include_env.update({k: obj for k in ("locals", "inputs", "terraform", "remote_state", "generate", "dependencies")})
+            elif name:
+                include_env[name] = obj
+            else:
+                include_env.update(obj)
+    scope_for_child = Scope(scope.cfg_path, scope.original_dir, include_dirs, scope.current_include)
+    ev.scope = scope_for_child
+    ev.line = 1
+    if include_env:
+        ev.resolver.base_env["include"] = include_env
+    # locals (Terragrunt parses include blocks first, so locals may read exposed includes)
+    for name, raw_local in locals_raw.items():
+        ev.line = _line_of(text, rf"^\s*{re.escape(name)}\s*=")
+        ev._scan_functions(raw_local, ev.line)
+        cfg.locals[name] = ev.ev(f"${{local.{name}}}", None, ev.line)
+    env: dict[str, Any] = {"include": include_env} if include_env else {}
+    # dependency blocks (own + parents'), so `dependency.x.outputs.y` resolves in inputs
+    own_deps: dict[str, DepSpec] = {}
+    for label, body in _labeled(data, "dependency"):
+        line = _body_line(body)
+        ev.line = line
+        spec = _dependency(ev, run, scope, label, body, env, line)
+        own_deps[label] = spec
+    dep_env: dict[str, Any] = {}
+    for parent, strategy in merged_parents:
+        if strategy != "no_merge":
+            for label, spec in parent.deps.items():
+                dep_env[label] = _dep_env_entry(run, spec)
+    for label, spec in own_deps.items():
+        dep_env[label] = _dep_env_entry(run, spec)
+    if dep_env:
+        env["dependency"] = dep_env
+    cfg.deps = own_deps
+    # dependencies { paths }
+    for block in _blocks(data, "dependencies"):
+        line = _body_line(block)
+        ev.line = line
+        paths = ev.ev(block.get("paths", []), env, line)
+        for item in paths if isinstance(paths, list) else [paths]:
+            if isinstance(item, str):
+                target = _dep_target(run, scope, item)
+                cfg.dep_paths.append((target, rel))
+            else:
+                ev.diag("TG_DEPENDENCY_UNRESOLVED", "dependencies.paths entry is UNRESOLVED", line)
+                cfg.dep_paths.append((None, rel))
+    # terraform { source, extra_arguments }
+    for block in _blocks(data, "terraform"):
+        line = _body_line(block)
+        ev.line = line
+        if "source" in block:
+            cfg.source = ev.ev_str(block["source"], env, line)
+        for label, body in _labeled(block, "extra_arguments"):
+            cfg.var_files.extend(_var_files(ev, run, scope, label, body, env, _body_line(body, line), sink))
+    # inputs
+    if "inputs" in data:
+        line = _line_of(text, r"^\s*inputs\s*=")
+        ev.line = line
+        value = ev.ev(data["inputs"], env, line)
+        if isinstance(value, values.Unknown):
+            ev.diag("TG_INPUTS_UNRESOLVED", f"inputs is UNRESOLVED as a whole ({value.reason}); every module input is possible", line)
+        cfg.inputs = value
+    # generate / remote_state
+    for label, body in _labeled(data, "generate"):
+        line = _body_line(body)
+        ev.line = line
+        cfg.generates[label] = GenSpec(
+            label,
+            ev.ev_str(body.get("path"), env, line),
+            _evaluate_contents(ev, body.get("contents"), env, line),
+            str(ev.ev_str(body.get("if_exists", "overwrite"), env, line)),
+            rel,
+            line,
+            _truthy_literal(ev.ev(body.get("disable", False), env, line)),
+            str(ev.ev_str(body.get("if_disabled", "skip"), env, line)),
+        )
+    for block in _blocks(data, "remote_state"):
+        line = _body_line(block)
+        ev.line = line
+        cfg.remote_state = {
+            "backend": ev.ev_str(block.get("backend"), env, line),
+            "config": ev.ev(block.get("config", {}), env, line),
+        }
+    # merge parents (in order), then the child on top
+    return _merge(cfg, merged_parents, ev)
+
+
+_KNOWN_TOP = frozenset({
+    "locals", "include", "terraform", "dependency", "dependencies", "inputs", "generate", "remote_state",
+    "catalog", "engine", "download_dir", "prevent_destroy", "skip", "iam_role", "iam_assume_role_duration",
+    "iam_assume_role_session_name", "iam_web_identity_token", "terraform_binary", "terraform_version_constraint",
+    "terragrunt_version_constraint", "retryable_errors", "retry_max_attempts", "retry_sleep_interval_sec",
+    "errors", "exclude", "feature", "unit", "stack", "__comments__",
+})
+
+
+def _include_blocks(data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+    for block in _blocks(data, "include"):
+        if "path" in block and not isinstance(block.get("path"), dict):
+            out.append(("", block))
+            continue
+        for label, body in block.items():
+            if not label.startswith("__") and isinstance(body, dict):
+                out.append((str(label).strip('"'), body))
+    return out
+
+
+def _dep_target(run: TgRun, scope: Scope, text: str) -> str | None:
+    path = Path(text)
+    target = Path(os.path.normpath(path if path.is_absolute() else scope.cfg_path.parent / path))
+    if not run.inside(target):
+        return None
+    return rel_posix(target, run.root)
+
+
+def _dependency(ev: Evaluator, run: TgRun, scope: Scope, label: str, body: dict[str, Any], env: dict[str, Any], line: int) -> DepSpec:
+    raw = ev.ev_str(body.get("config_path"), env, line)
+    mock = ev.ev(body.get("mock_outputs"), env, line) if "mock_outputs" in body else None
+    spec = DepSpec(label, line, None, None, "", mock, ev.rel)
+    if isinstance(raw, values.Unknown):
+        spec.unresolved = raw.reason
+        ev.diag("TG_DEPENDENCY_UNRESOLVED", f"dependency {label}: config_path is UNRESOLVED ({raw.reason})", line)
+        return spec
+    path = Path(raw)
+    spec.config_path = os.path.normpath(path if path.is_absolute() else scope.cfg_path.parent / path)
+    spec.target = _dep_target(run, scope, raw)
+    if spec.target is None:
+        spec.unresolved = "outside the sync boundary"
+        ev.diag("TG_OUTSIDE_BOUNDARY", f"dependency {label}: config_path is outside the sync boundary: {raw}", line)
+    return spec
+
+
+def _dep_env_entry(run: TgRun, spec: DepSpec) -> dict[str, Any]:
+    if spec.target is None:
+        return {"outputs": values.failed(spec.unresolved or "dependency unresolved")}
+    ref = values.DepRef(run.name(spec.target))
+    return {"outputs": values.Resolution((ref,), "dependency output")}
+
+
+def _evaluate_contents(ev: Evaluator, raw: Any, env: dict[str, Any], line: int) -> Any:
+    if not isinstance(raw, str):
+        return values.Unknown("generate contents is not a string")
+    text = _strip_heredoc(raw)
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        if text.startswith("$${", index):
+            out.append("${")
+            index += 3
+            continue
+        if text.startswith("%%{", index):
+            out.append("%{")
+            index += 3
+            continue
+        if text.startswith("${", index):
+            end = values._template_end(text, index)
+            piece = ev.ev("${" + text[index + 2 : end] + "}", env, line)
+            if isinstance(piece, (str, int, float, bool)) and not isinstance(piece, values.Unknown):
+                out.append(json.dumps(piece) if isinstance(piece, bool) else str(piece))
+            else:
+                reason = piece.reason if isinstance(piece, values.Unknown) else "non-scalar value"
+                out.append('${tg_unresolved("' + re.sub(r"[^A-Za-z0-9 _.:()=-]", "", reason) + '")}')
+            index = end + 1
+            continue
+        out.append(text[index])
+        index += 1
+    return "".join(out)
+
+
+def _var_files(ev: Evaluator, run: TgRun, scope: Scope, label: str, body: dict[str, Any], env: dict[str, Any], line: int, sink: Sink) -> list[Any]:
+    commands = ev.ev(body.get("commands", []), env, line)
+    if isinstance(commands, list) and all(isinstance(c, str) for c in commands) and "apply" not in commands:
+        return []
+    found: list[Any] = []
+    arguments = ev.ev(body.get("arguments", []), env, line)
+    items: list[Any] = []
+    if isinstance(arguments, values.Unknown):
+        ev.diag("TG_VARFILE_UNRESOLVED", f"extra_arguments {label}: arguments are UNRESOLVED; -var-file overrides are possible", line)
+        return [values.Unknown("extra_arguments arguments unresolved")]
+    for index, arg in enumerate(arguments if isinstance(arguments, list) else []):
+        if isinstance(arg, str) and arg.startswith("-var-file="):
+            items.append(arg[len("-var-file="):])
+        elif isinstance(arg, str) and arg == "-var-file" and index + 1 < len(arguments):
+            items.append(arguments[index + 1])
+    for key in ("required_var_files", "optional_var_files"):
+        listed = ev.ev(body.get(key, []), env, line)
+        if isinstance(listed, values.Unknown):
+            ev.diag("TG_VARFILE_UNRESOLVED", f"extra_arguments {label}.{key} is UNRESOLVED; var-file overrides are possible", line)
+            found.append(values.Unknown(f"{key} unresolved"))
+        elif isinstance(listed, list):
+            items.extend(OptionalPath(x) if key == "optional_var_files" and isinstance(x, str) else x for x in listed)
+    for item in items:
+        if isinstance(item, str):
+            found.append(item)
+        else:
+            ev.diag("TG_VARFILE_UNRESOLVED", f"extra_arguments {label}: a var-file path is UNRESOLVED", line)
+            found.append(values.Unknown("var-file path unresolved"))
+    return found
+
+
+# ------------------------------------------------------------------ merge
+
+
+def _deep_merge(base: Any, over: Any) -> Any:
+    if isinstance(base, dict) and isinstance(over, dict):
+        out = dict(base)
+        for key, value in over.items():
+            out[key] = _deep_merge(base[key], value) if key in base else value
+        return out
+    if isinstance(base, list) and isinstance(over, list):
+        return values.Unknown("deep merge of lists is order-dependent")
+    return over
+
+
+def _merge(child: CfgResult, parents: list[tuple[CfgResult, str]], ev: Evaluator) -> CfgResult:
+    inputs: Any = None
+    source: Any = None
+    remote_state: dict[str, Any] | None = None
+    generates: dict[str, GenSpec] = {}
+    var_files: list[Any] = []
+    deps: dict[str, DepSpec] = {}
+    dep_paths: list[tuple[str | None, str]] = []
+    for parent, strategy in parents:
+        if strategy == "no_merge":
+            continue
+        deep = strategy == "deep"
+        if parent.incomplete:
+            child.incomplete = child.incomplete or parent.incomplete
+        if parent.inputs is not None:
+            if isinstance(inputs, values.Unknown) or isinstance(parent.inputs, values.Unknown):
+                inputs = parent.inputs if isinstance(parent.inputs, values.Unknown) else inputs
+            elif inputs is None:
+                inputs = dict(parent.inputs)
+            else:
+                inputs = _deep_merge(inputs, parent.inputs) if deep else {**inputs, **parent.inputs}
+        source = parent.source if parent.source is not None else source
+        if parent.remote_state is not None:
+            remote_state = _deep_merge(remote_state, parent.remote_state) if deep and remote_state else parent.remote_state
+        generates.update(parent.generates)
+        var_files = [*var_files, *parent.var_files]
+        deps.update(parent.deps)
+        dep_paths = [*dep_paths, *parent.dep_paths]
+    if child.inputs is not None:
+        if isinstance(inputs, values.Unknown) or isinstance(child.inputs, values.Unknown):
+            inputs = child.inputs if isinstance(child.inputs, values.Unknown) else inputs
+        elif inputs is None:
+            inputs = child.inputs
+        else:
+            strategies = {s for _p, s in parents}
+            inputs = _deep_merge(inputs, child.inputs) if "deep" in strategies else {**inputs, **child.inputs}
+    if child.incomplete and not isinstance(inputs, values.Unknown):
+        # an include we could not apply may override anything: the whole input set is UNRESOLVED
+        inputs = values.Unknown(child.incomplete)
+    child.inputs = inputs
+    if child.source is None:
+        child.source = source
+    if child.remote_state is None:
+        child.remote_state = remote_state
+    child.generates = {**generates, **child.generates}
+    child.var_files = [*var_files, *child.var_files]
+    child.deps = {**deps, **child.deps}
+    child.dep_paths = [*dep_paths, *child.dep_paths]
+    return child
+
+
+# ------------------------------------------------------------------ stack build
+
+
+@dataclass
+class StackBuild:
+    rel: str
+    name: str
+    node: NodeRecord
+    diags: list[DiagnosticRecord]
+    read_files: dict[str, bool]
+    module_dir: Path | None
+    generated: list[tuple[GenSpec, str]]
+    overrides: set[str]
+    allowed_dir: Path | None
+
+
+def serialize(value: Any) -> Any:
+    """Evaluated python value -> attribute text the shared resolver reads back."""
+    if isinstance(value, values.DepRef):
+        return "${" + value.expr + "}" if value.expr else '${tg_unresolved("dependency outputs used whole")}'
+    if isinstance(value, values.Unknown):
+        reason = re.sub(r"[^A-Za-z0-9 _.:()=-]", "", value.reason) or "unknown value"
+        return '${tg_unresolved("' + reason + '")}'
+    if isinstance(value, str):
+        return scrub_source(value).replace("${", "$${")
+    if isinstance(value, list):
+        return [serialize(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k).replace("${", "$${"): serialize(v) for k, v in value.items()}
+    return value
+
+
+def _unresolved_marker(reason: str) -> str:
+    return serialize(values.Unknown(reason))
+
+
+def _parses(text: str) -> bool:
+    from infragraph_slicer.tf_extractor import SERIALIZATION_OPTIONS
+
+    try:
+        hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
+    from infragraph_slicer.tf_extractor import _clean_dict, _outside_repo
+
+    rel = rel_posix(stack_dir, run.root)
+    name = run.name(rel)
+    hcl = stack_dir / STACK_FILE
+    hcl_rel = rel_posix(hcl, run.root)
+    sink = Sink(run)
+    cfg = _evaluate_file(run, hcl, Scope(hcl, stack_dir), sink, 0, allow_includes=True)
+    parsed = run.parse(hcl)
+    text = parsed.text
+    tf_line = _line_of(text, r"^\s*terraform\s*\{")
+    meta: dict[str, Any] = {"path": rel, "hcl": hcl_rel}
+    attrs: dict[str, Any] = {}
+    module_dir: Path | None = None
+    allowed_dir: Path | None = None
+    remote = False
+    source_text = ""
+    # -- source
+    src = cfg.source
+    if isinstance(src, values.Unknown):
+        remote = True
+        source_text = f"unresolved:{src.reason}"
+        sink.diag(hcl_rel, tf_line, "TG_SOURCE_UNRESOLVED", f"terraform.source is UNRESOLVED ({src.reason}); the module is unknown")
+        meta["source_kind"] = "unresolved"
+    elif isinstance(src, str):
+        parts = tg_source.parse_source(src)
+        meta.update({"source_raw": scrub_source(src), "source_kind": parts.kind, "ref": parts.ref, "subdir": parts.subdir})
+        if parts.kind == "local":
+            module_dir = Path(os.path.normpath(stack_dir / parts.base / parts.subdir))
+        else:
+            mapped = tg_source.map_remote(parts, run.options.module_sources)
+            if mapped is not None:
+                checkout, module_dir = mapped
+                meta["mapped_checkout"] = rel_posix(checkout, run.root)
+                allowed_dir = checkout
+                state = run.git_state(checkout)
+                sink.reads[f"g:{rel_posix(checkout, run.root)}"] = run.digest(f"g:{rel_posix(checkout, run.root)}")
+                problem = tg_source.check_ref(parts.ref, state, rel_posix(checkout, run.root))
+                if problem:
+                    if tg_source.is_mismatch(problem):
+                        problem += "; the checkout is not the pinned version, so its module is not followed"
+                        remote = True
+                        source_text = scrub_source(src)
+                        module_dir = allowed_dir = None
+                    sink.diag(hcl_rel, tf_line, "SOURCE_REF_MISMATCH", problem)
+            else:
+                remote = True
+                source_text = scrub_source(src)
+                sink.diag(hcl_rel, tf_line, "REMOTE_MODULE", f"remote module source not fetched: {scrub_source(src)}")
+    else:
+        has_tf = any(p.suffix == ".tf" for p in stack_dir.iterdir() if p.is_file())
+        if has_tf:
+            module_dir = stack_dir
+            meta["source_kind"] = "stack-dir"
+        else:
+            remote = True
+            meta["source_kind"] = "none"
+            sink.diag(hcl_rel, tf_line, "TG_NO_SOURCE", "no terraform.source and no .tf files in the stack directory; nothing to analyse")
+    if module_dir is not None:
+        module_dir = Path(os.path.normpath(module_dir))
+        if not module_dir.is_dir():
+            sink.diag(hcl_rel, tf_line, "MODULE_NOT_FOUND", f"module source directory not found: {rel_posix(module_dir, run.root)}")
+            remote = True
+            source_text = source_text or rel_posix(module_dir, run.root)
+            module_dir = None
+        elif (allowed_dir is None or not module_dir.resolve().is_relative_to(allowed_dir.resolve())) and _outside_repo(stack_dir, module_dir):
+            sink.diag(hcl_rel, tf_line, "MODULE_OUTSIDE_REPO", f"module source outside the enclosing repository, not followed: {rel_posix(module_dir, run.root)}")
+            remote = True
+            source_text = source_text or rel_posix(module_dir, run.root)
+            module_dir = None
+        else:
+            rel_mod = os.path.relpath(module_dir, stack_dir)
+            source_text = "./" if rel_mod == "." else (rel_mod if rel_mod.startswith("..") else f"./{rel_mod}")
+            run_key = f"d:{rel_posix(module_dir, run.root)}"
+            sink.reads[run_key] = run.digest(run_key)
+
+    if module_dir is None or module_dir.resolve() != stack_dir.resolve():
+        # Terragrunt copies the stack directory's own .tf files over the module
+        overlay = sorted(p.name for p in stack_dir.iterdir() if p.is_file() and p.suffix == ".tf")
+        if overlay:
+            meta["overlay"] = overlay
+            key = f"d:{rel}"
+            sink.reads[key] = run.digest(key)
+    attrs["source"] = source_text
+    attrs["remote"] = remote
+    if isinstance(src, str) and meta.get("source_kind") != "local":
+        attrs["registry_source"] = scrub_source(src)
+    # -- inputs
+    declared = run.declared_variables(module_dir) if module_dir is not None else None
+    bound: dict[str, Any] = {}
+    unbound: list[str] = []
+    inputs = cfg.inputs
+    if isinstance(inputs, dict):
+        for key, value in inputs.items():
+            if declared is not None and key not in declared:
+                unbound.append(str(key))
+            else:
+                bound[str(key)] = serialize(value)
+    elif isinstance(inputs, values.Unknown) and declared is not None:
+        marker = _unresolved_marker(f"inputs unresolved: {inputs.reason}")
+        bound = {n: marker for n in declared}
+    elif isinstance(inputs, values.Unknown):
+        meta["inputs_unresolved"] = inputs.reason
+    # -var-file overrides inputs (command line beats TF_VAR_); a file we cannot read may override anything
+    def _unread_var_file(reason: str) -> None:
+        nonlocal bound
+        if declared is not None:
+            marker = _unresolved_marker(reason)
+            bound = {n: marker for n in declared}
+        else:
+            meta["inputs_unresolved"] = reason
+
+    for item in cfg.var_files:
+        if isinstance(item, values.Unknown):
+            _unread_var_file(item.reason)
+            continue
+        vf = Path(os.path.normpath(Path(item) if Path(item).is_absolute() else stack_dir / item))
+        if not run.inside(vf):
+            sink.diag(hcl_rel, tf_line, "TG_OUTSIDE_BOUNDARY", f"var file is outside the sync boundary, not read: {item}")
+            _unread_var_file("var file outside the sync boundary")
+            continue
+        if not vf.is_file():
+            sink.probe(vf, False)
+            if not isinstance(item, OptionalPath):
+                sink.diag(hcl_rel, tf_line, "TG_READ_NOT_FOUND", f"var file not found: {item}")
+                _unread_var_file("var file not found")
+            continue
+        data = read_tfvars_file(vf)
+        sink.read(vf, data is not None)
+        if data is None:
+            sink.diag(hcl_rel, tf_line, "TG_PARSE_ERROR", f"var file cannot be parsed: {item}")
+            _unread_var_file("var file unreadable")
+            continue
+        for key, value in data.items():
+            if declared is None or key in declared:
+                bound[str(key)] = serialize(value)
+    if declared is not None:
+        for key, sensitive in declared.items():
+            if sensitive and key in bound:
+                bound[key] = REDACTED
+    attrs.update(_clean_dict(bound))
+    attrs["remote"] = remote
+    attrs["source"] = source_text
+    if isinstance(src, str) and meta.get("source_kind") != "local":
+        attrs["registry_source"] = scrub_source(src)
+    # -- metadata
+    deps_meta = []
+    for spec in cfg.deps.values():
+        deps_meta.append({
+            "name": spec.name, "kind": "dependency", "file": spec.file, "line": spec.line,
+            "config_path": rel_posix(Path(spec.config_path), run.root) if spec.config_path else None,
+            "target": spec.target, "unresolved": spec.unresolved,
+            "mock_outputs": _clean_dict({"v": serialize(spec.mock_outputs)})["v"] if spec.mock_outputs is not None else None,
+        })
+    for target, fname in cfg.dep_paths:
+        deps_meta.append({"name": "", "kind": "dependencies", "file": fname, "line": 1, "config_path": target, "target": target, "unresolved": "" if target else "unresolved", "mock_outputs": None})
+    meta["dependencies"] = deps_meta
+    meta["includes"] = cfg.includes
+    meta["inputs_unbound"] = sorted(unbound)
+    meta["var_files"] = [str(v) if isinstance(v, str) else "UNRESOLVED" for v in cfg.var_files]
+    if cfg.remote_state:
+        rs = serialize(cfg.remote_state)
+        meta["remote_state"] = _clean_dict(rs) if isinstance(rs, dict) else None
+    # -- generate blocks that are Terraform
+    generated: list[tuple[GenSpec, str]] = []
+    overrides: set[str] = set()
+    gen_meta = []
+    for gen in cfg.generates.values():
+        if gen.disabled:
+            if isinstance(gen.path, str) and gen.if_disabled == "remove":
+                overrides.add(Path(gen.path).name)  # Terragrunt deletes the file
+            gen_meta.append({"label": gen.label, "file": gen.file, "line": gen.line, "path": gen.path if isinstance(gen.path, str) else "UNRESOLVED", "parsed": False, "disabled": True})
+            continue
+        entry = {"label": gen.label, "file": gen.file, "line": gen.line, "path": gen.path if isinstance(gen.path, str) else "UNRESOLVED", "parsed": False}
+        gen_meta.append(entry)
+        if isinstance(gen.path, str) and gen.path.endswith(".tf") and isinstance(gen.contents, str) and not _parses(gen.contents):
+            # text we cannot read as Terraform must not replace a real module file: its resources would vanish
+            sink.diag(gen.file, gen.line, "TG_GENERATE_UNPARSED", f"generate {gen.label}: contents UNRESOLVED or not Terraform, not parsed; {Path(gen.path).name} is not treated as replaced")
+        elif isinstance(gen.path, str) and gen.path.endswith(".tf") and isinstance(gen.contents, str):
+            generated.append((gen, gen.contents))
+            entry["parsed"] = True
+            if gen.if_exists.startswith("overwrite"):
+                overrides.add(Path(gen.path).name)
+        elif isinstance(gen.path, str) and gen.path.endswith(".tf"):
+            sink.diag(gen.file, gen.line, "TG_GENERATE_UNPARSED", f"generate {gen.label}: contents UNRESOLVED, not parsed")
+    meta["generates"] = gen_meta
+    meta["gen_files"] = sorted({g.file for g, _c in generated})
+    meta["overrides"] = sorted(overrides | set(meta.get("overlay") or []))
+    meta["reads"] = [[k, v] for k, v in sorted(sink.reads.items())]
+    meta["options"] = run.options.fingerprint()
+    attrs[STACK_KEY] = meta
+    node = NodeRecord(
+        f"module.{name}", "module", "module", name, "", hcl_rel, tf_line,
+        max(tf_line, _line_of(text, r"^\s*terraform\s*\{[^}]*\}") if tf_line else 1), attrs,
+    )
+    return StackBuild(rel, name, node, sink.diags, sink.read_files, module_dir, generated, overrides, allowed_dir)
+
+
+def build_stack_safe(run: TgRun, stack_dir: Path) -> StackBuild:
+    """build_stack, but an unexpected evaluator failure still yields a stack node plus a diagnostic."""
+    try:
+        return build_stack(run, stack_dir)
+    except Exception as exc:  # noqa: BLE001 - untrusted input must never abort a sync
+        rel = rel_posix(stack_dir, run.root)
+        hcl_rel = rel_posix(stack_dir / STACK_FILE, run.root)
+        meta: dict[str, Any] = {
+            "path": rel, "hcl": hcl_rel, "source_kind": "unresolved", "dependencies": [], "includes": [],
+            "generates": [], "gen_files": [], "overrides": [], "inputs_unbound": [], "var_files": [],
+            "reads": [[f"f:{hcl_rel}", run.digest(f"f:{hcl_rel}")]], "options": run.options.fingerprint(),
+            "inputs_unresolved": f"evaluation failed: {type(exc).__name__}",
+        }
+        node = NodeRecord(
+            f"module.{run.name(rel)}", "module", "module", run.name(rel), "", hcl_rel, 1, 1,
+            {"source": "", "remote": True, STACK_KEY: meta},
+        )
+        diag = DiagnosticRecord(hcl_rel, 1, "TG_UNSUPPORTED", f"stack could not be evaluated ({type(exc).__name__}); its module is unknown")
+        return StackBuild(rel, run.name(rel), node, [diag], {hcl_rel: True}, None, [], set(), None)
+
+
+def stack_ids(nodes: list[NodeRecord]) -> dict[str, str]:
+    return {
+        str(n.attrs[STACK_KEY].get("path")): n.id
+        for n in nodes
+        if n.kind == "module" and isinstance(n.attrs.get(STACK_KEY), dict)
+    }
+
+
+def stack_graph_edges(nodes: list[NodeRecord]) -> tuple[list[Any], list[DiagnosticRecord]]:
+    """stack -> stack DEPENDS_ON edges from dependency blocks and `dependencies { paths }`."""
+    from infragraph_slicer.store import EdgeRecord
+
+    ids = stack_ids(nodes)
+    edges: list[Any] = []
+    diags: list[DiagnosticRecord] = []
+    for node in nodes:
+        meta = node.attrs.get(STACK_KEY) if node.kind == "module" else None
+        if not isinstance(meta, dict):
+            continue
+        seen: set[str] = set()
+        for dep in meta.get("dependencies") or []:
+            target = dep.get("target")
+            file, line = str(dep.get("file") or node.file), int(dep.get("line") or node.start_line)
+            attr = f"dependency.{dep['name']}" if dep.get("kind") == "dependency" else "dependencies"
+            if target is None:
+                continue
+            dst = ids.get(target)
+            if dst is None:
+                diags.append(DiagnosticRecord(file, line, "TG_DEPENDENCY_MISSING", f"{node.id}: dependency target has no terragrunt.hcl: {target}"))
+                continue
+            if dst in seen or dst == node.id:
+                continue
+            seen.add(dst)
+            edges.append(EdgeRecord(node.id, dst, "DEPENDS_ON", attr, file, line))
+    return edges, diags
+
+
+# ------------------------------------------------------------------ generated files
+
+
+def parse_generated(
+    run: TgRun, build: StackBuild, prefix: str
+) -> tuple[list[tuple[str, list[NodeRecord]]], list[DiagnosticRecord]]:
+    """Parse `generate` contents that are Terraform as extra files of the stack's module instance."""
+    from infragraph_slicer.tf_extractor import parse_tf_text
+
+    out: dict[str, list[NodeRecord]] = {}
+    diags: list[DiagnosticRecord] = []
+    for gen, contents in build.generated:
+        nodes, d = parse_tf_text(contents, gen.file, prefix, build.module_dir or run.root, None)
+        out.setdefault(gen.file, []).extend(replace(n, start_line=gen.line, end_line=gen.line) for n in nodes)
+        for item in d:
+            diags.append(DiagnosticRecord(gen.file, gen.line, "TG_GENERATE_UNPARSED", f"generate {gen.label}: {item.message}"))
+    return list(out.items()), diags
+
+
+# ------------------------------------------------------------------ query helpers
+
+
+def stack_paths(conn: sqlite3.Connection) -> dict[str, str]:
+    """stack relative path -> module node id."""
+    out: dict[str, str] = {}
+    for row in conn.execute("SELECT id, attrs_json FROM nodes WHERE kind = 'module' AND module_path = '' AND attrs_json LIKE ?", (f'%"{STACK_KEY}"%',)):
+        try:
+            meta = json.loads(row[1]).get(STACK_KEY)
+        except ValueError:
+            continue
+        if isinstance(meta, dict) and "path" in meta:
+            out[str(meta["path"])] = str(row[0])
+    return out
+
+
+_GLOB_CHARS = re.compile(r"[*?]")
+
+
+def translate_alias(conn: sqlite3.Connection, text: str | None, *, glob: bool = False) -> str | None:
+    """`stack.<relpath>[.rest]` -> `module.<name>[.rest]`; anything else is returned unchanged."""
+    if not text or not text.startswith("stack."):
+        return text
+    body = text[len("stack."):]
+    paths = stack_paths(conn)
+    for path in sorted(paths, key=len, reverse=True):
+        if body == path:
+            return paths[path]
+        if body.startswith(path + "."):
+            return paths[path] + body[len(path):]
+    if glob and _GLOB_CHARS.search(body):
+        return "module.stack_" + body.replace("/", "__")
+    return text
+
+
+def stack_summary(node: NodeRecord) -> dict[str, Any] | None:
+    meta = node.attrs.get(STACK_KEY)
+    if not isinstance(meta, dict):
+        return None
+    return {k: v for k, v in meta.items() if k not in ("reads", "options")}
