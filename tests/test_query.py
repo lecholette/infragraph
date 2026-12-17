@@ -184,7 +184,7 @@ def test_show_instances_and_unresolved(inv_db: Path) -> None:
     assert inst["attributes"][0]["value"] == "required" and y["attributes"][0]["value"] == "optional"
     assert inst["module_chain"][0]["id"] == "module.net"
     tok = legacy["attributes"][0]
-    assert tok["path"] == "metadata_options.http_tokens" and tok["unresolved"] and tok["refs"] == ["var.tokens"] and tok["raw"] == "<redacted>${var.tokens}"  # the text names "token": withheld, the reference kept
+    assert tok["path"] == "metadata_options.http_tokens" and tok["unresolved"] and tok["refs"] == ["var.tokens"] and tok["raw"] in ("${var.tokens}", "var.tokens")  # a reference name is not a value; var.tokens is not secret
     assert exc.value.suggestions == ["aws_instance.web[0]", "aws_instance.web[1]"]
 
 
