@@ -48,7 +48,8 @@ def _top_indegree(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 def _diagnostic_summary(conn: sqlite3.Connection) -> dict[str, Any]:
     rows = conn.execute(
-        "SELECT code, COUNT(*) AS c FROM diagnostics GROUP BY code ORDER BY code"
+        "SELECT code, COUNT(*) AS c FROM (SELECT DISTINCT file, line, code, message "
+        "FROM diagnostics) GROUP BY code ORDER BY code"
     ).fetchall()
     by_code = {str(r[0]): int(r[1]) for r in rows}
     return {"total": sum(by_code.values()), "by_code": by_code}

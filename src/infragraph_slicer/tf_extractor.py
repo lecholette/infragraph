@@ -609,11 +609,12 @@ def _module_meta(raw: Any) -> tuple[str, bool]:
 
 
 def _stored_modules(
-    conn: sqlite3.Connection, rel_path: str
+    conn: sqlite3.Connection, rel_path: str, prefix: str
 ) -> list[tuple[str, str, bool]]:
     rows = conn.execute(
-        "SELECT id, attrs_json FROM nodes WHERE file = ? AND kind = 'module'",
-        (rel_path,),
+        "SELECT id, attrs_json FROM nodes "
+        "WHERE file = ? AND module_path = ? AND kind = 'module'",
+        (rel_path, prefix),
     ).fetchall()
     out: list[tuple[str, str, bool]] = []
     for row in rows:
@@ -636,18 +637,18 @@ def _process_file(
     root_path: Path,
     path: Path,
     prefix: str,
-    stored_sha: dict[str, str],
+    stored_sha: dict[tuple[str, str], str],
     registry: dict[str, tuple[Path, str]],
 ) -> tuple[bool, list[tuple[str, str, bool]]]:
     rel = Path(os.path.relpath(path, root_path)).as_posix()  # modules may live above root (source = "../..")
     sha = sha256_file(path)
-    if stored_sha.get(rel) == sha:
-        return False, _stored_modules(conn, rel)
+    if stored_sha.get((rel, prefix)) == sha:
+        return False, _stored_modules(conn, rel, prefix)
     nodes, diags = parse_tf_file(path, rel, prefix, registry)
     parse_error = next((d for d in diags if d.code == "PARSE_ERROR"), None)
     error = parse_error.message if parse_error is not None else None
     record = FileRecord(rel, sha, parse_error is None, error)
-    store.replace_file(conn, record, nodes, [], diags)
+    store.replace_file(conn, record, nodes, [], diags, module_path=prefix)
     return True, _module_refs_from_nodes(nodes)
 
 
@@ -686,15 +687,17 @@ def _scan_dir(
     dir_path: Path,
     prefix: str,
     stack: tuple[Path, ...],
-    stored_sha: dict[str, str],
+    stored_sha: dict[tuple[str, str], str],
     seen: set[str],
     parsed: set[str],
+    reached: set[tuple[str, str]],
     registry: dict[str, tuple[Path, str]],
 ) -> list[tuple[Path, str, tuple[Path, ...]]]:
     items: list[tuple[Path, str, tuple[Path, ...]]] = []
     for path in _tf_files_in(dir_path):
         rel = Path(os.path.relpath(path, root_path)).as_posix()
         seen.add(rel)
+        reached.add((rel, prefix))
         was_parsed, modules = _process_file(
             conn, root_path, path, prefix, stored_sha, registry
         )
@@ -708,11 +711,13 @@ def _scan_dir(
 def _discover_and_parse(
     conn: sqlite3.Connection, root_path: Path, registry: dict[str, tuple[Path, str]]
 ) -> tuple[set[str], int, int]:
-    stored_sha = store.get_files(conn)
+    stored_pairs = store.get_file_prefixes(conn)
+    stored_sha = dict(stored_pairs)
     if store.get_meta(conn, "modules_json") != _registry_fingerprint(registry):
         stored_sha = {}  # module resolution changed: reparse everything
     seen: set[str] = set()
     parsed: set[str] = set()
+    reached: set[tuple[str, str]] = set()
     walked: set[tuple[Path, str]] = set()
     queue: list[tuple[Path, str, tuple[Path, ...]]] = [(root_path, "", ())]
     while queue:
@@ -723,9 +728,12 @@ def _discover_and_parse(
         stack = stack + (dir_path,)
         queue.extend(
             _scan_dir(
-                conn, root_path, dir_path, prefix, stack, stored_sha, seen, parsed, registry
+                conn, root_path, dir_path, prefix, stack, stored_sha, seen, parsed, reached, registry
             )
         )
+    unreached = [pair for pair in stored_pairs if pair not in reached]
+    if unreached:
+        store.delete_file_prefixes(conn, unreached)  # module call removed or dir unreachable
     return seen, len(parsed), len(seen - parsed)
 
 
@@ -740,9 +748,11 @@ def _reset_if_outdated(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM files")
     conn.execute("DELETE FROM nodes")
     conn.execute("DELETE FROM edges")
-    conn.execute("DELETE FROM diagnostics")
+    conn.execute("DROP TABLE IF EXISTS diagnostics")  # column set changed between versions
+    conn.execute("DROP TABLE IF EXISTS file_prefixes")
     conn.execute("DELETE FROM plan_data")
     conn.commit()
+    store.ensure_schema(conn)
 
 
 def _root_tfvars(root_path: Path) -> dict[str, Any]:

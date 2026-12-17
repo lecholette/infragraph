@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SCRIPT_SUFFIXES = frozenset({".sh", ".bash", ".mk", ".yml", ".yaml"})
 
 
@@ -63,7 +63,14 @@ CREATE TABLE IF NOT EXISTS diagnostics (
     file TEXT NOT NULL,
     line INTEGER NOT NULL DEFAULT 0,
     code TEXT NOT NULL,
-    message TEXT NOT NULL DEFAULT ''
+    message TEXT NOT NULL DEFAULT '',
+    module_path TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS file_prefixes (
+    path TEXT NOT NULL,
+    module_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    PRIMARY KEY (path, module_path)
 );
 CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file);
 CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
@@ -169,12 +176,32 @@ def replace_file(
     nodes: Sequence[NodeRecord],
     edges: Sequence[EdgeRecord],
     diagnostics: Sequence[DiagnosticRecord],
+    module_path: str | None = None,
 ) -> None:
-    """Replace all stored rows belonging to one file."""
+    """Replace stored rows belonging to one file.
+
+    With ``module_path`` set, only the rows of that (file, module_path) instance
+    are replaced, so one directory instantiated by several module calls keeps
+    every call's rows. ``None`` replaces every row of the file (scripts).
+    """
     path = file_record.path
-    conn.execute("DELETE FROM nodes WHERE file = ?", (path,))
-    conn.execute("DELETE FROM edges WHERE file = ?", (path,))
-    conn.execute("DELETE FROM diagnostics WHERE file = ?", (path,))
+    if module_path is None:
+        conn.execute("DELETE FROM nodes WHERE file = ?", (path,))
+        conn.execute("DELETE FROM edges WHERE file = ?", (path,))
+        conn.execute("DELETE FROM diagnostics WHERE file = ?", (path,))
+    else:
+        conn.execute(
+            "DELETE FROM nodes WHERE file = ? AND module_path = ?", (path, module_path)
+        )
+        conn.execute(
+            "DELETE FROM diagnostics WHERE file = ? AND module_path = ?",
+            (path, module_path),
+        )
+        conn.execute(
+            "INSERT INTO file_prefixes(path, module_path, sha256) VALUES(?, ?, ?) "
+            "ON CONFLICT(path, module_path) DO UPDATE SET sha256 = excluded.sha256",
+            (path, module_path, file_record.sha256),
+        )
     conn.execute(
         "INSERT INTO files(path, sha256, parsed_ok, error) VALUES(?, ?, ?, ?) "
         "ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, "
@@ -204,9 +231,35 @@ def replace_file(
         [(e.src, e.dst, e.kind, e.attr, e.file, e.line) for e in edges],
     )
     conn.executemany(
-        "INSERT INTO diagnostics(file, line, code, message) VALUES(?, ?, ?, ?)",
-        [(d.file, d.line, d.code, d.message) for d in diagnostics],
+        "INSERT INTO diagnostics(file, line, code, message, module_path) "
+        "VALUES(?, ?, ?, ?, ?)",
+        [(d.file, d.line, d.code, d.message, module_path or "") for d in diagnostics],
     )
+    conn.commit()
+
+
+def get_file_prefixes(conn: sqlite3.Connection) -> dict[tuple[str, str], str]:
+    """Return stored (file, module_path) -> sha256 of the content last parsed."""
+    rows = conn.execute("SELECT path, module_path, sha256 FROM file_prefixes").fetchall()
+    return {(str(r["path"]), str(r["module_path"])): str(r["sha256"]) for r in rows}
+
+
+def delete_file_prefixes(
+    conn: sqlite3.Connection, pairs: Iterable[tuple[str, str]]
+) -> None:
+    """Drop the rows of (file, module_path) instances no longer reached."""
+    for path, module_path in pairs:
+        conn.execute(
+            "DELETE FROM nodes WHERE file = ? AND module_path = ?", (path, module_path)
+        )
+        conn.execute(
+            "DELETE FROM diagnostics WHERE file = ? AND module_path = ?",
+            (path, module_path),
+        )
+        conn.execute(
+            "DELETE FROM file_prefixes WHERE path = ? AND module_path = ?",
+            (path, module_path),
+        )
     conn.commit()
 
 
@@ -216,6 +269,7 @@ def delete_stale_files(conn: sqlite3.Connection, removed: Iterable[str]) -> None
         conn.execute("DELETE FROM nodes WHERE file = ?", (path,))
         conn.execute("DELETE FROM edges WHERE file = ?", (path,))
         conn.execute("DELETE FROM diagnostics WHERE file = ?", (path,))
+        conn.execute("DELETE FROM file_prefixes WHERE path = ?", (path,))
     conn.commit()
 
 
@@ -284,7 +338,10 @@ def load_edges(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def load_diagnostics(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    rows = conn.execute("SELECT * FROM diagnostics").fetchall()
+    rows = conn.execute(
+        "SELECT * FROM diagnostics WHERE rowid IN "
+        "(SELECT MIN(rowid) FROM diagnostics GROUP BY file, line, code, message)"
+    ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -297,7 +354,11 @@ def count_nodes(conn: sqlite3.Connection) -> int:
 
 
 def count_diagnostics(conn: sqlite3.Connection) -> int:
-    return int(conn.execute("SELECT COUNT(*) FROM diagnostics").fetchone()[0])
+    row = conn.execute(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT file, line, code, message "
+        "FROM diagnostics)"
+    ).fetchone()
+    return int(row[0])
 
 
 def node_exists(conn: sqlite3.Connection, node_id: str) -> bool:
