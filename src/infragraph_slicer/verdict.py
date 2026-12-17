@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from infragraph_slicer import iam, values
+from infragraph_slicer import iam
 from infragraph_slicer.store import NodeRecord
 
 
@@ -29,22 +29,6 @@ def _literal(value: Any, expected: str) -> bool:
 
 def _literal_truth(value: Any) -> bool:
     return value is True or _literal(value, "true")
-
-
-def _zero_instance_node(graph: Any, node_id: str) -> NodeRecord | None:
-    node = graph.by_id.get(node_id.split("[", 1)[0])
-    if node is None or node.kind != "resource" or not values.has_static_repeat(node):
-        return None
-    return node if values.expand_instances(node, graph.resolver).zero else None
-
-
-def _p1_zero_instances(graph: Any, finding: Any) -> Any | None:
-    for node_id in [finding.anchor, *(hop.node for hop in finding.path)]:
-        node = _zero_instance_node(graph, node_id)
-        if node is not None:
-            why = "resource has literal zero instances (count = 0 or empty for_each)"
-            return _hop(node, node.start_line, why)
-    return None
 
 
 def _unresolved(statement: iam.Statement) -> bool:
@@ -321,11 +305,8 @@ def _template_disabled(graph: Any, template: NodeRecord) -> bool:
 
 
 def _literal_version(version: Any) -> bool:
-    if isinstance(version, bool):
-        return False
-    if isinstance(version, int):
-        return True
-    return isinstance(version, str) and "${" not in version
+    # Only $Latest is the version the template's current HCL describes.
+    return version == "$Latest"
 
 
 def _template_for_instance(graph: Any, variant: NodeRecord) -> NodeRecord | None:
@@ -393,8 +374,7 @@ def _p4_imds_disabled(graph: Any, finding: Any) -> Any | None:
 
 def mitigate(graph: Any, finding: Any) -> Any | None:
     return (
-        _p1_zero_instances(graph, finding)
-        or _p2_same_document_deny(graph, finding)
+        _p2_same_document_deny(graph, finding)
         or _p3_bucket_pab(graph, finding)
         or _p4_imds_disabled(graph, finding)
     )

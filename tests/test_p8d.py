@@ -64,13 +64,14 @@ def test_p8d_regression_public_policy_stays_active(
     assert finding.mitigation is None
 
 
-def test_p8d_p1_literal_zero_instance_is_mitigated(tmp_path: Path) -> None:
+def test_p8d_literal_zero_count_with_planned_instance_stays_active(
+    tmp_path: Path,
+) -> None:
+    # HCL says count = 0 but the plan creates [0]; the plan is what applies.
     result = _evaluate_fixture("p8d_p1_pos", tmp_path)
     finding = _finding(result, "EXP001", "aws_instance.zero")
-    assert finding.status == "mitigated"
-    assert finding.mitigation is not None
-    assert "zero instances" in finding.mitigation.why
-    assert finding.mitigation.file.endswith("main.tf")
+    assert finding.status == "active"
+    assert finding.mitigation is None
 
 
 def test_p8d_p1_nonliteral_zero_count_stays_active(tmp_path: Path) -> None:
@@ -151,6 +152,7 @@ def test_p8d_p4_enabled_mixed_or_unproven_imds_stays_active(
         "aws_launch_template.tpl_enabled",
         "aws_instance.via_enabled_template",
         "aws_instance.via_var_version",
+        "aws_instance.via_pinned_version",
         "aws_launch_template.tpl_mixed",
     ):
         finding = _finding(result, "HRD004", anchor)
@@ -161,7 +163,6 @@ def test_p8d_p4_enabled_mixed_or_unproven_imds_stays_active(
 @pytest.mark.parametrize(
     ("guard", "fixture", "rule_id", "anchor"),
     [
-        ("_p1_zero_instances", "p8d_p1_pos", "EXP001", "aws_instance.zero"),
         ("_p2_same_document_deny", "p8d_p2_pos", "EXP002", "aws_s3_bucket.b"),
         ("_p3_bucket_pab", "p8d_p3_pos", "EXP002", "aws_s3_bucket.b"),
         ("_p4_imds_disabled", "p8d_p4_pos", "HRD004", "aws_instance.own_disabled"),

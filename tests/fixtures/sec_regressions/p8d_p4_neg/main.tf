@@ -69,3 +69,13 @@ resource "aws_launch_template" "tpl_mixed" {
     http_tokens   = "optional"
   }
 }
+
+resource "aws_instance" "via_pinned_version" {
+  ami           = "ami-p8d"
+  instance_type = "t3.micro"
+
+  launch_template {
+    id      = aws_launch_template.tpl_disabled.id
+    version = 1
+  }
+}
