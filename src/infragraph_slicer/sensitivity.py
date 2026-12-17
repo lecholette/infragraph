@@ -42,6 +42,12 @@ SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 NON_SECRET_KEYS = frozenset({"http_tokens"})
+# raw expression text only: bare object keys (`pass`, `pwd`, `creds`, `db_pass`) have no anchor inside a larger text
+_RAW_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(?:pass|pwd|creds?)(?![A-Za-z0-9])", re.IGNORECASE)
+# IAM action and ARN literals name a service, not a secret: `secretsmanager:*`, `arn:...:secret:*`, `sts:ExternalId`
+_IAM_LITERAL_RE = re.compile(
+    r"\"(?:arn:[A-Za-z0-9*:/_.,=@+-]*|(?:secretsmanager|sts|ssm|kms|iam|s3|ec2|logs):[A-Za-z0-9*]+)\""
+)
 _SENSITIVE_FN_RE = re.compile(r"(?<![A-Za-z0-9_])sensitive\s*\(")
 _PLAIN_FLAG_RE = re.compile(r"^(?:\$\{)?\s*(?:true|false)\s*\}?$")
 _DEP_OUTPUT_RE = re.compile(r"\bdependency\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.([A-Za-z_][A-Za-z0-9_]*)")
@@ -598,7 +604,12 @@ class _Scrubber:
         """Fail-closed gate for stored raw expression text: kept verbatim only when nothing in it, string
         literals, heredoc bodies and object keys included, looks secret, it references nothing secret and it
         has no sensitive() call. No parsing: a substring match on the whole text, erring toward redacting."""
-        return SENSITIVE_KEY_RE.search(text) is not None or self._secret_expr(text)
+        probe = _IAM_LITERAL_RE.sub('""', text)
+        return (
+            SENSITIVE_KEY_RE.search(probe) is not None
+            or _RAW_KEY_RE.search(probe) is not None
+            or self._secret_expr(text)
+        )
 
     def scrub(self, value: Any) -> Any:
         if isinstance(value, dict):
@@ -614,7 +625,7 @@ class _Scrubber:
             return out
         if isinstance(value, list):
             return [self.scrub(item) for item in value]
-        if isinstance(value, str) and ("${" in value or "\n" in value) and self._redact_raw(value):  # expression or heredoc text
+        if isinstance(value, str) and ("${" in value or "%{" in value or "\n" in value) and self._redact_raw(value):  # expression or heredoc text
             return redact_keeping_refs(value)
         return value
 
