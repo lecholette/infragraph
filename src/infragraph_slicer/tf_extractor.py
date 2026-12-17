@@ -64,6 +64,16 @@ def _clean_value(value: Any) -> Any:
     return value
 
 
+_PLAIN_FLAG_RE = re.compile(r"^(?:\$\{)?\s*(?:true|false)\s*\}?$")
+
+
+def _is_plain_flag(value: Any) -> bool:
+    """A boolean is a switch, not a secret, whatever its attribute is called (numbers still redact)."""
+    if isinstance(value, bool):
+        return True
+    return isinstance(value, str) and _PLAIN_FLAG_RE.match(value) is not None
+
+
 def _clean_dict(body: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in body.items():
@@ -73,6 +83,7 @@ def _clean_dict(body: dict[str, Any]) -> dict[str, Any]:
             isinstance(key, str)
             and key not in NON_SECRET_KEYS
             and SENSITIVE_KEY_RE.search(key)
+            and not _is_plain_flag(value)
         ):
             out[unquote_label(key)] = REDACTED
         else:

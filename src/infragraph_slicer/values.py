@@ -38,6 +38,51 @@ class AccountArn:
         return f"{self.prefix}${{{self.source}}}{self.suffix}"
 
 
+class Unknown:
+    """An unknown leaf inside a resolved list or map.
+
+    Keys and lengths of a container stay known when only a leaf is unknown-after-apply.
+    A bare Unknown is never a Resolution value: `resolved()` turns it into UNRESOLVED.
+    Two Unknowns compare equal only so identical shapes de-duplicate; ==/!= on data holding
+    one is never decided (see `_apply_binary`).
+    """
+
+    __slots__ = ("reason",)
+
+    def __init__(self, reason: str = "unknown value") -> None:
+        self.reason = reason or "unknown value"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Unknown)
+
+    def __hash__(self) -> int:
+        return 0
+
+    def __repr__(self) -> str:
+        return f"Unknown({self.reason})"
+
+
+def has_unknown(value: Any) -> bool:
+    if isinstance(value, Unknown):
+        return True
+    if isinstance(value, dict):
+        return any(has_unknown(item) for item in value.values())
+    if isinstance(value, list):
+        return any(has_unknown(item) for item in value)
+    return False
+
+
+def _first_unknown(value: Any) -> Unknown | None:
+    if isinstance(value, Unknown):
+        return value
+    items = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    for item in items:
+        found = _first_unknown(item)
+        if found is not None:
+            return found
+    return None
+
+
 @dataclass(frozen=True)
 class ManagedRef:
     node_id: str
@@ -77,6 +122,9 @@ def _without_managed(result: Resolution) -> Resolution:
 def resolved(*items: Any) -> Resolution:
     if not items:
         return failed("no value")
+    for item in items:
+        if isinstance(item, Unknown):
+            return failed(item.reason)
     unique: list[Any] = []
     for item in items:
         if not any(_same_value(item, seen) for seen in unique):
@@ -112,6 +160,8 @@ CHAIN_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_-]*|\d+)|\[([^\]]*)\]")
 INT_RE = re.compile(r"^-?\d+$")
 FLOAT_RE = re.compile(r"^-?\d+\.\d+$")
 CALL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_:]*)\(")
+MISSING_ATTRIBUTE = "missing attribute"
+NO_INSTANCES = "no instances"
 MAX_DEPTH = 32
 MAX_RESOLVED_LEN = 4096
 MAX_STEPS = 10000
@@ -286,11 +336,22 @@ def _unquote_hcl(text: str) -> str:
     return text[1:-1] if len(text) >= 2 else text
 
 
+def _merge_outcomes(outcomes: list[Resolution]) -> Resolution:
+    items: list[Any] = []
+    for outcome in outcomes:
+        if outcome.unresolved:
+            return _without_managed(outcome)
+        items.extend(outcome.values)
+    return resolved(*items)
+
+
+def _leaf_options(item: Resolution) -> list[Any]:
+    """Options for a list element or map value; an unresolved one is an unknown leaf."""
+    return [Unknown(item.reason)] if item.unresolved else list(item.values)
+
+
 def _combine_resolution_lists(items: list[Resolution]) -> Resolution:
-    for item in items:
-        if item.unresolved:
-            return _without_managed(item)
-    combos = _product([list(item.values) for item in items])
+    combos = _product([_leaf_options(item) for item in items])
     if combos is None:
         return failed("choice budget")
     return resolved(*[list(combo) for combo in combos])
@@ -308,8 +369,22 @@ class ValueResolver:
         self._var_cache: dict[tuple[str, str], Resolution] = {}
         self._output_cache: dict[tuple[str, str], Resolution] = {}
         self._module_env_stack: list[tuple[str, dict[str, Any]]] = []
+        self._root_reads: set[str] | None = None
+        self._memo_off = 0
 
     def resolve(self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None) -> Resolution:
+        """Fully-known values only: anything holding an unknown leaf is UNRESOLVED."""
+        result = self.resolve_partial(node, value, env)
+        if result.unresolved:
+            return result
+        for item in result.values:
+            found = _first_unknown(item)
+            if found is not None:
+                return failed(found.reason)
+        return result
+
+    def resolve_partial(self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None) -> Resolution:
+        """Like `resolve`, but lists and maps may carry `Unknown` leaves (keys and lengths stay known)."""
         self._steps, self._limit_reason = 0, ""
         try:
             result = self._resolve_value(node, value, env or {}, 0)
@@ -328,13 +403,13 @@ class ValueResolver:
         return False
 
     def _store_memo(self, cache: dict[tuple[str, str], Resolution], key: tuple[str, str], result: Resolution) -> Resolution:
-        if not result.unresolved and not self._module_env_stack:
+        if not result.unresolved and not self._module_env_stack and not self._memo_off:
             cache[key] = result
         return result
 
     def _memo_get(self, cache: dict[tuple[str, str], Resolution], key: tuple[str, str]) -> Resolution | None:
         # Values seen under a module instance env depend on the whole env stack; never share them.
-        return None if self._module_env_stack else cache.get(key)
+        return None if self._module_env_stack or self._memo_off else cache.get(key)
 
     def _resolve_value(self, node: NodeRecord, value: Any, env: dict[str, Any], depth: int) -> Resolution:
         if not self._consume_step():
@@ -359,16 +434,29 @@ class ValueResolver:
         ])
 
     def _resolve_map(self, node: NodeRecord, value: dict[str, Any], env: dict[str, Any], depth: int) -> Resolution:
-        keys = list(value)
-        items = [self._resolve_value(node, value[key], env, depth + 1) for key in keys]
-        for item in items:
-            if item.unresolved:
-                return _without_managed(item)
-        combos = _product([list(item.values) for item in items])
+        keys: list[str] = []
+        for raw_key in value:
+            key = self._resolve_key(node, raw_key, env, depth + 1)
+            if isinstance(key, Resolution):
+                return key
+            keys.append(key)
+        items = [self._resolve_value(node, item, env, depth + 1) for item in value.values()]
+        combos = _product([_leaf_options(item) for item in items])
         if combos is None:
             return failed("choice budget")
         built = [{key: combo[index] for index, key in enumerate(keys)} for combo in combos]
         return resolved(*built)
+
+    def _resolve_key(self, node: NodeRecord, raw_key: Any, env: dict[str, Any], depth: int) -> str | Resolution:
+        """A map key written as an interpolation must resolve to one string, else the keys are unknown."""
+        if not isinstance(raw_key, str) or "${" not in raw_key:
+            return raw_key
+        result = self._resolve_string(node, raw_key, env, depth)
+        if result.unresolved:
+            return _without_managed(result)
+        if len(result.values) != 1 or not isinstance(result.values[0], (str, int, float)):
+            return failed("unknown value")
+        return str(result.values[0])
 
     def _resolve_string(self, node: NodeRecord, value: str, env: dict[str, Any], depth: int) -> Resolution:
         if "${" not in value:
@@ -404,6 +492,8 @@ class ValueResolver:
         literal = _literal_value(text)
         if literal is not INVALID:
             return resolved(literal)
+        if _is_single_string(text):
+            return self._resolve_string(node, text[1:-1], env, depth + 1)
         conditional = _split_ternary(text)
         if conditional is not None:
             return self._eval_conditional(node, conditional, env, depth + 1)
@@ -425,19 +515,20 @@ class ValueResolver:
         return resolved(*outcomes)
 
     def _eval_binary(self, node: NodeRecord, text: str, env: dict[str, Any], depth: int) -> Resolution | None:
-        if text.startswith("!") and not text.startswith("!="):
-            return _negate_resolution(self._eval_expr(node, text[1:], env, depth + 1))
-        found = _find_top_operator(text)
-        if found is None:
+        operands = _split_operator_chain(text)
+        if operands is None:
+            if text.startswith("!") and not text.startswith("!="):
+                return _negate_resolution(self._eval_expr(node, text[1:], env, depth + 1))
             return None
-        operator, index = found
-        left_expr = text[:index].strip()
-        right_expr = text[index + len(operator) :].strip()
-        if not left_expr or not right_expr:
+        exprs, operators = operands
+        if not all(exprs):
             return failed("unknown value")
-        left = self._eval_expr(node, left_expr, env, depth + 1)
-        right = self._eval_expr(node, right_expr, env, depth + 1)
-        return _apply_binary_resolution(operator, left, right)
+        # A same-precedence chain folds left in a loop, so a long `a || b || ...` costs one depth level.
+        result = self._eval_expr(node, exprs[0], env, depth + 1)
+        for operator, expr in zip(operators, exprs[1:]):
+            right = self._eval_expr(node, expr, env, depth + 1)
+            result = _apply_binary_resolution(operator, result, right)
+        return result
 
     def _eval_compound(self, node: NodeRecord, text: str, env: dict[str, Any], depth: int) -> Resolution:
         if text.startswith("[") and text.endswith("]"):
@@ -516,10 +607,7 @@ class ValueResolver:
                 return failed("for condition unresolved")
             if not match:
                 continue
-            item = self._eval_expr(node, parsed.result, iter_env, depth + 1)
-            if item.unresolved:
-                return _without_managed(item)
-            items.append(item)
+            items.append(self._eval_expr(node, parsed.result, iter_env, depth + 1))
         return _combine_resolution_lists(items)
 
     def _for_condition(self, node: NodeRecord, parsed: _ForSpec, env: dict[str, Any], depth: int) -> bool | None:
@@ -560,8 +648,27 @@ class ValueResolver:
             return self._eval_lookup(raw_args, node, env, depth)
         if lower == "try":
             return self._eval_try(raw_args, node, env, depth)
+        if raw_args and raw_args[-1].rstrip().endswith("..."):
+            return self._eval_spread_call(lower, raw_args, node, env, depth)
         args = [self._eval_expr(node, arg, env, depth + 1) for arg in raw_args]
         return _call_with_resolutions(lower, args)
+
+    def _eval_spread_call(self, name: str, raw_args: list[str], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
+        """f(a, list...): the final list expands into the call's arguments."""
+        fixed = [self._eval_expr(node, arg, env, depth + 1) for arg in raw_args[:-1]]
+        spread = self._eval_expr(node, raw_args[-1].rstrip()[:-3], env, depth + 1)
+        for arg in fixed:
+            if arg.unresolved:
+                return _without_managed(arg)
+        if spread.unresolved:
+            return _without_managed(spread)
+        outcomes: list[Resolution] = []
+        for candidate in spread.values:
+            if not isinstance(candidate, list):
+                return failed("unknown value")
+            items = [resolved(item) if not isinstance(item, Unknown) else Resolution((), item.reason) for item in candidate]
+            outcomes.append(_call_with_resolutions(name, [*fixed, *items]))
+        return _merge_outcomes(outcomes)
 
     def _eval_coalesce(self, name: str, raw_args: list[str], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
         for raw in raw_args:
@@ -576,12 +683,17 @@ class ValueResolver:
         return failed("unknown value")
 
     def _eval_try(self, raw_args: list[str], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
-        # try(a, ...) is a when a evaluates; an unresolved a may have errored, so the
-        # fallback arguments cannot be assumed: stay UNRESOLVED rather than guess.
+        # try(a, b) falls through only when `a` provably errors (absent attribute on a known object).
+        # An unresolved `a` may or may not have errored, so the fallback cannot be assumed.
         if not raw_args:
             return failed("unknown value")
-        first = self._eval_expr(node, raw_args[0], env, depth + 1)
-        return first if not first.unresolved else failed("unknown value")
+        for raw in raw_args:
+            result = self._eval_expr(node, raw, env, depth + 1)
+            if not result.unresolved:
+                return result
+            if result.reason != MISSING_ATTRIBUTE:
+                return failed("unknown value")
+        return failed("unknown value")
 
     def _eval_lookup(self, raw_args: list[str], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
         if len(raw_args) not in (2, 3):
@@ -711,6 +823,8 @@ class ValueResolver:
                     continue
                 with self.module_envs(stack):
                     envs, reason = self._module_envs(module, 0)
+                    if reason == NO_INSTANCES and self.zero_is_literal(module, module.attrs[kind]):
+                        continue
                 if reason:
                     nxt.append((head + seg, stack + ((mid, unknown_iter_env(kind, reason)),), why or f"{seg} instances unresolved: {reason}"))
                     continue
@@ -759,7 +873,8 @@ class ValueResolver:
                 outcomes.extend(value.values)
                 continue
             if value is INVALID:
-                return failed("unknown value")
+                certain = isinstance(base, dict) and len(combos) == 1
+                return failed(MISSING_ATTRIBUTE if certain else "unknown value")
             outcomes.append(value)
         return resolved(*outcomes)
 
@@ -781,19 +896,61 @@ class ValueResolver:
                 outcomes.extend(value.values)
                 continue
             if value is INVALID:
-                return failed("unknown value")
+                certain = isinstance(base, dict) and len(current.values) == 1
+                return failed(MISSING_ATTRIBUTE if certain else "unknown value")
             outcomes.append(value)
         return resolved(*outcomes)
 
     def _lookup_var(self, node: NodeRecord, name: str, depth: int) -> Resolution:
         target = self.by_id.get(join_id(node.module_path, f"var.{name}"))
         if target is None or target.kind != "variable": return failed("unknown value")
+        if self._root_reads is not None and not target.module_path: self._root_reads.add(name)
+        return self._with_type_defaults(target, self._lookup_var_raw(target, name, depth), depth)
+
+    def _lookup_var_raw(self, target: NodeRecord, name: str, depth: int) -> Resolution:
         active_env = self._active_module_env(target.module_path) if target.module_path else None
         if active_env is not None: return self._module_input_var(target, name, active_env, depth + 1)
         key = (target.module_path, name)
         cached = self._memo_get(self._var_cache, key)
         if cached is not None: return cached
         return self._store_memo(self._var_cache, key, self._resolve_var_target(target, name, depth + 1))
+
+    def _with_type_defaults(self, target: NodeRecord, result: Resolution, depth: int) -> Resolution:
+        """Fill `optional(T, default)` attributes the caller left out, as Terraform does."""
+        type_text = target.attrs.get("type")
+        if result.unresolved or not isinstance(type_text, str) or "optional(" not in type_text:
+            return result
+        shape = _parse_type(type_text)
+        if shape is None:
+            return result
+        return resolved(*[self._apply_type(target, shape, item, depth + 1) for item in result.values])
+
+    def _apply_type(self, target: NodeRecord, shape: _TypeShape, value: Any, depth: int) -> Any:
+        if isinstance(value, Unknown) or depth > MAX_DEPTH:
+            return value
+        if shape.element is not None:
+            if isinstance(value, dict):
+                return {key: self._apply_type(target, shape.element, item, depth + 1) for key, item in value.items()}
+            if isinstance(value, list):
+                return [self._apply_type(target, shape.element, item, depth + 1) for item in value]
+            return value
+        if shape.fields is None or not isinstance(value, dict):
+            return value
+        out = dict(value)
+        for name, field in shape.fields.items():
+            if name in out:
+                out[name] = self._apply_type(target, field.shape, out[name], depth + 1)
+            elif field.optional:
+                out[name] = self._apply_type(target, field.shape, self._optional_default(target, field, depth + 1), depth + 1)
+        return out
+
+    def _optional_default(self, target: NodeRecord, field: _TypeField, depth: int) -> Any:
+        if field.default is None:
+            return None
+        result = self._eval_expr(target, field.default, {}, depth)
+        if result.unresolved or len(result.values) != 1:
+            return Unknown(result.reason or "unknown value")
+        return result.values[0]
 
     def _module_input_var(self, target: NodeRecord, name: str, env: dict[str, Any], depth: int) -> Resolution:
         module = self.by_id.get(target.module_path)
@@ -837,7 +994,12 @@ class ValueResolver:
         envs: list[dict[str, Any]] = []
         for candidate in result.values:
             envs.extend(builder(candidate))
-        return (envs, "") if envs else ([], fallback)
+        if envs:
+            return envs, ""
+        kind = "count" if builder is _count_envs else "for_each"
+        if result.values and all(_iteration_zero(kind, c) for c in result.values):
+            return [], NO_INSTANCES
+        return [], fallback
 
     def _variable_default(self, target: NodeRecord, depth: int) -> Resolution:
         if "default" not in target.attrs:
@@ -876,16 +1038,21 @@ class ValueResolver:
         return self._resolve_value(target, target.attrs["value"], self._active_module_env(target.module_path) or {}, depth + 1)
 
     def zero_is_literal(self, node: NodeRecord, raw: Any) -> bool:
-        stack, seen = extract_refs(raw), set()
-        while stack:
-            ref = stack.pop()
-            if ref in seen: continue
-            seen.add(ref)
-            if not ref.startswith("local."): return False
-            target = self.by_id.get(join_id(node.module_path, f"local.{ref[6:]}"))
-            if target is None or "value" not in target.attrs: return False
-            stack.extend(extract_refs(target.attrs["value"]))
-        return True
+        """True when a zero count/for_each is fixed by the configuration text itself.
+
+        The expression is re-resolved without memoisation while noting which root-module
+        variables it reads. Locals, literals and variables of called modules (set by the call or
+        defaulted in the module) are fixed; a root-module variable can be overridden at plan time,
+        so a zero that depends on one stays a possibility.
+        """
+        saved_reads, self._root_reads = self._root_reads, set()
+        self._memo_off += 1
+        try:
+            result = self.resolve_partial(node, raw)
+            return not result.unresolved and not self._root_reads
+        finally:
+            self._memo_off -= 1
+            self._root_reads = saved_reads
 
 
 MAX_STATIC_INSTANCES = 512
@@ -955,6 +1122,11 @@ def _iteration_zero(kind: str, candidate: Any) -> bool:
     return isinstance(candidate, (dict, list)) and not for_each_items(candidate)
 
 
+def _has_unknown_key(candidate: Any) -> bool:
+    """A for_each list/set is keyed by its elements, so an unknown element leaves the keys unknown."""
+    return isinstance(candidate, list) and any(has_unknown(item) for item in candidate)
+
+
 def _zero_expansion(
     node: NodeRecord, raw: Any, result: Resolution, kind: str, resolver: ValueResolver
 ) -> InstanceExpansion | None:
@@ -971,7 +1143,9 @@ def expand_instances(
     if not kind:
         return InstanceExpansion(envs=(("", {}),))
     raw = node.attrs.get(kind)
-    result = resolver.resolve(node, raw)
+    result = resolver.resolve_partial(node, raw)
+    if not result.unresolved and kind == "for_each" and any(_has_unknown_key(c) for c in result.values):
+        result = failed("unknown for_each key")
     if result.unresolved:
         env = unknown_iter_env(kind, result.reason)
         return InstanceExpansion(
@@ -1025,6 +1199,65 @@ def instance_labels(
 
 def instance_text(labels: list[str] | str) -> str:
     return labels if isinstance(labels, str) else ",".join(labels)
+
+
+@dataclass(frozen=True)
+class _TypeField:
+    shape: _TypeShape
+    optional: bool
+    default: str | None
+
+
+@dataclass(frozen=True)
+class _TypeShape:
+    element: _TypeShape | None = None
+    fields: dict[str, _TypeField] | None = None
+
+
+_PRIMITIVE_TYPE = _TypeShape()
+_TYPE_CALL_RE = re.compile(r"^(map|list|set|object|optional)\((.*)\)$", re.DOTALL)
+
+
+def _parse_type(text: str) -> _TypeShape | None:
+    """Reduce a variable `type` expression to the parts that carry optional() defaults."""
+    body = text.strip()
+    if body.startswith("${") and body.endswith("}"):
+        body = body[2:-1].strip()
+    call = _TYPE_CALL_RE.match(body)
+    if call is None:
+        return _PRIMITIVE_TYPE
+    name, inner = call.group(1), call.group(2).strip()
+    if name in ("map", "list", "set"):
+        element = _parse_type(inner)
+        return None if element is None else _TypeShape(element=element)
+    if name == "optional":
+        return _parse_type(_split_top_level(inner)[0])
+    if not (inner.startswith("{") and inner.endswith("}")):
+        return None
+    fields: dict[str, _TypeField] = {}
+    for entry in _split_top_level(inner[1:-1]):
+        parsed = _split_map_entry(entry)
+        if parsed is None:
+            return None
+        key, type_text = parsed
+        field = _parse_field(type_text)
+        if field is None:
+            return None
+        fields[key.strip().strip('"')] = field
+    return _TypeShape(fields=fields)
+
+
+def _parse_field(text: str) -> _TypeField | None:
+    body = text.strip()
+    call = _TYPE_CALL_RE.match(body)
+    if call is None or call.group(1) != "optional":
+        shape = _parse_type(body)
+        return None if shape is None else _TypeField(shape, False, None)
+    parts = _split_top_level(call.group(2))
+    shape = _parse_type(parts[0])
+    if shape is None:
+        return None
+    return _TypeField(shape, True, parts[1].strip() if len(parts) > 1 else None)
 
 
 def _split_map_entry(entry: str) -> tuple[str, str] | None:
@@ -1212,6 +1445,25 @@ def _operator_at(text: str, index: int) -> str | None:
     return None
 
 
+def _split_operator_chain(text: str) -> tuple[list[str], list[str]] | None:
+    """Split on every top-level operator of the loosest precedence: operands and the operators between."""
+    found = _find_top_operator(text)
+    if found is None:
+        return None
+    level = _OPERATOR_PRECEDENCE[found[0]]
+    exprs: list[str] = []
+    operators: list[str] = []
+    cursor = 0
+    for operator, index in _top_operators(text):
+        if _OPERATOR_PRECEDENCE[operator] != level:
+            continue
+        exprs.append(text[cursor:index].strip())
+        operators.append(operator)
+        cursor = index + len(operator)
+    exprs.append(text[cursor:].strip())
+    return exprs, operators
+
+
 def _find_top_operator(text: str) -> tuple[str, int] | None:
     operators = _top_operators(text)
     if not operators:
@@ -1308,6 +1560,8 @@ def _apply_binary_resolution(
 
 
 def _apply_binary(operator: str, left: Any, right: Any) -> Any:
+    if operator in ("==", "!=") and (has_unknown(left) or has_unknown(right)):
+        return _compare_unknown(operator, left, right)
     if operator in ("&&", "||"):
         return _binary_logic(operator, left, right)
     if operator in ("==", "!="):
@@ -1318,6 +1572,16 @@ def _apply_binary(operator: str, left: Any, right: Any) -> Any:
     if operator == "-":
         return _binary_minus(left, right)
     return _compare_values(operator, left, right)
+
+
+def _compare_unknown(operator: str, left: Any, right: Any) -> Any:
+    # Data with an unknown leaf still has a known shape: a different type is never equal.
+    # Anything else (an unknown scalar, or equal shapes) is undecidable.
+    if isinstance(left, Unknown) or isinstance(right, Unknown):
+        return INVALID
+    if type(left) is not type(right):
+        return operator == "!="
+    return INVALID
 
 
 def _binary_plus(left: Any, right: Any) -> Any:
@@ -1366,14 +1630,12 @@ def _compare_values(operator: str, left: Any, right: Any) -> Any:
 def _combine_map_entries(
     entries: list[tuple[Resolution, Resolution]],
 ) -> Resolution:
-    items: list[Resolution] = []
+    items: list[list[Any]] = []
     for key, value in entries:
         if key.unresolved:
             return _without_managed(key)
-        if value.unresolved:
-            return _without_managed(value)
-        items.extend((key, value))
-    combos = _product([list(item.values) for item in items])
+        items.extend((list(key.values), _leaf_options(value)))
+    combos = _product(items)
     if combos is None:
         return failed("choice budget")
     built: list[dict[str, Any]] = []
@@ -1396,6 +1658,10 @@ def _call_with_resolutions(
         return failed("choice budget")
     outcomes: list[Any] = []
     for combo in combos:
+        if name not in _UNKNOWN_SAFE_FUNCTIONS:
+            found = _first_unknown(combo)
+            if found is not None:
+                return failed(found.reason)
         value = _call_function(name, combo)
         if value is INVALID:
             return failed("unknown value")
@@ -1595,9 +1861,31 @@ def _count_envs(value: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _string_end(text: str) -> int | None:
+    """Index of the quote closing the string literal that opens `text`, skipping `${...}` holes."""
+    index = 1
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+        elif char == "$" and text.startswith("${", index):
+            index = _template_end(text, index) + 1
+        elif char == '"':
+            return index
+        else:
+            index += 1
+    return None
+
+
+def _is_single_string(text: str) -> bool:
+    return len(text) >= 2 and text[0] == '"' and _string_end(text) == len(text) - 1
+
+
 def _literal_value(text: str) -> Any:
-    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+    if _is_single_string(text) and "${" not in text:
         return _unquote_hcl(text)
+    if text[:1] == '"':
+        return INVALID
     keyword = {"true": True, "false": False, "null": None}.get(text, INVALID)
     if keyword is not INVALID:
         return keyword
@@ -1659,7 +1947,18 @@ FUNCTIONS: dict[str, Callable[[list[Any]], Any]] = {
     "slice": lambda args: _slice(args),
     "sort": lambda args: _sort(args),
     "contains": lambda args: _contains(args),
+    "anytrue": lambda args: _any_all_true(args, any_=True),
+    "alltrue": lambda args: _any_all_true(args, any_=False),
+    "zipmap": lambda args: _zipmap(args),
+    "setproduct": lambda args: _setproduct(args),
 }
+
+
+# Functions whose result does not depend on the value of an unknown list element or map leaf.
+_UNKNOWN_SAFE_FUNCTIONS = frozenset({
+    "length", "keys", "values", "merge", "concat", "flatten", "tolist", "element", "slice",
+    "zipmap", "setproduct", "anytrue", "alltrue",
+})
 
 
 def _call_function(name: str, args: list[Any]) -> Any:
@@ -1671,6 +1970,45 @@ def _call_function(name: str, args: list[Any]) -> Any:
 
 def _as_list(args: list[Any]) -> Any:
     return list(args[0]) if len(args) == 1 and isinstance(args[0], list) else INVALID
+
+
+def _any_all_true(args: list[Any], *, any_: bool) -> Any:
+    if len(args) != 1 or not isinstance(args[0], list):
+        return INVALID
+    decisive, unknown = False, None
+    for item in args[0]:
+        if isinstance(item, Unknown):
+            unknown = item
+        elif isinstance(item, bool):
+            decisive = decisive or item is any_
+        else:
+            return INVALID
+    if decisive:
+        return any_
+    return unknown if unknown is not None else not any_
+
+
+def _zipmap(args: list[Any]) -> Any:
+    if len(args) != 2 or not isinstance(args[0], list) or not isinstance(args[1], list):
+        return INVALID
+    keys, items = args
+    if len(keys) != len(items) or not all(isinstance(key, (str, int)) and not isinstance(key, bool) for key in keys):
+        return INVALID
+    return {str(key): item for key, item in zip(keys, items)}
+
+
+def _setproduct(args: list[Any]) -> Any:
+    if not args or not all(isinstance(arg, list) for arg in args):
+        return INVALID
+    size = 1
+    for arg in args:
+        size *= len(arg)
+        if size > MAX_RANGE_LEN:
+            raise _LimitExceeded("length cap")
+    combos: list[list[Any]] = [[]]
+    for arg in args:
+        combos = [combo + [item] for combo in combos for item in arg]
+    return combos
 
 
 def _length(args: list[Any]) -> Any:
