@@ -109,6 +109,7 @@ class Need:
     pairs: dict[str, set[str]] = field(default_factory=dict)  # module subdir -> stacks that use it
     forms: Counter[str] = field(default_factory=Counter)  # spelling of the repo URL as written -> uses
     nested: bool = False
+    forms_withheld: int = 0  # uses whose spelling carried credentials: counted, never stored
 
     @property
     def subdirs(self) -> set[str]:
@@ -120,6 +121,14 @@ class Need:
 
     def add(self, subdir: str, stacks: set[str]) -> None:
         self.pairs.setdefault(subdir, set()).update(stacks)
+
+    def add_form(self, raw: str) -> None:
+        """Record one spelling of the repo URL. Only a spelling that scrubs to itself (no userinfo but the ssh login
+        `git`) is kept; any other is dropped and counted, so no credential reaches the report, console or args."""
+        if tg_source.scrub_source(raw) == raw:
+            self.forms[raw] += 1
+        else:
+            self.forms_withheld += 1
 
 
 @dataclass
@@ -214,8 +223,18 @@ def discover(live: Path, work: Path, scan_db: Path | None, rescan: bool) -> Disc
         key = (identity, parts.ref)
         need = needs.setdefault(key, Need(identity, parts.ref))
         need.add(parts.subdir, {stack})
-        need.forms[_form_of(parts)] += 1
+        need.add_form(_form_of(parts))
     return Discovery(needs, dict(counts), reused, db, time.monotonic() - start)
+
+
+def _shown(ref: str | None) -> str | None:
+    """A ref as it may be printed or stored (a non-plain ref may smuggle a secret)."""
+    return tg_source.SourceParts("", "git", "", "", "", {"ref": ref} if ref else {}).shown_ref
+
+
+def _shown_joined(ref: str | None) -> str | None:
+    """`_shown` for a failure's ref, which may be several refs joined by commas."""
+    return None if ref is None else ",".join(str(_shown(r) or "") for r in ref.split(","))
 
 
 def _form_of(parts: tg_source.SourceParts) -> str:
@@ -723,7 +742,7 @@ def run(args: argparse.Namespace) -> int:
                     mark = (identity, commit, ref, ident, form + "//" + sub)
                     if mark not in forms_seen:
                         forms_seen.add(mark)
-                        nd.forms[form] += 1
+                        nd.add_form(form)
             now = signature()
             if now == before:
                 break
@@ -757,7 +776,7 @@ def run(args: argparse.Namespace) -> int:
         naive += full_bytes * len(plan.refs)
         will_write = full_bytes if method == "full" else sel_bytes
         commit_rows.append({
-            "repo": identity, "commit": commit, "refs": sorted(plan.refs), "stacks": len(plan.stacks), "dirs": dirs,
+            "repo": identity, "commit": commit, "refs": sorted({str(_shown(r) or "") for r in plan.refs}), "stacks": len(plan.stacks), "dirs": dirs,
             "dir_count": len(dirs), "files": sel_files, "est_bytes": will_write, "full_tree_bytes": full_bytes,
             "dest": str(dest), "reused": _reusable(dest, commit, dirs, method), "escaped_relative_refs": plan.escaped,
             "_plan": plan,
@@ -809,7 +828,7 @@ def run(args: argparse.Namespace) -> int:
         if args.all_forms:
             spellings = sorted({f for f in needs[(identity, ref)].forms} | {identity})
         for spelling in spellings:
-            mappings[f"{spelling}@{ref}"] = str(dest)
+            mappings[f"{spelling}@{_shown(ref)}"] = str(dest)
     lines = [f"--module-source={p}={d}" for p, d in sorted(mappings.items())]
     if not args.no_substitute:
         subs = {ident for ident in clone_objs if clone_objs[ident].valid and (
@@ -838,6 +857,7 @@ def run(args: argparse.Namespace) -> int:
         "method": method,
         "discovery": {
             "db": str(disc.db), "reused_scan": disc.reused, "seconds": round(disc.seconds, 2), **disc.counts,
+            "forms_withheld": sum(nd.forms_withheld for nd in needs.values()),
             "distinct_repos": len({k[0] for k in needs}), "distinct_repo_refs": len(needs),
         },
         "repos": [
@@ -847,14 +867,15 @@ def run(args: argparse.Namespace) -> int:
                 "clone_ok": clone_objs[ident].valid if ident in clone_objs else False,
                 "fetched": fetched.get(ident, ""),
                 "forms": dict(sum((nd.forms for k, nd in needs.items() if k[0] == ident), Counter())),
-                "refs": sorted({k[1] or "(none)" for k in needs if k[0] == ident}),
+                "refs": sorted({str(_shown(k[1]) or "(none)") for k in needs if k[0] == ident}),
+                "forms_withheld": sum(nd.forms_withheld for k, nd in needs.items() if k[0] == ident),
                 "stacks": len({s for k, nd in needs.items() if k[0] == ident for s in nd.stacks}),
             }
             for ident in sorted({k[0] for k in needs} | set(clones))
         ],
         "refs": [
             {
-                "repo": ident, "ref": ref, "commit": commit, "kind": kind,
+                "repo": ident, "ref": _shown(ref), "commit": commit, "kind": kind,
                 "stacks": len(needs[(ident, ref)].stacks), "nested": needs[(ident, ref)].nested,
             }
             for (ident, ref), (commit, kind) in sorted(resolved.items(), key=lambda kv: (kv[0][0], kv[0][1] or ""))
@@ -862,7 +883,7 @@ def run(args: argparse.Namespace) -> int:
         "commits": commit_rows,
         "failures": [
             {
-                "code": f.code, "repo": f.identity, "ref": f.ref, "detail": f.detail, "stacks": len(f.stacks),
+                "code": f.code, "repo": f.identity, "ref": _shown_joined(f.ref), "detail": f.detail, "stacks": len(f.stacks),
                 "example_stacks": _example(f.stacks), "nested": f.nested,
             }
             for f in sorted(failures, key=lambda f: (FAILURE_CODES.index(f.code), f.identity, f.ref or ""))
@@ -893,7 +914,7 @@ def run(args: argparse.Namespace) -> int:
                 break
             shown += 1
             ex = ", ".join(safe_inline(s, 60) for s in _example(f.stacks, 2))
-            print(f"  {f.code} {safe_inline(f.identity, 80)} ref={safe_inline(f.ref, 60)}: {len(f.stacks)} stacks (e.g. {ex}) {safe_inline(f.detail, 100)}")
+            print(f"  {f.code} {safe_inline(f.identity, 80)} ref={safe_inline(_shown_joined(f.ref), 60)}: {len(f.stacks)} stacks (e.g. {ex}) {safe_inline(f.detail, 100)}")
     if unpinned:
         print("unpinned (no ?ref=): " + ", ".join(f"{safe_inline(i, 60)} {len(s)} stacks" for i, s in unpinned.items()))
     unused = report["unused_repo_args"]

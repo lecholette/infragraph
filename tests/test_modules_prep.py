@@ -299,3 +299,57 @@ def test_a_clone_hook_does_not_run_during_checkout(tmp_path: Path) -> None:
     hook.chmod(0o755)
     assert main(_args(info, tmp_path / "w")) == 0
     assert not (tmp_path / "HOOK_RAN").exists()
+
+
+CANARY_SOURCES = {
+    "userinfo": "https://user:CANARY@github.com/acme/infra-modules.git//modules/m000?ref=v1.0.0",
+    "token": "git::https://github.com/acme/infra-modules.git//modules/m001?token=CANARY&ref=v1.0.0",
+    "encoded": "git::https://github.com/acme/infra-modules.git//modules/m002?tok%65n=CANARY&ref=v1.0.0",
+    "badref": "git::https://github.com/acme/infra-modules.git//modules/m003?ref=v1/CANARY%3Fx",
+}
+
+
+def test_source_spellings_and_refs_are_scrubbed_everywhere(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    info = _build(tmp_path, stacks=26)
+    live = Path(str(info["live"]))
+    for name, source in CANARY_SOURCES.items():
+        sdir = live / "prod" / "canary" / name
+        sdir.mkdir(parents=True)
+        (sdir / "terragrunt.hcl").write_text(f'terraform {{\n  source = "{source}"\n}}\n')
+    out = tmp_path / "w"
+    assert main(_args(info, out, "--all-forms", "--no-substitute")) == 0
+    captured = capsys.readouterr()
+    args_file = out / "module_sources.args"
+    for label, text in (
+        ("report", (out / "prepare_report.json").read_text()), ("stdout", captured.out),
+        ("stderr", captured.err), ("args", args_file.read_text()),
+    ):
+        assert "CANARY" not in text, label
+    report = _report(out)
+    assert sum(r["forms_withheld"] for r in report["repos"]) == report["discovery"]["forms_withheld"]
+    lines = args_file.read_text().splitlines()
+    assert any(line.startswith("--module-source=github.com/acme/infra-modules@v1.0.0=") for line in lines)
+    # the mapping still resolves the stacks whose spelling or query was sensitive
+    db = tmp_path / "g.db"
+    assert main(["sync", str(live), "--db", str(db), *args_file.read_text().split()]) == 0
+    conn = sqlite3.connect(db)
+    for name in ("userinfo", "token", "encoded"):
+        left = conn.execute(
+            "select count(*) from diagnostics where code = 'REMOTE_MODULE' and file like ?", (f"%/canary/{name}/%",)
+        ).fetchone()[0]
+        assert left == 0, name
+
+
+def test_spellings_with_credentials_are_withheld_and_refs_shown_plain() -> None:
+    need = modules_prep.Need("github.com/acme/infra-modules", "v1")
+    for raw in (
+        "https://user:CANARY@github.com/acme/infra-modules.git", "git::https://tok@github.com/acme/infra-modules.git",
+        "git@github.com:acme/infra-modules.git", "git::ssh://git@github.com/acme/infra-modules.git",
+        "github.com/acme/infra-modules",
+    ):
+        need.add_form(raw)
+    assert need.forms_withheld == 2 and len(need.forms) == 3
+    assert not any("CANARY" in f or "tok@" in f for f in need.forms)
+    assert modules_prep._shown("v1.2.3") == "v1.2.3" and modules_prep._shown(None) is None
+    assert modules_prep._shown("v1/CANARY?x&y") == "<redacted>"
+    assert modules_prep._shown_joined("a,v1/CANARY?x") == "a,<redacted>"
