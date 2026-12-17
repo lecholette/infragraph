@@ -359,13 +359,31 @@ def test_scrub_source_keeps_plain_ssh_user() -> None:
 
 
 def test_is_stale_still_tracks_script_dirs(tmp_path: Path) -> None:
+    # scripts are tracked in every dir: a changed or new script is stale
     root = tmp_path / "plain"
     _w(root / "scripts" / "run.sh", "#!/bin/sh\necho hi\n")
     db = tmp_path / "g.db"
     sync_root(root, db)
-    _w(root / "scripts" / "main.tf", 'resource "aws_s3_bucket" "n" {}\n')
+    _w(root / "scripts" / "run.sh", "#!/bin/sh\naws s3 ls\n")
+    _w(root / "scripts" / "new.sh", "#!/bin/sh\necho\n")
     conn = store.connect(db)
     try:
-        assert "scripts/main.tf" in store.is_stale(conn, root)
+        assert {"scripts/run.sh", "scripts/new.sh"} <= set(store.is_stale(conn, root))
+    finally:
+        conn.close()
+
+
+def test_a_tf_beside_a_script_that_sync_never_parses_is_not_stale(tmp_path: Path) -> None:
+    # sync parses .tf only in the root and in called module dirs; a script dir is not a module dir.
+    # Reporting its .tf as changed made every query fail forever: a re-sync never indexes it.
+    root = tmp_path / "plain"
+    _w(root / "scripts" / "run.sh", "#!/bin/sh\necho hi\n")
+    _w(root / "scripts" / "main.tf", 'resource "aws_s3_bucket" "n" {}\n')
+    db = tmp_path / "g.db"
+    sync_root(root, db)
+    conn = store.connect(db)
+    try:
+        assert "scripts/main.tf" not in store.get_files(conn)  # sync really does not parse it
+        assert store.is_stale(conn, root) == []
     finally:
         conn.close()

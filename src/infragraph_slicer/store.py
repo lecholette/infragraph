@@ -468,8 +468,8 @@ def _is_stale(conn: sqlite3.Connection, root_path: Path, boundary: Path, extra: 
 
     changed.update(terragrunt.stale_reads(conn, root_path, extra))
     tracked_dirs = {
-        Path(rel).parent.as_posix() for rel in stored if not rel.endswith((".hcl", ".tfvars", ".json"))
-    } | {"."}
+        Path(rel).parent.as_posix() for rel in stored if rel.endswith(".tf")
+    } | {"."}  # only parsed .tf marks a module dir: scripts are collected from every dir, .tf only from module dirs
     for dirpath, dirnames, filenames in os.walk(root_path):
         dirnames[:] = [
             d
