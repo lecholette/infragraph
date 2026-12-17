@@ -359,6 +359,9 @@ def _combine_resolution_lists(items: list[Resolution]) -> Resolution:
     return resolved(*[list(combo) for combo in combos])
 
 
+TFVARS_UNREADABLE = "\x00tfvars_unreadable"  # root_tfvars marker: a tfvars file could not be read
+
+
 class ValueResolver:
     def __init__(
         self, by_id: dict[str, NodeRecord], root_tfvars: dict[str, Any] | None = None
@@ -985,6 +988,8 @@ class ValueResolver:
         if self._sensitive_variable(target, name): return failed("sensitive variable")
         module = self.by_id.get(target.module_path) if target.module_path else None
         if module is not None and name in module.attrs: return self._module_variable(module, name, depth)
+        if not target.module_path and self.root_tfvars.get(TFVARS_UNREADABLE):
+            return failed("a tfvars file could not be parsed")
         if not target.module_path and name in self.root_tfvars:
             return self._resolve_value(target, self.root_tfvars[name], {}, depth + 1)
         return self._variable_default(target, depth + 1)

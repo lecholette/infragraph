@@ -57,6 +57,7 @@ class SyncContext:
     boundary: Path
     budget: SyncBudget = field(default_factory=SyncBudget)
     rejections: dict[str, tuple[str, str]] = field(default_factory=dict)  # rel path -> (code, message)
+    notes: dict[str, tuple[str, str]] = field(default_factory=dict)  # non-confinement diagnostics
     sensitive_dirs: dict[Path, frozenset[str]] = field(default_factory=dict)
 
 

@@ -365,6 +365,10 @@ def _read_block(
         force_keys = frozenset(
             key for key in node.attrs if f"{node.id}.var.{key}" in sensitive_ids
         )
+    # whatever was redacted at sync (for_each feeding a sensitive input, a sensitive output's value)
+    force_keys |= frozenset(
+        key for key, value in node.attrs.items() if isinstance(value, str) and value.startswith("<redacted>")
+    )
     return _redact_text(text, force_keys, sensitive_ref)
 
 

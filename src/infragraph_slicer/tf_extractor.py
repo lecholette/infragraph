@@ -15,7 +15,7 @@ import hcl2
 from lark.exceptions import LarkError
 
 from infragraph_slicer import __version__
-from infragraph_slicer import cli_extractor, confine, plan_ingest, store
+from infragraph_slicer import cli_extractor, confine, plan_ingest, store, values
 from infragraph_slicer.refs import extract_refs_with_meta
 from infragraph_slicer.store import (
     DiagnosticRecord,
@@ -41,6 +41,18 @@ DERIVED_CODES = (
     "CLI_DYNAMIC_ARG",
     "CLI_UNRESOLVED_TARGET",
 )
+
+
+def safe_parse_message(exc: BaseException) -> str:
+    """A parse-failure description that never quotes source text (it may sit next to a secret)."""
+    if isinstance(exc, UnicodeDecodeError):
+        return "file is not valid UTF-8"
+    where = ""
+    line = getattr(exc, "line", None)
+    column = getattr(exc, "column", None)
+    if isinstance(line, int) and line > 0:
+        where = f" at line {line}" + (f", column {column}" if isinstance(column, int) and column > 0 else "")
+    return f"syntax error ({type(exc).__name__}){where}"
 
 
 def unquote_label(value: str) -> str:
@@ -106,7 +118,7 @@ def _clean_dict(body: dict[str, Any]) -> dict[str, Any]:
             and SENSITIVE_KEY_RE.search(key)
             and not _is_plain_flag(value)
         ):
-            out[unquote_label(key)] = REDACTED
+            out[unquote_label(key)] = redact_keeping_refs(value)
         else:
             out[str(key)] = _clean_value(value)
     return out
@@ -199,6 +211,9 @@ def _collect_simple(
             if singular_type == "variable" and attrs.get("sensitive") is True:
                 if "default" in attrs:
                     attrs["default"] = REDACTED
+            if singular_type == "output" and attrs.get("sensitive") is True and "value" in attrs:
+                if not is_redacted(attrs["value"]):
+                    attrs["value"] = redact_keeping_refs(attrs["value"])
             id_kind = "var" if kind == "variable" else kind
             nodes.append(
                 _make_node(
@@ -443,7 +458,7 @@ def parse_tf_bytes(
         text = raw.decode("utf-8")
         data = hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
     except Exception as exc:  # noqa: BLE001 - untrusted input must never raise
-        return [], [DiagnosticRecord(rel_path, 0, "PARSE_ERROR", str(exc))]
+        return [], [DiagnosticRecord(rel_path, 0, "PARSE_ERROR", safe_parse_message(exc))]
     diagnostics: list[DiagnosticRecord] = []
     nodes: list[NodeRecord] = []
     nodes += _collect_typed(data.get("resource"), "resource", module_prefix, rel_path)
@@ -747,6 +762,15 @@ def _process_file(
     return True, _module_refs_from_nodes(nodes)
 
 
+TFVARS_PARSE_ERROR = "TFVARS_PARSE_ERROR"
+
+
+def _note_diagnostic(rel: str, code: str, message: str) -> None:
+    ctx = confine.current()
+    if ctx is not None:
+        ctx.notes[rel] = (code, message)
+
+
 def _note_rejection(rel: str, read: confine.ConfinedRead) -> None:
     ctx = confine.current()
     if ctx is not None:
@@ -897,10 +921,15 @@ def _root_tfvars(root_path: Path, sensitive_names: frozenset[str] = frozenset())
         try:
             text = read.data.decode("utf-8")
             data = json.loads(text) if path.suffix == ".json" else hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, LarkError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, LarkError) as exc:
+            _note_diagnostic(path.name, TFVARS_PARSE_ERROR, f"{path.name}: {safe_parse_message(exc)}")
+            merged[values.TFVARS_UNREADABLE] = True  # which variables it set is unknown
             continue
         if isinstance(data, dict):
             merged.update(_clean_dict(data))
+        else:
+            _note_diagnostic(path.name, TFVARS_PARSE_ERROR, f"{path.name}: not a map of variable values")
+            merged[values.TFVARS_UNREADABLE] = True
     for name in sensitive_names:
         if name in merged:
             merged[name] = redact_keeping_refs(merged[name])  # declared sensitive: never persisted
@@ -908,37 +937,64 @@ def _root_tfvars(root_path: Path, sensitive_names: frozenset[str] = frozenset())
 
 
 def _redact_sensitive_inputs(conn: sqlite3.Connection) -> frozenset[str]:
-    """Replace every value assigned to a sensitive child variable with the redaction marker.
+    """Replace every value that feeds a sensitive variable with the redaction marker.
 
-    Runs before the graph is recomputed so no module-call input persists in the clear."""
+    A module-call input bound to a sensitive child variable is redacted, and so is whatever
+    feeds it: a variable it references is marked sensitive too (so its default and tfvars value
+    are redacted), and a `for_each` whose key or value reaches the input is redacted so no
+    instance label carries the secret. Taint is followed to a fixed point up the module tree.
+    Runs before the graph is recomputed so none of it persists in the clear."""
     rows = conn.execute(
         "SELECT id, kind, module_path, attrs_json FROM nodes WHERE kind IN ('variable', 'module')"
     ).fetchall()
-    parsed: list[tuple[str, str, dict[str, Any]]] = []
-    sensitive_ids: set[str] = set()
-    for node_id, kind, _module_path, raw in rows:
-        attrs: Any = json.loads(raw or "{}")
-        attrs = attrs if isinstance(attrs, dict) else {}
-        parsed.append((str(node_id), str(kind), attrs))
-        if kind == "variable" and attrs.get("sensitive") is True:
-            sensitive_ids.add(str(node_id))
-    for node_id, kind, attrs in parsed:
-        if kind == "variable" and attrs.get("sensitive") is True and "default" in attrs:
-            if not is_redacted(attrs["default"]):
-                attrs["default"] = redact_keeping_refs(attrs["default"])
-                conn.execute("UPDATE nodes SET attrs_json = ? WHERE id = ?", (json.dumps(attrs), node_id))
-            continue
-        if kind != "module":
-            continue
+    attrs_by_id: dict[str, dict[str, Any]] = {}
+    kinds: dict[str, str] = {}
+    mod_path: dict[str, str] = {}
+    for node_id, kind, module_path, raw in rows:
+        parsed: Any = json.loads(raw or "{}")
+        attrs_by_id[str(node_id)] = parsed if isinstance(parsed, dict) else {}
+        kinds[str(node_id)] = str(kind)
+        mod_path[str(node_id)] = str(module_path or "")
+    dirty: set[str] = set()
+    sensitive_ids = {i for i, k in kinds.items() if k == "variable" and attrs_by_id[i].get("sensitive") is True}
+    modules = [i for i, k in kinds.items() if k == "module"]
+    changed = True
+    while changed:
         changed = False
-        for key in list(attrs):
-            if key in NON_INPUT_ATTRS or key in ("remote", "registry_source"):
-                continue
-            if f"{node_id}.var.{key}" in sensitive_ids and not is_redacted(attrs[key]):
-                attrs[key] = redact_keeping_refs(attrs[key])
-                changed = True
-        if changed:
-            conn.execute("UPDATE nodes SET attrs_json = ? WHERE id = ?", (json.dumps(attrs), node_id))
+        for mid in modules:
+            attrs = attrs_by_id[mid]
+            parent = mod_path[mid]
+            for key in list(attrs):
+                if key in NON_INPUT_ATTRS or key in ("remote", "registry_source"):
+                    continue
+                if f"{mid}.var.{key}" not in sensitive_ids:
+                    continue
+                info = extract_refs_with_meta(attrs[key])
+                targets = [f"var.{r.split('.', 2)[1]}" for r in info.refs if r.startswith("var.") and r.count(".") >= 1]
+                if info.uses_each and "for_each" in attrs and not is_redacted(attrs["for_each"]):
+                    for r in extract_refs_with_meta(attrs["for_each"]).refs:
+                        if r.startswith("var."):
+                            targets.append(f"var.{r.split('.', 2)[1]}")
+                    attrs["for_each"] = redact_keeping_refs(attrs["for_each"])
+                    dirty.add(mid)
+                if not is_redacted(attrs[key]):
+                    attrs[key] = redact_keeping_refs(attrs[key])
+                    dirty.add(mid)
+                for target in targets:
+                    vid = f"{parent}.{target}" if parent else target
+                    if kinds.get(vid) == "variable" and vid not in sensitive_ids:
+                        sensitive_ids.add(vid)
+                        attrs_by_id[vid]["sensitive"] = True
+                        attrs_by_id[vid]["sensitive_inferred"] = True
+                        dirty.add(vid)
+                        changed = True
+    for vid in sensitive_ids:
+        attrs = attrs_by_id[vid]
+        if "default" in attrs and not is_redacted(attrs["default"]):
+            attrs["default"] = redact_keeping_refs(attrs["default"])
+            dirty.add(vid)
+    for node_id in dirty:
+        conn.execute("UPDATE nodes SET attrs_json = ? WHERE id = ?", (json.dumps(attrs_by_id[node_id]), node_id))
     conn.commit()
     return frozenset(
         n.split(".", 1)[1] for n in sensitive_ids if n.startswith("var.")
@@ -955,10 +1011,10 @@ def _sensitive_fingerprint(conn: sqlite3.Connection) -> str:
 
 def _record_confinement(conn: sqlite3.Connection, ctx: confine.SyncContext) -> None:
     codes = ", ".join(f"'{c}'" for c in confine.CONFINEMENT_CODES)
-    conn.execute(f"DELETE FROM diagnostics WHERE code IN ({codes})")
+    conn.execute(f"DELETE FROM diagnostics WHERE code IN ({codes}, '{TFVARS_PARSE_ERROR}')")
     conn.executemany(
         "INSERT INTO diagnostics(file, line, code, message) VALUES(?, ?, ?, ?)",
-        [(rel, 0, code, message) for rel, (code, message) in sorted(ctx.rejections.items())],
+        [(rel, 0, code, message) for rel, (code, message) in sorted({**ctx.rejections, **ctx.notes}.items())],
     )
     conn.commit()
     store.set_meta(conn, "incomplete", json.dumps(sorted({code for code, _ in ctx.rejections.values()})))
