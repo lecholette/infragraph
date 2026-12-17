@@ -79,13 +79,12 @@ def test_format_supports_only_allowed_verbs_and_positional(
     pos = '${format("%[1]s/%[2]d", "0.0.0.0", 0)}'
     assert resolver.resolve(node, good) == "0.0.0.0/0/true/%"
     assert resolver.resolve(node, pos) == "0.0.0.0/0"
-    for expr in (
-        '${format("%10s", "0.0.0.0")}',
-        '${format("%-s", "0.0.0.0")}',
-        '${format("%.2s", "0.0.0.0")}',
-        '${format("%q", "0.0.0.0")}',
-    ):
-        assert values.is_unresolved_value(resolver.resolve(node, expr))
+    assert values.is_unresolved_value(
+        resolver.resolve(node, '${format("%q", "0.0.0.0")}')
+    )
+    assert resolver.resolve(node, '${format("%10s", "0.0.0.0")}') == "   0.0.0.0"
+    assert resolver.resolve(node, '${format("%-s", "0.0.0.0")}') == "0.0.0.0"
+    assert resolver.resolve(node, '${format("%.2s", "0.0.0.0")}') == "0."
 
 
 def test_cidr_comprehension_range_join_cidrsubnet(tmp_path: Path) -> None:

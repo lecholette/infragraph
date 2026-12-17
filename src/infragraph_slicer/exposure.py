@@ -88,6 +88,7 @@ CLOUDFRONT_TYPES = frozenset(
     {"aws_cloudfront_distribution", "aws_cloudfront_distribution_config"}
 )
 ARN_ACCOUNT_RE = re.compile(r"arn:[^:]+:iam::(\d{12}):")
+ARN_LOOSE_ACCOUNT_RE = re.compile(r"arn:[^:]+:iam::([^:]*):")
 ACCOUNT_ID_RE = re.compile(r"^\d{12}$")
 INT_RE = re.compile(r"^-?\d+$")
 CLI_MUTATING_PREFIXES = (
@@ -381,16 +382,22 @@ def _unique_nodes(nodes: list[NodeRecord]) -> list[NodeRecord]:
     return out
 
 
+def _scoped_worst_case(value: Any) -> str:
+    if isinstance(value, str) and values.is_partially_unresolved(value):
+        return value
+    return "*"
+
+
 def _policy_strings(value: Any) -> tuple[list[str], bool]:
-    if values.is_unresolved_value(value):
-        return ["*"], True
+    if not isinstance(value, list) and values.is_unresolved_value(value):
+        return [_scoped_worst_case(value)], True
     items = value if isinstance(value, list) else [value]
     out: list[str] = []
     unresolved = False
     for item in items:
         if values.is_unresolved_value(item):
             unresolved = True
-            out.append("*")
+            out.append(_scoped_worst_case(item))
         else:
             out.append(item if isinstance(item, str) else str(item))
     return out, unresolved
@@ -399,20 +406,23 @@ def _policy_strings(value: Any) -> tuple[list[str], bool]:
 def _principal_entries(
     resolved_type: Any, resolved_id: Any
 ) -> tuple[list[tuple[str, str]], bool]:
-    if values.is_unresolved_value(resolved_type):
-        return [("*", "*")], True
+    type_unresolved = values.is_unresolved_value(resolved_type)
     type_text = (
-        resolved_type if isinstance(resolved_type, str) else str(resolved_type)
+        _scoped_worst_case(resolved_type)
+        if type_unresolved
+        else (resolved_type if isinstance(resolved_type, str) else str(resolved_type))
     )
+    if type_unresolved and type_text == "*":
+        return [("*", "*")], True
     if values.is_unresolved_value(resolved_id):
-        return [(type_text, "*")], True
+        return [(type_text, _scoped_worst_case(resolved_id))], True
     ids = resolved_id if isinstance(resolved_id, list) else [resolved_id]
     out: list[tuple[str, str]] = []
     unresolved = False
     for item in ids:
         if values.is_unresolved_value(item):
             unresolved = True
-            out.append((type_text, "*"))
+            out.append((type_text, _scoped_worst_case(item)))
         else:
             out.append(
                 (type_text, item if isinstance(item, str) else str(item))
@@ -712,6 +722,8 @@ class _Graph:
 
         def text_value(raw: str) -> str:
             resolved = resolve(source, raw)
+            if values.is_unresolved_value(resolved):
+                return _scoped_worst_case(resolved)
             return resolved if isinstance(resolved, str) else str(resolved)
 
         actions, action_reason = self._resolve_policy_values(
@@ -1386,6 +1398,9 @@ def _principal_account(principal_id: str) -> str | None:
     match = ARN_ACCOUNT_RE.search(principal_id)
     if match is not None:
         return match.group(1)
+    loose = ARN_LOOSE_ACCOUNT_RE.search(principal_id)
+    if loose is not None and "${" in loose.group(1):
+        return loose.group(1)
     stripped = principal_id.strip()
     if ACCOUNT_ID_RE.match(stripped):
         return stripped

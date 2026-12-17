@@ -65,6 +65,14 @@ def _make_choice(options: list[Any]) -> Any:
     return _Alternatives(unique)
 
 
+def _contains_unresolved(value: Any) -> bool:
+    if value is UNRESOLVED:
+        return True
+    if isinstance(value, _Alternatives):
+        return any(option is UNRESOLVED for option in value.options)
+    return False
+
+
 def _expand_choices(
     items: list[Any], build: Callable[[list[Any]], Any], limit: int = 64
 ) -> Any:
@@ -121,6 +129,31 @@ def is_unresolved_value(value: Any) -> bool:
     if isinstance(value, dict):
         return any(is_unresolved_value(item) for item in value.values())
     return False
+
+
+def template_literal_text(value: str) -> str:
+    pieces: list[str] = []
+    index = 0
+    while index < len(value):
+        start = value.find("${", index)
+        if start < 0:
+            pieces.append(value[index:])
+            break
+        if start > index:
+            pieces.append(value[index:start])
+        end = _template_end(value, start)
+        if end >= len(value):
+            return "".join(pieces)
+        index = end + 1
+    return "".join(pieces)
+
+
+def is_partially_unresolved(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and "${" in value
+        and bool(template_literal_text(value).strip())
+    )
 
 
 def join_id(prefix: str, ident: str) -> str:
@@ -511,7 +544,10 @@ class ValueResolver:
                     node, option, true_expr, false_expr, env, depth
                 )
             )
-        return _make_choice(outcomes)
+        choice = _make_choice(outcomes)
+        if _contains_unresolved(choice):
+            self._note_reason("conditional branch unresolved")
+        return choice
 
     def _conditional_branches(
         self,
@@ -1363,15 +1399,17 @@ def _lookup_one(mapping: Any, key: Any, default: Any) -> list[Any]:
     if not isinstance(mapping, dict):
         return [UNRESOLVED]
     if key is UNRESOLVED:
-        outcomes = list(mapping.values())
-        if default is not UNRESOLVED:
+        return [*mapping.values(), default]
+    if isinstance(key, _Alternatives):
+        outcomes: list[Any] = []
+        for option in key.options:
+            outcomes.extend(_lookup_one(mapping, option, default))
+        if any(
+            option is UNRESOLVED or str(option) not in mapping
+            for option in key.options
+        ):
             outcomes.append(default)
         return outcomes
-    if isinstance(key, _Alternatives):
-        return [
-            _lookup_one(mapping, option, default)[0]
-            for option in key.options
-        ]
     lookup_key = str(key)
     if lookup_key in mapping:
         return [mapping[lookup_key]]
@@ -1412,10 +1450,11 @@ def _count_envs(value: Any) -> list[dict[str, Any]]:
 
 
 def _pick_riskier(options: list[Any]) -> Any:
-    resolved = [option for option in options if option is not UNRESOLVED]
-    if not resolved:
+    if not options:
         return UNRESOLVED
-    return max(resolved, key=_risk_key)
+    if any(option is UNRESOLVED for option in options):
+        return UNRESOLVED
+    return max(options, key=_risk_key)
 
 
 def _risk_key(value: Any) -> tuple[int, int, str]:
@@ -1497,7 +1536,11 @@ def _join_segments(segments: list[tuple[str, Any]]) -> str:
 
 
 def _segment_text(result: Any, original: str) -> str:
-    if result is UNRESOLVED or isinstance(result, (list, dict)):
+    if isinstance(result, _Alternatives):
+        if any(option is UNRESOLVED for option in result.options):
+            return str(original)
+        result = _pick_riskier(result.options)
+    if result is UNRESOLVED or isinstance(result, (list, dict, _Alternatives)):
         return str(original)
     if isinstance(result, bool):
         return "true" if result else "false"
@@ -1889,6 +1932,22 @@ def _cidrnetmask(args: list[Any]) -> Any:
     return str(network.netmask)
 
 
+MAX_FORMAT_WIDTH = 64
+_FORMAT_FLAGS = "0-+ "
+
+
+@dataclass(frozen=True)
+class _FormatSpec:
+    verb: str
+    explicit: int | None = None
+    zero: bool = False
+    left: bool = False
+    plus: bool = False
+    space: bool = False
+    width: int | None = None
+    precision: int | None = None
+
+
 def _format(args: list[Any]) -> Any:
     if not args or not isinstance(args[0], str):
         return UNRESOLVED
@@ -1898,13 +1957,14 @@ def _format(args: list[Any]) -> Any:
     tokens = _format_tokens(args[0])
     if tokens is None:
         return UNRESOLVED
-    return _render_format(tokens, values)
+    try:
+        return _render_format(tokens, values)
+    except (ValueError, OverflowError, TypeError):
+        return UNRESOLVED
 
 
-def _format_tokens(
-    fmt: str,
-) -> list[str | tuple[str, int | None]] | None:
-    tokens: list[str | tuple[str, int | None]] = []
+def _format_tokens(fmt: str) -> list[str | _FormatSpec] | None:
+    tokens: list[str | _FormatSpec] = []
     index = 0
     while index < len(fmt):
         if fmt[index] != "%":
@@ -1917,39 +1977,112 @@ def _format_tokens(
         parsed = _parse_format_directive(fmt, index)
         if parsed is None:
             return None
-        tokens.append((parsed[0], parsed[1]))
-        index = parsed[2]
+        spec, index = parsed
+        tokens.append(spec)
     return tokens
 
 
 def _parse_format_directive(
     fmt: str, index: int
-) -> tuple[str, int | None, int] | None:
+) -> tuple[_FormatSpec, int] | None:
     if index + 1 >= len(fmt):
         return None
     if fmt[index + 1] == "%":
-        return "%", None, index + 2
-    cursor = index + 1
-    explicit: int | None = None
-    if fmt[cursor] == "[":
-        close = fmt.find("]", cursor + 1)
-        if close < 0:
-            return None
-        digits = fmt[cursor + 1 : close]
-        if not digits.isdigit():
-            return None
-        explicit = int(digits)
-        cursor = close + 1
+        return _FormatSpec("%"), index + 2
+    parsed_index = _parse_format_index(fmt, index + 1)
+    if parsed_index is None:
+        return None
+    explicit, cursor = parsed_index
+    parsed_flags = _parse_format_flags(fmt, cursor)
+    if parsed_flags is None:
+        return None
+    flags, cursor = parsed_flags
+    parsed_width = _parse_format_dimension(fmt, cursor)
+    if parsed_width is None:
+        return None
+    width, cursor = parsed_width
+    parsed_precision = _parse_format_precision(fmt, cursor)
+    if parsed_precision is None:
+        return None
+    precision, cursor = parsed_precision
     if cursor >= len(fmt):
         return None
     verb = fmt[cursor]
     if verb not in ("s", "d", "v"):
         return None
-    return verb, explicit, cursor + 1
+    zero, left, plus, space = flags
+    return (
+        _FormatSpec(
+            verb=verb,
+            explicit=explicit,
+            zero=zero,
+            left=left,
+            plus=plus,
+            space=space,
+            width=width,
+            precision=precision,
+        ),
+        cursor + 1,
+    )
+
+
+def _parse_format_index(
+    fmt: str, cursor: int
+) -> tuple[int | None, int] | None:
+    if cursor >= len(fmt) or fmt[cursor] != "[":
+        return None, cursor
+    close = fmt.find("]", cursor + 1)
+    if close < 0:
+        return None
+    digits = fmt[cursor + 1 : close]
+    if not digits.isdigit():
+        return None
+    return int(digits), close + 1
+
+
+def _parse_format_flags(
+    fmt: str, cursor: int
+) -> tuple[tuple[bool, bool, bool, bool], int] | None:
+    flags: set[str] = set()
+    while cursor < len(fmt) and fmt[cursor] in _FORMAT_FLAGS:
+        flags.add(fmt[cursor])
+        cursor += 1
+    return ("0" in flags, "-" in flags, "+" in flags, " " in flags), cursor
+
+
+def _parse_format_dimension(
+    fmt: str, cursor: int
+) -> tuple[int | None, int] | None:
+    value, cursor = _parse_format_bound(fmt, cursor)
+    if value < 0:
+        return None
+    return (value if value > 0 else None), cursor
+
+
+def _parse_format_precision(
+    fmt: str, cursor: int
+) -> tuple[int | None, int] | None:
+    if cursor >= len(fmt) or fmt[cursor] != ".":
+        return None, cursor
+    start = cursor + 1
+    value, end = _parse_format_bound(fmt, start)
+    if value < 0 or end == start:
+        return None
+    return value, end
+
+
+def _parse_format_bound(fmt: str, cursor: int) -> tuple[int, int]:
+    value = 0
+    while cursor < len(fmt) and fmt[cursor].isdigit():
+        value = value * 10 + int(fmt[cursor])
+        cursor += 1
+        if value > MAX_FORMAT_WIDTH:
+            return -1, cursor
+    return value, cursor
 
 
 def _render_format(
-    tokens: list[str | tuple[str, int | None]],
+    tokens: list[str | _FormatSpec],
     values: list[Any],
 ) -> Any:
     out: list[str] = []
@@ -1959,9 +2092,11 @@ def _render_format(
         if isinstance(token, str):
             total = _add_format_piece(out, total, token)
             continue
-        verb, explicit = token
-        value_index, auto_index = _format_indices(explicit, auto_index)
-        rendered = _format_token(verb, value_index, values)
+        if token.verb == "%":
+            total = _add_format_piece(out, total, "%")
+            continue
+        value_index, auto_index = _format_indices(token.explicit, auto_index)
+        rendered = _format_token(token, value_index, values)
         if rendered is UNRESOLVED:
             return UNRESOLVED
         total = _add_format_piece(out, total, rendered)
@@ -1976,15 +2111,16 @@ def _format_indices(
     return explicit - 1, auto_index
 
 
-def _format_token(verb: str, index: int, values: list[Any]) -> Any:
-    if verb == "%":
-        return "%"
+def _format_token(spec: _FormatSpec, index: int, values: list[Any]) -> Any:
     if index < 0 or index >= len(values):
         return UNRESOLVED
     value = values[index]
     if value is UNRESOLVED or isinstance(value, (dict, _Alternatives)):
         return UNRESOLVED
-    return _format_value(value, verb)
+    try:
+        return _format_value(value, spec)
+    except (ValueError, OverflowError, TypeError):
+        return UNRESOLVED
 
 
 def _add_format_piece(out: list[str], total: int, piece: str) -> int:
@@ -1995,16 +2131,57 @@ def _add_format_piece(out: list[str], total: int, piece: str) -> int:
     return total
 
 
-def _format_value(value: Any, verb: str) -> Any:
-    if verb == "d":
-        try:
-            rendered = str(int(value))
-        except (TypeError, ValueError):
-            return UNRESOLVED
-    elif isinstance(value, bool):
+def _format_value(value: Any, spec: _FormatSpec) -> Any:
+    if spec.verb == "d":
+        return _format_integer(value, spec)
+    if isinstance(value, bool):
         rendered = "true" if value else "false"
     else:
         rendered = str(value)
-    if len(rendered) > MAX_RESOLVED_LEN:
+    if spec.precision is not None:
+        rendered = rendered[: spec.precision]
+    return _apply_format_padding("", spec, rendered, numeric=False)
+
+
+def _format_integer(value: Any, spec: _FormatSpec) -> Any:
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return UNRESOLVED
+    sign = ""
+    if number < 0:
+        sign = "-"
+        digits = str(-number)
+    else:
+        digits = str(number)
+        if spec.plus:
+            sign = "+"
+        elif spec.space:
+            sign = " "
+    if spec.precision is not None:
+        if len(digits) < spec.precision:
+            digits = "0" * (spec.precision - len(digits)) + digits
+        if spec.precision == 0 and digits == "0":
+            digits = ""
+    return _apply_format_padding(sign, spec, digits, numeric=True)
+
+
+def _apply_format_padding(
+    sign: str,
+    spec: _FormatSpec,
+    digits: str,
+    *,
+    numeric: bool,
+) -> Any:
+    text = sign + digits if numeric else digits
+    if spec.width is not None and len(text) < spec.width:
+        pad_len = spec.width - len(text)
+        if spec.left:
+            text = text + " " * pad_len
+        elif spec.zero and numeric:
+            text = sign + "0" * pad_len + digits
+        else:
+            text = " " * pad_len + text
+    if len(text) > MAX_RESOLVED_LEN:
         raise _LimitExceeded("length cap")
-    return rendered
+    return text

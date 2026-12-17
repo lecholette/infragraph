@@ -133,8 +133,53 @@ def _in_private_space(
     return any(network.subnet_of(net) for net in PRIVATE_V6_NETWORKS)
 
 
+def _bounded_partial_v4(before: str) -> ipaddress.IPv4Network | None:
+    complete = before.split(".")[:-1]
+    if not complete or len(complete) > 3:
+        return None
+    if any(not part.isdigit() or int(part) > 255 for part in complete):
+        return None
+    octets = complete + ["0"] * (4 - len(complete))
+    text = ".".join(octets) + f"/{8 * len(complete)}"
+    try:
+        return ipaddress.IPv4Network(text, strict=False)
+    except ValueError:
+        return None
+
+
+def _bounded_partial_v6(before: str) -> ipaddress.IPv6Network | None:
+    complete = before.split(":")[:-1]
+    if not complete or len(complete) > 7:
+        return None
+    if any(
+        not part or len(part) > 4 or any(c not in "0123456789abcdefABCDEF" for c in part)
+        for part in complete
+    ):
+        return None
+    text = ":".join(complete) + f"::/{16 * len(complete)}"
+    try:
+        return ipaddress.IPv6Network(text, strict=False)
+    except ValueError:
+        return None
+
+
+def _bounded_partial_network(
+    value: Any,
+) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    if not isinstance(value, str) or "${" not in value:
+        return None
+    text = value.strip()
+    start = text.find("${")
+    before = text[:start]
+    if "/" in before or "/" not in text[start:]:
+        return None
+    if ":" in before:
+        return _bounded_partial_v6(before)
+    return _bounded_partial_v4(before)
+
+
 def classify_cidr(value: Any) -> CidrClass:
-    network = _parse_network(value)
+    network = _parse_network(value) or _bounded_partial_network(value)
     if network is None:
         return "unknown"
     if network.prefixlen <= 1:
@@ -213,7 +258,14 @@ def _cidr_entries(
             graph, node, container[attr]
         )
         if values.is_unresolved_value(resolved):
-            entries.append((attr, _assumed_cidr(attr), reason or "unknown value"))
+            assumed = _assumed_cidr(attr)
+            if isinstance(resolved, str) and values.is_partially_unresolved(
+                resolved
+            ):
+                bounded = _bounded_partial_network(resolved)
+                if bounded is not None:
+                    assumed = str(bounded)
+            entries.append((attr, assumed, reason or "unknown value"))
             continue
         for value in _flatten_scalars(resolved):
             entries.append((attr, str(value), None))
