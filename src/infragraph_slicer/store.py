@@ -235,6 +235,7 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
     stored = get_files(conn)
     changed: set[str] = set()
     seen: set[str] = set()
+    tracked_dirs = {Path(rel).parent.as_posix() for rel in stored} | {"."}
     for dirpath, dirnames, filenames in __import__("os").walk(root_path):
         dirnames[:] = [
             d
@@ -248,11 +249,16 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
             full = Path(dirpath) / name
             rel = full.relative_to(root_path).as_posix()
             seen.add(rel)
+            if rel not in stored and name.endswith(".tf") and Path(rel).parent.as_posix() not in tracked_dirs:
+                continue  # e.g. examples/: sync never parses unreferenced module dirs
             digest = sha256_file(full)
             if stored.get(rel) != digest:
                 changed.add(rel)
-    for rel in stored:
-        if rel not in seen:
+    for rel, digest in stored.items():
+        if rel in seen:
+            continue
+        outside = root_path / rel  # module files above root are not walked; hash them directly
+        if not (rel.startswith("../") and outside.is_file() and sha256_file(outside) == digest):
             changed.add(rel)
     return sorted(changed)
 

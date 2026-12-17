@@ -574,7 +574,7 @@ def _process_file(
     prefix: str,
     stored_sha: dict[str, str],
 ) -> tuple[bool, list[tuple[str, str, bool]]]:
-    rel = path.relative_to(root_path).as_posix()
+    rel = Path(os.path.relpath(path, root_path)).as_posix()  # modules may live above root (source = "../..")
     sha = sha256_file(path)
     if stored_sha.get(rel) == sha:
         return False, _stored_modules(conn, rel)
@@ -616,7 +616,7 @@ def _scan_dir(
     parsed = 0
     skipped = 0
     for path in _tf_files_in(dir_path):
-        seen.add(path.relative_to(root_path).as_posix())
+        seen.add(Path(os.path.relpath(path, root_path)).as_posix())
         was_parsed, modules = _process_file(conn, root_path, path, prefix, stored_sha)
         parsed += 1 if was_parsed else 0
         skipped += 0 if was_parsed else 1

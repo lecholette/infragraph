@@ -314,7 +314,7 @@ def test_existing_fixtures_keep_exact_findings(tmp_path: Path) -> None:
     names = {
         path.name
         for path in FIXTURES.iterdir()
-        if path.is_dir() and path.name != "sec_regressions"
+        if path.is_dir() and path.name not in ("sec_regressions", "module_above_root")
     }
     assert names == set(EXPECTED_FIXTURE_RULES)
     for name in sorted(names):
