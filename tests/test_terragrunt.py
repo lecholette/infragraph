@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
-import zlib
 import time
 from pathlib import Path
 from typing import Any
@@ -458,26 +456,10 @@ def test_source_parsing_forms() -> None:
     assert tg_source.normalize_remote("https://github.com/org/infra") == tg_source.normalize_remote("git@github.com:org/infra.git")
 
 
-def _commit(co: Path, message: str) -> str:
-    """Write a real loose commit object and return its id."""
-    body = f"tree {'0' * 40}\nauthor a <a@b> 0 +0000\ncommitter a <a@b> 0 +0000\n\n{message}\n".encode()
-    raw = b"commit %d\0" % len(body) + body
-    sha = hashlib.sha1(raw).hexdigest()
-    obj = co / ".git" / "objects" / sha[:2] / sha[2:]
-    obj.parent.mkdir(parents=True, exist_ok=True)
-    obj.write_bytes(zlib.compress(raw))
-    return sha
-
-
-def _checkout(tmp_path: Path, tags: dict[str, str] | None = None, head: str | None = None) -> Path:
-    """A module checkout; `tags` maps tag -> message of a commit (the HEAD commit is 'head')."""
+def _checkout(tmp_path: Path) -> Path:
+    """A plain module checkout (no .git: nothing about a checkout's git state is ever read)."""
     co = tmp_path / "checkout"
     _w(co / "modules" / "vpc" / "main.tf", VPC_MODULE)
-    head_sha = _commit(co, head or "head")
-    _w(co / ".git" / "HEAD", "ref: refs/heads/main\n")
-    _w(co / ".git" / "refs" / "heads" / "main", head_sha + "\n")
-    for tag, message in (tags or {}).items():
-        _w(co / ".git" / "refs" / "tags" / tag, _commit(co, message) + "\n")
     return co
 
 
@@ -485,40 +467,46 @@ def _remote_stack(root: Path, source: str) -> None:
     _w(root / "live" / "vpc" / "terragrunt.hcl", f'terraform {{ source = "{source}" }}\ninputs = {{ cidr = "10.0.0.0/16" }}\n')
 
 
-def test_remote_source_maps_to_checkout_and_matches_ref(tmp_path: Path) -> None:
-    co = _checkout(tmp_path, {"v1.0.0": "head"})
+def test_exact_mapping_follows_the_pinned_ref_normally(tmp_path: Path) -> None:
+    co = _checkout(tmp_path)
+    root = tmp_path / "live-repo"
+    _remote_stack(root, "git::ssh://git@github.com/org/infra.git//modules/vpc?ref=v1.0.0")
+    db, _ = _sync(root, tmp_path, module_sources=[f"git::ssh://git@github.com/org/infra.git@v1.0.0={co}"])
+    assert "module.stack_live__vpc.aws_vpc.main" in _ids(db)
+    assert "REMOTE_MODULE" not in _diags(db)
+    assert _attrs(db, "module.stack_live__vpc.aws_vpc.main")["cidr_block"] == "10.0.0.0/16"
+
+
+def test_substitute_mapping_records_the_requested_ref_and_the_mapping(tmp_path: Path) -> None:
+    co = _checkout(tmp_path)
     root = tmp_path / "live-repo"
     _remote_stack(root, "git::ssh://git@github.com/org/infra.git//modules/vpc?ref=v1.0.0")
     db, _ = _sync(root, tmp_path, module_sources=[f"git::ssh://git@github.com/org/infra.git={co}"])
     assert "module.stack_live__vpc.aws_vpc.main" in _ids(db)
-    assert "SOURCE_REF_MISMATCH" not in _diags(db) and "REMOTE_MODULE" not in _diags(db)
-    assert _attrs(db, "module.stack_live__vpc.aws_vpc.main")["cidr_block"] == "10.0.0.0/16"
+    conn = store.connect(db)
+    try:
+        meta = show(conn, "module.stack_live__vpc")["stack"]
+    finally:
+        conn.close()
+    assert meta["ref"] == "v1.0.0" and meta["substitute"] == "substitute checkout for ref v1.0.0"
+    assert meta["mapping"]["kind"] == "substitute" and meta["mapping"]["requested_ref"] == "v1.0.0"
+    assert meta["source"] == "github.com/org/infra//modules/vpc?ref=v1.0.0"
 
 
 def test_scp_style_source_maps_through_https_prefix(tmp_path: Path) -> None:
-    co = _checkout(tmp_path, {"v1.0.0": "head"})
+    co = _checkout(tmp_path)
     root = tmp_path / "live-repo"
     _remote_stack(root, "git@github.com:org/infra.git//modules/vpc?ref=v1.0.0")
     db, _ = _sync(root, tmp_path, module_sources=[f"https://github.com/org/infra={co}"])
     assert "module.stack_live__vpc.aws_vpc.main" in _ids(db)
 
 
-def test_source_ref_mismatch_is_reported(tmp_path: Path) -> None:
-    co = _checkout(tmp_path, {"v1.0.0": "newer", "v0.9.0": "head"})
+def test_exact_mapping_for_another_ref_is_a_gap(tmp_path: Path) -> None:
+    co = _checkout(tmp_path)
     root = tmp_path / "live-repo"
     _remote_stack(root, "git::ssh://git@github.com/org/infra.git//modules/vpc?ref=v1.0.0")
-    db, _ = _sync(root, tmp_path, module_sources=[f"git::ssh://git@github.com/org/infra.git={co}"])
-    msg = _diags(db)["SOURCE_REF_MISMATCH"][0]
-    assert "v1.0.0" in msg and "v0.9.0" in msg
-
-
-def test_source_ref_unknown_without_git_dir_says_so(tmp_path: Path) -> None:
-    co = tmp_path / "checkout"
-    _w(co / "modules" / "vpc" / "main.tf", VPC_MODULE)
-    root = tmp_path / "live-repo"
-    _remote_stack(root, "git::ssh://git@github.com/org/infra.git//modules/vpc?ref=v1.0.0")
-    db, _ = _sync(root, tmp_path, module_sources=[f"git::ssh://git@github.com/org/infra.git={co}"])
-    assert "cannot verify" in _diags(db)["SOURCE_REF_MISMATCH"][0]
+    db, _ = _sync(root, tmp_path, module_sources=[f"git::ssh://git@github.com/org/infra.git@v0.9.0={co}"])
+    assert "REMOTE_MODULE" in _diags(db) and "module.stack_live__vpc.aws_vpc.main" not in _ids(db)
 
 
 def test_unmapped_remote_source_is_a_gap_and_dependents_are_possible(tmp_path: Path) -> None:
@@ -585,12 +573,7 @@ def test_mock_outputs_are_never_the_resolved_value(tmp_path: Path) -> None:
     value = _attrs(db, sid("live/app"))["vpc_id"]
     assert value[0] == "UNRESOLVED"
     assert "vpc-mock" not in json.dumps(value)
-    conn = store.connect(db)
-    try:
-        meta = json.loads(next(r for r in store.load_nodes(conn) if r["id"] == sid("live/app"))["attrs_json"])["__stack__"]
-        assert meta["dependencies"][0]["mock_outputs"]["vpc_id"] == "vpc-mock"  # recorded, not used
-    finally:
-        conn.close()
+    assert "vpc-mock" not in sqlite3.connect(db).execute("select group_concat(attrs_json) from nodes").fetchone()[0]  # not even stored
 
 
 def test_dependency_output_inside_composites_and_traversals(tmp_path: Path) -> None:
@@ -641,32 +624,39 @@ def test_dependency_cycles_terminate(tmp_path: Path) -> None:
 # --------------------------------------------------------------- generate, var files, secrets
 
 
-def test_generate_provider_block_becomes_a_provider_node(tmp_path: Path) -> None:
+def test_generate_block_is_a_diagnostic_and_its_contents_are_never_evaluated(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _w(
         root / "live" / "root.hcl",
-        'locals { region = "eu-west-1" }\ngenerate "provider" {\n  path = "provider.tf"\n  if_exists = "overwrite_terragrunt"\n  contents = <<-EOF\n    provider "aws" {\n      region = "${local.region}"\n      note   = "$${var.keep}"\n    }\n  EOF\n}\n',
+        'locals { region = "eu-west-1" }\ngenerate "provider" {\n  path = "provider.tf"\n  if_exists = "overwrite_terragrunt"\n  contents = <<-EOF\n    provider "aws" {\n      region = "${local.region}"\n    }\n  EOF\n}\n',
     )
     _w(
         root / "live" / "vpc" / "terragrunt.hcl",
         'include "root" { path = find_in_parent_folders("root.hcl") }\nterraform { source = "../../modules//vpc" }\ninputs = { cidr = "1.1.1.1/32" }\n',
     )
     db, _ = _sync(root, tmp_path)
-    pid = f"{sid('live/vpc')}.provider.aws"
-    assert pid in _ids(db)
-    assert _attrs(db, pid)["region"] == "eu-west-1"
-    assert any(e[0].endswith("aws_vpc.main") and e[1] == pid and e[2] == "PROVIDED_BY" for e in _edges(db))
+    assert f"{sid('live/vpc')}.provider.aws" not in _ids(db)  # the generated provider is not simulated
+    assert "TG_GENERATE" in _diags(db)
+    assert "eu-west-1" not in sqlite3.connect(db).execute("select group_concat(attrs_json) from nodes").fetchone()[0]
 
 
-def test_generate_overwrites_the_modules_own_file(tmp_path: Path) -> None:
+def test_generate_keeps_the_modules_own_file_parsed_but_possible(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _w(root / "modules" / "vpc" / "provider.tf", 'provider "aws" {\n  region = "module-region"\n}\n')
     _w(
         root / "live" / "vpc" / "terragrunt.hcl",
-        'terraform { source = "../../modules//vpc" }\ninputs = { cidr = "1.1.1.1/32" }\ngenerate "p" {\n  path = "provider.tf"\n  if_exists = "overwrite"\n  contents = "provider \\"aws\\" {\\n  region = \\"gen-region\\"\\n}\\n"\n}\n',
+        'terraform { source = "../../modules//vpc" }\ninputs = { cidr = "1.1.1.1/32" }\ngenerate "p" {\n  path = "provider.tf"\n  if_exists = "overwrite"\n  contents = "x"\n}\n',
     )
     db, _ = _sync(root, tmp_path)
-    assert _attrs(db, f"{sid('live/vpc')}.provider.aws")["region"] == "gen-region"
+    assert _attrs(db, f"{sid('live/vpc')}.provider.aws")["region"] == "module-region"  # still parsed, not replaced
+    conn = store.connect(db)
+    try:
+        rows = {r.base: r for r in query(conn, QuerySpec(kind="provider")) if r.base.startswith(sid("live/vpc"))}
+        vpc = [r for r in query(conn, QuerySpec(type="aws_vpc")) if r.base.startswith(sid("live/vpc"))]
+    finally:
+        conn.close()
+    assert [r.match for r in rows.values()] == ["possible"]
+    assert [r.match for r in vpc] == ["yes"]  # main.tf is not what the block writes
 
 
 def test_remote_state_is_recorded_not_followed(tmp_path: Path) -> None:
@@ -685,7 +675,7 @@ def test_remote_state_is_recorded_not_followed(tmp_path: Path) -> None:
     assert "SECRETKEY123" not in sqlite3.connect(db).execute("select group_concat(attrs_json) from nodes").fetchone()[0]
 
 
-def test_extra_arguments_var_files_override_inputs(tmp_path: Path) -> None:
+def test_extra_arguments_var_file_is_an_unsupported_override_and_is_never_read(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _w(root / "live" / "vpc" / "extra.tfvars", 'cidr = "192.168.0.0/16"\n')
     _w(
@@ -694,22 +684,34 @@ def test_extra_arguments_var_files_override_inputs(tmp_path: Path) -> None:
     )
     db, _ = _sync(root, tmp_path)
     attrs = _attrs(db, sid("live/vpc"))
-    assert attrs["cidr"] == "192.168.0.0/16" and attrs["name"] == "n"
-    # editing the var file reparses the stack
-    _w(root / "live" / "vpc" / "extra.tfvars", 'cidr = "172.16.0.0/12"\n')
-    sync_root(root, db)
-    assert _attrs(db, sid("live/vpc"))["cidr"] == "172.16.0.0/12"
+    # every variable the file could set is UNRESOLVED, including one with a module default that looks certain
+    assert attrs["cidr"][0] == "UNRESOLVED" and attrs["name"][0] == "UNRESOLVED"
+    assert "TG_UNSUPPORTED_OVERRIDE" in _diags(db)
+    assert "192.168" not in sqlite3.connect(db).execute("select group_concat(attrs_json) from nodes").fetchone()[0]
 
 
-def test_unresolved_var_file_makes_declared_inputs_possible(tmp_path: Path) -> None:
+def test_var_flag_and_tf_var_env_make_only_those_variables_unresolved(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _w(
         root / "live" / "vpc" / "terragrunt.hcl",
-        'terraform {\n  source = "../../modules//vpc"\n  extra_arguments "vf" {\n    commands = ["apply"]\n    required_var_files = [get_env("VF")]\n  }\n}\ninputs = { cidr = "10.0.0.0/16" }\n',
+        'terraform {\n  source = "../../modules//vpc"\n  extra_arguments "a" {\n    commands = ["apply"]\n    arguments = ["-var", "name=other"]\n    env_vars = { TF_VAR_cidr = "9.9.9.9/32", UNRELATED = "x" }\n  }\n}\ninputs = { cidr = "10.0.0.0/16", name = "n" }\n',
     )
     db, _ = _sync(root, tmp_path)
-    assert _attrs(db, sid("live/vpc"))["cidr"][0] == "UNRESOLVED"
-    assert "TG_VARFILE_UNRESOLVED" in _diags(db)
+    attrs = _attrs(db, sid("live/vpc"))
+    assert attrs["cidr"][0] == "UNRESOLVED" and attrs["name"][0] == "UNRESOLVED"
+    assert "9.9.9.9" not in sqlite3.connect(db).execute("select group_concat(attrs_json) from nodes").fetchone()[0]
+
+
+def test_read_tfvars_file_is_not_evaluated(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _w(root / "live" / "vpc" / "x.tfvars", 'cidr = "192.168.0.0/16"\n')
+    _w(
+        root / "live" / "vpc" / "terragrunt.hcl",
+        'terraform { source = "../../modules//vpc" }\ninputs = read_tfvars_file("x.tfvars")\n',
+    )
+    db, _ = _sync(root, tmp_path)
+    assert "TG_UNEVALUATED_FUNCTION" in _diags(db)
+    assert "192.168" not in sqlite3.connect(db).execute("select group_concat(attrs_json) from nodes").fetchone()[0]
 
 
 def test_sensitive_inputs_never_reach_sqlite(tmp_path: Path) -> None:

@@ -60,11 +60,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="module_source",
         action="append",
         default=[],
-        metavar="PREFIX=LOCAL_DIR",
+        metavar="PREFIX[@REF]=LOCAL_DIR",
         help=(
             "map remote module sources starting with PREFIX to a local checkout (repeatable), "
-            "e.g. git::ssh://git@github.com/org/modules.git=/path/to/checkout. The directory is "
-            "read; nothing is fetched."
+            "e.g. github.com/org/modules=/path/to/checkout. PREFIX@REF=DIR asserts the directory holds exactly REF "
+            "(stacks pinned to REF follow it normally); PREFIX=DIR is a substitute for any ref, and every value and "
+            "finding from such a stack is reported as possible. The directory is read; nothing is fetched."
         ),
     )
     sync.add_argument(
@@ -101,6 +102,8 @@ Filters AND together. Globs: * and ? only (brackets are literal).
   --module M      module path prefix or glob, e.g. module.network_000 or 'module.net*'
                   Terragrunt stacks: stack.<dir relative to the synced root>, e.g.
                   stack.prod/us-east-1/vpc (same for show, --name, --refs-to/--refs-from)
+  --stack GLOB    only nodes inside Terragrunt stacks whose relative path matches GLOB;
+                  rows and show carry "stack" and "stack_address" (address inside the stack)
   --name GLOB     full address; matches base id and per-instance addresses
   --where A=V     repeatable; A may be dotted (metadata_options.http_tokens).
                   Operators: = != ~ (glob) and 'A?' (is set). Compares the
@@ -139,6 +142,7 @@ def _add_query_parser(subparsers: argparse._SubParsersAction) -> None:
     q.add_argument("--type", default=None)
     q.add_argument("--module", default=None)
     q.add_argument("--name", default=None)
+    q.add_argument("--stack", default=None, metavar="GLOB", help="only nodes inside Terragrunt stacks whose relative path matches GLOB")
     q.add_argument("--where", action="append", default=[], metavar="ATTR=VALUE")
     q.add_argument("--refs-to", dest="refs_to", default=None, metavar="ID")
     q.add_argument("--refs-from", dest="refs_from", default=None, metavar="ID")
@@ -171,7 +175,7 @@ def _cmd_query(args: argparse.Namespace) -> int:
     alias = terragrunt.translate_alias
     spec = query_mod.QuerySpec(
         args.kind, args.type, alias(conn, args.module, glob=True), alias(conn, args.name, glob=True),
-        tuple(args.where), alias(conn, args.refs_to), alias(conn, args.refs_from), args.depth,
+        tuple(args.where), alias(conn, args.refs_to), alias(conn, args.refs_from), args.depth, args.stack,
     )
     try:
         rows = query_mod.query(conn, spec)

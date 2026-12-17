@@ -422,6 +422,7 @@ class ValueResolver:
         self._root_reads: set[str] | None = None
         self._memo_off = 0
         self._truncation_cache: dict[str, str] = {}
+        self._stack_possible: Any = None
 
     def resolve(self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None) -> Resolution:
         """Fully-known values only: anything holding an unknown leaf is UNRESOLVED."""
@@ -1092,6 +1093,14 @@ class ValueResolver:
         if count is not None:
             return self._expansion_envs(module, count, _count_envs, depth, "unknown count")
         return [{}], "", 1
+
+    def stack_possible(self, node: NodeRecord) -> str:
+        """Why a node under a Terragrunt stack can only be `possible` (substitute checkout, generate block); "" if not."""
+        if self._stack_possible is None:
+            from infragraph_slicer import terragrunt  # lazy: terragrunt imports this module
+
+            self._stack_possible = terragrunt.PossibleIndex(self.by_id)
+        return self._stack_possible.reason(node)
 
     def module_truncation(self, module_path: str) -> str:
         """Non-empty note when a module in the call chain of `module_path` has more instances than are expanded."""

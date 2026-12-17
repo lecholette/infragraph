@@ -96,21 +96,19 @@ def _stack_attrs(db: Path, stack_id: str) -> dict[str, object]:
 def _secret_stack(root: Path) -> None:
     _w(root / "live" / "root.hcl", 'inputs = {\n  seed = "CANARYinclude"\n  name = "visible-ok"\n}\n')
     _w(root / "live" / "app" / "cfg.hcl", 'inputs = {\n  shard = "CANARYread"\n}\n')
-    _w(root / "live" / "app" / "secret.tfvars", 'blob = "CANARYvarfile"\n')
     _w(
         root / "live" / "app" / "terragrunt.hcl",
         'include "root" {\n  path   = find_in_parent_folders("root.hcl")\n  expose = true\n}\n'
         'locals {\n  pw = "CANARYinput"\n}\n'
-        'terraform {\n  source = "../../modules//app"\n  extra_arguments "vf" {\n    commands = ["apply"]\n'
-        '    required_var_files = ["secret.tfvars"]\n  }\n}\n'
-        'inputs = {\n  payload = local.pw\n  shard   = read_terragrunt_config("cfg.hcl").inputs.shard\n}\n',
+        'terraform {\n  source = "../../modules//app"\n}\n'
+        'inputs = {\n  payload = local.pw\n  blob    = "CANARYvarfile"\n  shard   = read_terragrunt_config("cfg.hcl").inputs.shard\n}\n',
     )
 
 
 # ------------------------------------------------- (2) secrets through terragrunt inputs and var-files
 
 
-def test_canary_through_terragrunt_inputs_includes_reads_and_var_files(
+def test_canary_through_terragrunt_inputs_includes_and_reads(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     root = _repo(tmp_path)
@@ -210,18 +208,18 @@ def test_include_symlinked_outside_the_boundary_is_refused(tmp_path: Path, capsy
     assert {r["match"] for r in json.loads(out)["results"]} == {"possible"}
 
 
-def test_fifo_var_file_and_oversized_include_are_refused(
+def test_fifo_read_config_and_oversized_include_are_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(confine, "MAX_FILE_BYTES", 4096)
     root = _repo(tmp_path)
     (root / "live").mkdir(exist_ok=True)
-    os.mkfifo(root / "live" / "fifo.tfvars")
+    os.mkfifo(root / "live" / "fifo.hcl")
     _w(root / "live" / "big.hcl", "# " + "x" * 8192 + '\ninputs = {\n  name = "CANARYinclude"\n}\n')
     _w(
         root / "live" / "app" / "terragrunt.hcl",
-        'include "big" {\n  path = "../big.hcl"\n}\nterraform {\n  source = "../../modules//app"\n  extra_arguments "vf" {\n'
-        '    commands = ["apply"]\n    required_var_files = ["../fifo.tfvars"]\n  }\n}\ninputs = {\n  cidr = "1.2.3.4/32"\n}\n',
+        'include "big" {\n  path = "../big.hcl"\n}\nlocals {\n  f = read_terragrunt_config("../fifo.hcl")\n}\nterraform {\n'
+        '  source = "../../modules//app"\n}\ninputs = {\n  cidr = "1.2.3.4/32"\n}\n',
     )
     db = tmp_path / "g.db"
     assert _run(capsys, "sync", str(root), "--db", str(db))[0] == 0
@@ -285,15 +283,14 @@ def test_mapped_checkout_is_an_allowed_root_and_nothing_beside_it_is(tmp_path: P
 # ------------------------------------------------- (3) staleness tracks every file a stack read
 
 
-def test_staleness_tracks_included_read_var_files_and_mapped_checkouts(tmp_path: Path) -> None:
+def test_staleness_tracks_included_read_files_and_mapped_checkouts(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _secret_stack(root)
     checkout = tmp_path / "mods"
     _w(checkout / "app" / "main.tf", APP_MODULE)
     _w(
         root / "live" / "mapped" / "terragrunt.hcl",
-        'terraform {\n  source = "git::https://example.com/org/mods.git//app"\n  extra_arguments "o" {\n    commands = ["apply"]\n'
-        '    optional_var_files = ["opt.tfvars"]\n  }\n}\ninputs = {}\n',
+        'terraform {\n  source = "git::https://example.com/org/mods.git//app"\n}\ninputs = {}\n',
     )
     db = tmp_path / "g.db"
     sync_root(root, db, module_sources=[f"git::https://example.com/org/mods.git={checkout}"])
@@ -303,9 +300,7 @@ def test_staleness_tracks_included_read_var_files_and_mapped_checkouts(tmp_path:
         for path, rel, text in (
             (root / "live" / "root.hcl", "live/root.hcl", 'inputs = {\n  seed = "other"\n}\n'),
             (root / "live" / "app" / "cfg.hcl", "live/app/cfg.hcl", 'inputs = {\n  shard = "other"\n}\n'),
-            (root / "live" / "app" / "secret.tfvars", "live/app/secret.tfvars", 'blob = "other"\n'),
             (checkout / "app" / "main.tf", "../mods/app/main.tf", APP_MODULE + "# changed\n"),
-            (root / "live" / "mapped" / "opt.tfvars", "live/mapped/opt.tfvars", 'name = "late"\n'),  # probed missing, now present
         ):
             original = path.read_text() if path.exists() else None
             _w(path, text)

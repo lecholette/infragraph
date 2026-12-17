@@ -823,10 +823,7 @@ def _sync_stacks(
         for fname, ok in build.read_files.items():
             if fname != hcl_rel:
                 col.track_file(FileRecord(fname, run.digest(f"f:{fname}"), ok, None))
-        gen_nodes, gen_diags = terragrunt.parse_generated(run, build, sid)
-        for fname, nodes in gen_nodes:
-            col.add_file(FileRecord(fname, run.digest(f"f:{fname}"), True, None), nodes, [], sid)
-        col.add_diagnostics([*build.diags, *gen_diags], sid)
+        col.add_diagnostics(build.diags, sid)
         seen.update(build.read_files)
         ov = frozenset(build.overrides)
         overlay = bool(build.node.attrs[terragrunt.STACK_KEY].get("overlay"))
@@ -1049,6 +1046,7 @@ def sync_root(
         stack_dirs, stack_files = terragrunt.discover_stack_dirs(root_path)
         run = terragrunt.TgRun(root_path, options) if stack_dirs or stack_files else None
         if run is not None:
+            stack_dirs = run.select_stacks(stack_dirs)
             run.register_stacks(stack_dirs)
         col = store.Collector()
         # phase 1: parse and evaluate everything in memory
