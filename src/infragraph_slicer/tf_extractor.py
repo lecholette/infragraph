@@ -326,15 +326,16 @@ def load_registry_modules(root_path: Path) -> dict[str, tuple[Path, str]]:
     return out
 
 
-def _sensitive_input_names(target_dir: Path) -> frozenset[str]:
-    """Names of the variables a module directory declares `sensitive = true`.
+def declared_variables(target_dir: Path) -> dict[str, bool]:
+    """variable name -> declared `sensitive = true`, from a module directory's top-level .tf files.
 
-    Read before the calling file is stored, so the value a caller passes in never persists."""
+    The one reader of a module's declarations (Terraform module calls and Terragrunt stacks alike):
+    confined, read before the caller's node is stored, cached per directory for the sync."""
     ctx = confine.current()
-    if ctx is not None and target_dir in ctx.sensitive_dirs:
-        return ctx.sensitive_dirs[target_dir]
+    if ctx is not None and target_dir in ctx.declared_dirs:
+        return ctx.declared_dirs[target_dir]
     boundary = ctx.boundary if ctx is not None else confine.sync_boundary(target_dir)
-    names: set[str] = set()
+    found: dict[str, bool] = {}
     try:
         files = sorted(p for p in target_dir.iterdir() if p.suffix == ".tf" and not p.is_dir())
     except OSError:
@@ -351,12 +352,16 @@ def _sensitive_input_names(target_dir: Path) -> frozenset[str]:
             for name_raw, body in block.items():
                 if name_raw in META_KEYS or not isinstance(body, dict):
                     continue
-                if body.get("sensitive") is True:
-                    names.add(unquote_label(str(name_raw)))
-    found = frozenset(names)
+                name = unquote_label(str(name_raw))
+                found[name] = found.get(name, False) or body.get("sensitive") is True
     if ctx is not None:
-        ctx.sensitive_dirs[target_dir] = found
+        ctx.declared_dirs[target_dir] = found
     return found
+
+
+def _sensitive_input_names(target_dir: Path) -> frozenset[str]:
+    """Names of the variables a module directory declares `sensitive = true`."""
+    return frozenset(name for name, sensitive in declared_variables(target_dir).items() if sensitive)
 
 
 def _module_key(node_id: str) -> str:
@@ -1259,7 +1264,7 @@ def sync_root(
             ctx.notes.clear()
             ctx.budget = confine.SyncBudget()
             ctx.reads.clear()
-            ctx.sensitive_dirs.clear()
+            ctx.declared_dirs.clear()
             _RUN_CACHE.set({"parse": {}})
             if run is not None:
                 run = terragrunt.TgRun(root_path, options)

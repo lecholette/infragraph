@@ -729,7 +729,10 @@ def test_sensitive_inputs_never_reach_sqlite(tmp_path: Path) -> None:
     for secret in ("HUNTER2-SECRET", "TOKEN-VALUE-1", "VARFILE-SECRET-9", "UNDECLARED-SECRET"):
         assert secret not in blob
     attrs = _attrs(db, sid("live/vpc"))
-    assert attrs["db_password"] == "<redacted>" and attrs["api_key"] == "<redacted>"
+    # the resolver never guesses a redacted value (blocker contract): it reads back as UNRESOLVED
+    assert attrs["db_password"] == ("UNRESOLVED", "redacted value") and attrs["api_key"] == ("UNRESOLVED", "redacted value")
+    raw = json.loads(sqlite3.connect(db).execute("select attrs_json from nodes where id = ?", (sid("live/vpc"),)).fetchone()[0])
+    assert str(raw["db_password"]).startswith("<redacted>") and str(raw["api_key"]).startswith("<redacted>")
 
 
 def test_sensitive_mock_outputs_and_secret_env_are_redacted(tmp_path: Path) -> None:

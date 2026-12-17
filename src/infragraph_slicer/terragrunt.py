@@ -20,14 +20,15 @@ from typing import Any, Callable
 
 import hcl2
 
-from infragraph_slicer import tg_source, values
-from infragraph_slicer.store import DiagnosticRecord, NodeRecord, sha256_bytes
+from infragraph_slicer import confine, tg_source, values
+from infragraph_slicer.store import DiagnosticRecord, NodeRecord
 
 scrub_source = tg_source.scrub_source
 
 STACK_FILE = "terragrunt.hcl"
 STACK_KEY = "__stack__"
 OUTSIDE_ERROR = "outside the sync boundary"
+BUDGET_MARKER = f"{confine.REJECTED_PREFIX}{confine.SYNC_BUDGET_EXCEEDED}"
 REDACTED = "<redacted>"
 MAX_INCLUDE_DEPTH = 6
 MAX_READ_DEPTH = 8
@@ -157,6 +158,7 @@ class ParsedHcl:
     data: dict[str, Any] | None
     error: str | None
     text: str
+    refused: str = ""  # confine code when the read was refused (outside boundary, too large, budget, ...)
 
 
 class TgRun:
@@ -165,7 +167,7 @@ class TgRun:
     def __init__(self, root: Path, options: TgOptions) -> None:
         self.root = root
         self.options = options
-        self.boundary = _boundary(root)
+        self.boundary = confine.sync_boundary(root)
         self.allowed = [d for _p, d in options.module_sources]
         self._parsed: dict[Path, ParsedHcl] = {}
         self._digests: dict[str, str] = {}
@@ -190,13 +192,46 @@ class TgRun:
     def stack_id(self, rel: str) -> str:
         return f"module.{self.name(rel)}"
 
+    @staticmethod
+    def is_present(path: Path) -> bool:
+        """Something to read is there (a FIFO or dangling link counts: the confined read then refuses it)."""
+        return os.path.lexists(path) and not path.is_dir()
+
     # -- boundary
     def inside(self, path: Path) -> bool:
         try:
             resolved = path.resolve()
         except OSError:
             return False
-        return any(resolved == base or resolved.is_relative_to(base) for base in [self.boundary, *self.allowed])
+        bases = [self.boundary, *self.allowed, *confine.extra_roots()]
+        return any(resolved == base or resolved.is_relative_to(base) for base in bases)
+
+    def read(self, path: Path) -> confine.ConfinedRead:
+        """The one read of repository content: confined, budgeted, once per file per sync.
+
+        Refusals are recorded on the sync context (so the snapshot is marked incomplete), the same as
+        a refused .tf file."""
+        result = confine.read_sync(path)
+        if result.data is None:
+            self.note_refusal(path, result)
+        return result
+
+    def note_refusal(self, path: Path, result: confine.ConfinedRead) -> None:
+        ctx = confine.current()
+        if ctx is None or not result.code:
+            return
+        if result.code == confine.FILE_UNREADABLE and not os.path.lexists(path):
+            return  # a missing file is a normal answer, not a confinement refusal
+        ctx.rejections[rel_posix(path, self.root)] = (result.code, result.message)
+
+    def refuse_outside(self, path: Path) -> None:
+        """Record an attempted read beyond the sync boundary (the file itself is never touched)."""
+        ctx = confine.current()
+        if ctx is not None:
+            ctx.rejections[rel_posix(path, self.root)] = (
+                confine.FILE_OUTSIDE_BOUNDARY,
+                f"{path.name}: resolves outside the sync boundary",
+            )
 
     # -- parsing
     def parse(self, path: Path) -> ParsedHcl:
@@ -205,23 +240,22 @@ class TgRun:
         if cached is not None:
             return cached
         if not self.inside(path):
-            result = ParsedHcl(path, "", None, OUTSIDE_ERROR, "")
+            self.refuse_outside(path)
+            result = ParsedHcl(path, "", None, OUTSIDE_ERROR, "", confine.FILE_OUTSIDE_BOUNDARY)
             self._parsed[path] = result
             return result
-        try:
-            raw = path.read_bytes()
-            text = raw.decode("utf-8", errors="replace")
-            sha = sha256_bytes(raw)
-        except OSError as exc:
-            result = ParsedHcl(path, "", None, str(exc), "")
+        read = self.read(path)
+        if read.data is None:
+            result = ParsedHcl(path, read.digest(), None, read.message, "", read.code)
         else:
+            text = read.data.decode("utf-8", errors="replace")
             try:
                 from infragraph_slicer.tf_extractor import SERIALIZATION_OPTIONS
 
                 data = hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
-                result = ParsedHcl(path, sha, data, None, text)
+                result = ParsedHcl(path, read.digest(), data, None, text)
             except Exception as exc:  # noqa: BLE001 - untrusted input must never raise
-                result = ParsedHcl(path, sha, None, str(exc).splitlines()[0][:300] if str(exc) else "parse error", text)
+                result = ParsedHcl(path, read.digest(), None, str(exc).splitlines()[0][:300] if str(exc) else "parse error", text)
         self._parsed[path] = result
         return result
 
@@ -234,12 +268,11 @@ class TgRun:
         target = Path(os.path.normpath(self.root / rel))
         value = "?"
         if not self.inside(target):
-            value = "outside"  # never touch a path beyond the sync boundary, not even to stat it
+            # never touch a path beyond the sync boundary; same marker the staleness check computes
+            value = f"{confine.REJECTED_PREFIX}{confine.FILE_OUTSIDE_BOUNDARY}" if kind == "f" else "outside"
         elif kind == "f":
-            try:
-                value = sha256_bytes(target.read_bytes())
-            except OSError:
-                value = "missing"
+            read = self.read(target)
+            value = "missing" if read.code == confine.FILE_UNREADABLE and not os.path.lexists(target) else read.digest()
         elif kind == "x":
             value = "1" if target.exists() else "0"
         elif kind == "d":
@@ -252,14 +285,14 @@ class TgRun:
     def _dir_digest(self, directory: Path) -> str:
         parts: list[str] = []
         try:
-            names = sorted(p.name for p in directory.iterdir() if p.is_file() and p.suffix == ".tf")
+            names = sorted(p.name for p in directory.iterdir() if p.suffix == ".tf" and not p.is_dir())
         except OSError:
             return "missing"
         for name in names:
-            try:
-                parts.append(f"{name}:{sha256_bytes((directory / name).read_bytes())}")
-            except OSError:
-                parts.append(f"{name}:unreadable")
+            digest = self.read(directory / name).digest()
+            if digest == BUDGET_MARKER:
+                return BUDGET_MARKER  # the sync-wide budget ended before this directory was read
+            parts.append(f"{name}:{digest}")
         return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
     def git_state(self, checkout: Path) -> tg_source.GitState:
@@ -274,35 +307,13 @@ class TgRun:
         return all(isinstance(r, list) and len(r) == 2 and self.digest(str(r[0])) == r[1] for r in reads)
 
     def declared_variables(self, module_dir: Path) -> dict[str, bool]:
-        """variable name -> sensitive, from the module's top-level .tf files."""
+        """variable name -> sensitive, from the module's top-level .tf files (the shared confined helper)."""
+        from infragraph_slicer.tf_extractor import declared_variables
+
         cached = self._tf_vars.get(module_dir)
-        if cached is not None:
-            return cached
-        found: dict[str, bool] = {}
-        try:
-            files = sorted(p for p in module_dir.iterdir() if p.is_file() and p.suffix == ".tf")
-        except OSError:
-            files = []
-        from infragraph_slicer.tf_extractor import SERIALIZATION_OPTIONS, unquote_label
-
-        for path in files:
-            try:
-                data = hcl2.loads(path.read_text(encoding="utf-8"), serialization_options=SERIALIZATION_OPTIONS)
-            except Exception:  # noqa: BLE001
-                continue
-            for block in data.get("variable") or []:
-                for name, body in block.items():
-                    if isinstance(body, dict):
-                        found[unquote_label(str(name))] = body.get("sensitive") is True
-        self._tf_vars[module_dir] = found
-        return found
-
-
-def _boundary(root: Path) -> Path:
-    for d in (root, *root.parents):
-        if (d / ".git").exists():
-            return d
-    return root
+        if cached is None:
+            cached = self._tf_vars[module_dir] = declared_variables(module_dir)
+        return cached
 
 
 # ------------------------------------------------------------------ evaluation
@@ -597,9 +608,10 @@ class Evaluator:
         while current == boundary or current.is_relative_to(boundary):
             candidate = Path(os.path.normpath(current / name))
             if not self.run.inside(candidate):
+                self.run.refuse_outside(candidate)
                 self.diag("TG_OUTSIDE_BOUNDARY", f"find_in_parent_folders({name}) leaves the sync boundary, not read")
                 return values.failed("find_in_parent_folders path is outside the sync boundary")
-            exists = candidate.is_file()
+            exists = self.run.is_present(candidate)
             self.sink.probe(candidate, exists)
             if exists:
                 return values.resolved(str(candidate))
@@ -624,9 +636,10 @@ class Evaluator:
         target = self._locate(got[0])
         default = got[1] if len(got) > 1 else None
         if not self.run.inside(target):
+            self.run.refuse_outside(target)
             self.diag("TG_OUTSIDE_BOUNDARY", f"read_terragrunt_config({got[0]}) is outside the sync boundary, not read")
             return values.failed("read outside the sync boundary")
-        if not target.is_file():
+        if not self.run.is_present(target):
             self.sink.probe(target, False)
             if len(got) > 1:
                 return values.resolved(default if default is not None else {})
@@ -701,20 +714,24 @@ class Sink:
 
     def read_tfvars(self, path: Path, ev: Evaluator) -> dict[str, Any] | None:
         if not self.run.inside(path):
+            self.run.refuse_outside(path)
             ev.diag("TG_OUTSIDE_BOUNDARY", f"{path.name} is outside the sync boundary, not read")
             return None
-        data = read_tfvars_file(path)
+        data = read_tfvars_file(self.run, path)
         self.read(path, data is not None)
         if data is None:
             ev.diag("TG_READ_NOT_FOUND", f"var file not readable: {path.name}")
         return data
 
 
-def read_tfvars_file(path: Path) -> dict[str, Any] | None:
+def read_tfvars_file(run: TgRun, path: Path) -> dict[str, Any] | None:
     from infragraph_slicer.tf_extractor import SERIALIZATION_OPTIONS, _clean_dict
 
+    read = run.read(path)
+    if read.data is None:
+        return None
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read.data.decode("utf-8")
         data = json.loads(text) if path.suffix == ".json" else hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
     except Exception:  # noqa: BLE001
         return None
@@ -747,6 +764,9 @@ def _evaluate_file(
         if parsed.error == OUTSIDE_ERROR:
             sink.diag(rel, 1, "TG_OUTSIDE_BOUNDARY", f"{rel} is outside the sync boundary, not read")
             cfg.failed = cfg.incomplete = f"{rel} is outside the sync boundary"
+        elif parsed.refused:
+            sink.diag(rel, 1, "TG_PARSE_ERROR", f"cannot read {rel}: {parsed.error}")
+            cfg.failed = cfg.incomplete = f"{rel} was not read ({parsed.refused})"
         else:
             sink.diag(rel, 1, "TG_PARSE_ERROR", f"cannot parse {rel}: {parsed.error}")
             cfg.failed = cfg.incomplete = f"{rel} did not parse"
@@ -786,11 +806,12 @@ def _evaluate_file(
         target = ev._locate(raw_path)
         info["path"] = rel_posix(target, run.root)
         if not run.inside(target):
+            run.refuse_outside(target)
             ev.diag("TG_OUTSIDE_BOUNDARY", f"include {name or '(unnamed)'} is outside the sync boundary, not read: {raw_path}", line)
             info["status"] = "outside boundary"
             cfg.incomplete = cfg.incomplete or f"include {name} outside boundary"
             continue
-        if not target.is_file():
+        if not run.is_present(target):
             sink.probe(target, False)
             ev.diag("TG_INCLUDE_NOT_FOUND", f"include {name or '(unnamed)'}: file not found: {info['path']}", line)
             info["status"] = "not found"
@@ -1239,16 +1260,17 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
             continue
         vf = Path(os.path.normpath(Path(item) if Path(item).is_absolute() else stack_dir / item))
         if not run.inside(vf):
+            run.refuse_outside(vf)
             sink.diag(hcl_rel, tf_line, "TG_OUTSIDE_BOUNDARY", f"var file is outside the sync boundary, not read: {item}")
             _unread_var_file("var file outside the sync boundary")
             continue
-        if not vf.is_file():
+        if not run.is_present(vf):
             sink.probe(vf, False)
             if not isinstance(item, OptionalPath):
                 sink.diag(hcl_rel, tf_line, "TG_READ_NOT_FOUND", f"var file not found: {item}")
                 _unread_var_file("var file not found")
             continue
-        data = read_tfvars_file(vf)
+        data = read_tfvars_file(run, vf)
         sink.read(vf, data is not None)
         if data is None:
             sink.diag(hcl_rel, tf_line, "TG_PARSE_ERROR", f"var file cannot be parsed: {item}")
@@ -1436,3 +1458,41 @@ def stack_summary(node: NodeRecord) -> dict[str, Any] | None:
     if not isinstance(meta, dict):
         return None
     return {k: v for k, v in meta.items() if k not in ("reads", "options")}
+
+
+# ------------------------------------------------------------------ staleness
+
+
+def stale_reads(conn: sqlite3.Connection, root: Path, extra_roots: list[Path]) -> list[str]:
+    """Paths whose content differs from what a stack's evaluation recorded.
+
+    Covers every file the evaluation read (included and read configs, var-files, generate sources),
+    every path it probed for existence (find_in_parent_folders, optional var-files), the module
+    directories it followed and the git state of mapped checkouts. Reads go through the same
+    confinement helper as sync, so a file that was refused then is refused (and digests) the same now."""
+    changed: set[str] = set()
+    ctx = confine.SyncContext(
+        boundary=confine.sync_boundary(root),
+        budget=confine.SyncBudget(max_files=10**9, max_bytes=10**15),
+        extra_roots=[Path(os.path.realpath(d)) for d in extra_roots],
+    )
+    token = confine.set_context(ctx)
+    try:
+        run = TgRun(root, TgOptions(tuple(("", d) for d in extra_roots)))
+        for row in conn.execute(
+            "SELECT attrs_json FROM nodes WHERE kind = 'module' AND module_path = '' AND attrs_json LIKE ?",
+            (f'%"{STACK_KEY}"%',),
+        ):
+            try:
+                meta = json.loads(row[0]).get(STACK_KEY)
+            except ValueError:
+                continue
+            reads = meta.get("reads") if isinstance(meta, dict) else None
+            for entry in reads or []:
+                if not isinstance(entry, list) or len(entry) != 2 or entry[1] == BUDGET_MARKER:
+                    continue  # (a read the sync budget cut off was never indexed; the snapshot says so)
+                if run.digest(str(entry[0])) != entry[1]:
+                    changed.add(str(entry[0]).partition(":")[2])
+    finally:
+        confine.reset_context(token)
+    return sorted(changed)

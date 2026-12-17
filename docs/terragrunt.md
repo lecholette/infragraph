@@ -28,3 +28,19 @@ Diagnostics: `TG_PARSE_ERROR`, `TG_UNEVALUATED_FUNCTION`, `TG_DEPENDENCY_MISSING
 `TG_DEPENDENCY_UNRESOLVED`, `TG_INCLUDE_NOT_FOUND`, `TG_READ_NOT_FOUND`, `TG_OUTSIDE_BOUNDARY`,
 `TG_UNSUPPORTED` (including `terragrunt.stack.hcl`), `TG_SOURCE_UNRESOLVED`, `TG_NO_SOURCE`,
 `TG_GENERATE_UNPARSED`, `TG_VARFILE_UNRESOLVED`, `TG_INPUTS_UNRESOLVED`, `SOURCE_REF_MISMATCH`.
+
+## Confinement, secrets and staleness
+
+- Every file a stack reads (`terragrunt.hcl`, included and `read_terragrunt_config` files, var-files,
+  `.git` metadata of mapped checkouts) goes through the same confined-read helper as `.tf` files:
+  regular files only, inside the enclosing git repository (or the synced root) or inside a
+  `--module-source` directory, under the per-file and per-sync budgets (each file is charged once per
+  sync, however many stacks use it). A refused read is a diagnostic (`FILE_OUTSIDE_BOUNDARY`,
+  `FILE_NOT_REGULAR`, `FILE_TOO_LARGE`, `SYNC_BUDGET_EXCEEDED`), marks the snapshot incomplete (every
+  answer becomes `possible`) and leaves the stack's inputs UNRESOLVED.
+- Inputs and var-file values bound to a variable the module declares `sensitive = true` are replaced
+  by the redaction marker before the stack is stored; taint then follows the same fixed point as for
+  ordinary module calls.
+- `sync`'s staleness check covers every file a stack read, every path it probed for existence
+  (an optional var-file that appears later), the module directories it followed and the git state of
+  mapped checkouts.

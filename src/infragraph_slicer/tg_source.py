@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qsl
 
+from infragraph_slicer import confine
+
 _FORCED_RE = re.compile(r"^([A-Za-z0-9]+)::(.*)$")
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:/*")
 _SCP_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+@)?([A-Za-z0-9.-]+):(?!//)(.+)$")
@@ -124,18 +126,22 @@ class GitState:
 
 
 def _read(path: Path) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
+    """Text of a git metadata file, through the shared confined-read helper (boundary and budget)."""
+    result = confine.read_sync(path)
+    if result.data is None:
         return None
+    return result.data.decode("utf-8", errors="replace").strip()
 
 
 def _peel(git_dir: Path, sha: str) -> str | None:
     """Commit a tag object points to; the sha itself for a commit; None if unreadable (packed)."""
     obj = git_dir / "objects" / sha[:2] / sha[2:]
+    packed = confine.read_sync(obj)
+    if packed.data is None:
+        return None
     try:
-        raw = zlib.decompress(obj.read_bytes())
-    except (OSError, zlib.error):
+        raw = zlib.decompress(packed.data)
+    except zlib.error:
         return None
     header, _, body = raw.partition(b"\0")
     if header.startswith(b"tag "):

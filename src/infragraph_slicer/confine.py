@@ -58,7 +58,7 @@ class SyncContext:
     budget: SyncBudget = field(default_factory=SyncBudget)
     rejections: dict[str, tuple[str, str]] = field(default_factory=dict)  # rel path -> (code, message)
     notes: dict[str, tuple[str, str]] = field(default_factory=dict)  # non-confinement diagnostics
-    sensitive_dirs: dict[Path, frozenset[str]] = field(default_factory=dict)
+    declared_dirs: dict[Path, dict[str, bool]] = field(default_factory=dict)  # module dir -> variable -> sensitive
     extra_roots: list[Path] = field(default_factory=list)  # directories the user named on the command line
     reads: dict[Path, "ConfinedRead"] = field(default_factory=dict)  # one charge per file per sync
 

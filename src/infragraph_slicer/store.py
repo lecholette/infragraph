@@ -349,6 +349,9 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
         for name in sorted(set(before) | set(now)):
             if before.get(name) != now.get(name):
                 changed.add(name)
+    from infragraph_slicer import terragrunt
+
+    changed.update(terragrunt.stale_reads(conn, root_path, extra))
     tracked_dirs = {
         Path(rel).parent.as_posix() for rel in stored if not rel.endswith((".hcl", ".tfvars", ".json"))
     } | {"."}
