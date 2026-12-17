@@ -251,6 +251,11 @@ def _bucket_pab_target(graph: Any, finding: Any) -> tuple[NodeRecord, str] | Non
     policy = graph.by_id.get(finding.path[0].node)
     if policy is None or policy.type != "aws_s3_bucket_policy":
         return None
+    # PAB only neutralises wildcard principals; service or unknown grants survive it.
+    if not all(_wildcard_principal(s) and not _service_principal(s) and not s.principals_unknown
+               for _label, stmts in graph.instance_statement_sets(policy)
+               for s in stmts if _risky_allow("EXP002", s)):
+        return None
     targets = [target for target in graph.resolved_targets(policy, ("bucket",))
                if target.type == "aws_s3_bucket"]
     if len(targets) != 1:

@@ -315,3 +315,13 @@ def test_p8d_nested_module_values_not_shared_across_instances(
     result = _evaluate_fixture(fixture, tmp_path)
     assert _anchors(result, "EXP004") == {'aws_iam_policy.profile["red"]'}
     assert f'aws_iam_policy.profile["{safe_key}"]' not in _anchors(result, "EXP004")
+
+
+def test_p8d_p3_pab_does_not_mitigate_service_principal_grant(
+    tmp_path: Path,
+) -> None:
+    # PAB blocks wildcard principals only; an unscoped service grant stays active.
+    result = _evaluate_fixture("p8d_p3_service", tmp_path)
+    finding = _finding(result, "EXP002", "aws_s3_bucket.b")
+    assert finding.status == "active"
+    assert finding.mitigation is None
