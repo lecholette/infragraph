@@ -271,6 +271,8 @@ def _matching_close(text: str, open_index: int, opener: str, closer: str) -> int
 def _split_primary_chain(text: str) -> tuple[str, str] | None:
     if text.startswith("("):
         end = _matching_close(text, 0, "(", ")")
+    elif text[:1] in ("[", "{"):
+        end = _matching_close(text, 0, text[0], "]" if text[0] == "[" else "}")
     else:
         call = CALL_RE.match(text)
         if call is None:
@@ -531,9 +533,9 @@ class ValueResolver:
         return result
 
     def _eval_compound(self, node: NodeRecord, text: str, env: dict[str, Any], depth: int) -> Resolution:
-        if text.startswith("[") and text.endswith("]"):
+        if text.startswith("[") and _matching_close(text, 0, "[", "]") == len(text) - 1:
             return self._eval_list(node, text[1:-1], env, depth)
-        if text.startswith("{") and text.endswith("}"):
+        if text.startswith("{") and _matching_close(text, 0, "{", "}") == len(text) - 1:
             return self._eval_map(node, text[1:-1], env, depth)
         chained = _split_primary_chain(text)
         if chained is not None:
@@ -905,7 +907,19 @@ class ValueResolver:
         target = self.by_id.get(join_id(node.module_path, f"var.{name}"))
         if target is None or target.kind != "variable": return failed("unknown value")
         if self._root_reads is not None and not target.module_path: self._root_reads.add(name)
-        return self._with_type_defaults(target, self._lookup_var_raw(target, name, depth), depth)
+        raw = self._without_null(target, self._lookup_var_raw(target, name, depth), depth)
+        return self._with_type_defaults(target, raw, depth)
+
+    def _without_null(self, target: NodeRecord, result: Resolution, depth: int) -> Resolution:
+        """A `nullable = false` variable takes its default when the caller passes null."""
+        if result.unresolved or None not in result.values or str(target.attrs.get("nullable")).lower() != "false":
+            return result
+        if "default" not in target.attrs:
+            return result
+        default = self._variable_default(target, depth + 1)
+        if default.unresolved:
+            return default
+        return resolved(*[item for value in result.values for item in (default.values if value is None else (value,))])
 
     def _lookup_var_raw(self, target: NodeRecord, name: str, depth: int) -> Resolution:
         active_env = self._active_module_env(target.module_path) if target.module_path else None
@@ -938,7 +952,7 @@ class ValueResolver:
             return value
         out = dict(value)
         for name, field in shape.fields.items():
-            if name in out:
+            if name in out and not (out[name] is None and field.optional):
                 out[name] = self._apply_type(target, field.shape, out[name], depth + 1)
             elif field.optional:
                 out[name] = self._apply_type(target, field.shape, self._optional_default(target, field, depth + 1), depth + 1)
@@ -991,6 +1005,8 @@ class ValueResolver:
         )
         if result.unresolved:
             return [], result.reason
+        if builder is _each_envs and any(_has_unknown_key(c) for c in result.values):
+            return [], "unknown for_each key"
         envs: list[dict[str, Any]] = []
         for candidate in result.values:
             envs.extend(builder(candidate))
@@ -1136,6 +1152,14 @@ def _zero_expansion(
     return InstanceExpansion(kind=kind, envs=(("", env),), unresolved=True, possible="value depends on a variable")
 
 
+def _normalise_count(result: Resolution) -> Resolution:
+    """A numeric string count converts to a number; a negative count is a Terraform error, not zero."""
+    counts = [int(c) if isinstance(c, str) and re.fullmatch(r"-?\d+", c.strip()) else c for c in result.values]
+    if any(isinstance(c, int) and not isinstance(c, bool) and c < 0 for c in counts):
+        return failed("negative count")
+    return resolved(*counts)
+
+
 def expand_instances(
     node: NodeRecord, resolver: ValueResolver
 ) -> InstanceExpansion:
@@ -1146,6 +1170,8 @@ def expand_instances(
     result = resolver.resolve_partial(node, raw)
     if not result.unresolved and kind == "for_each" and any(_has_unknown_key(c) for c in result.values):
         result = failed("unknown for_each key")
+    if kind == "count" and not result.unresolved:
+        result = _normalise_count(result)
     if result.unresolved:
         env = unknown_iter_env(kind, result.reason)
         return InstanceExpansion(
@@ -1495,7 +1521,8 @@ def _conditional_truths(result: Resolution) -> list[bool | None]:
         return [None]
     out: list[bool | None] = []
     for value in result.values:
-        truth = _truthy(value)
+        # A null predicate is a Terraform error, never false: the real value is not this one.
+        truth = None if value is None else _truthy(value)
         if truth not in out:
             out.append(truth)
     return out
@@ -1559,7 +1586,15 @@ def _apply_binary_resolution(
     return resolved(*outcomes)
 
 
+def _hole_compare_undecided(left: Any, right: Any) -> bool:
+    """An account id is unknown until plan time: comparing it to anything else decides nothing."""
+    holes = (isinstance(left, AccountIdHole), isinstance(right, AccountIdHole))
+    return any(holes) and not (all(holes) and left == right)
+
+
 def _apply_binary(operator: str, left: Any, right: Any) -> Any:
+    if operator in ("==", "!=") and _hole_compare_undecided(left, right):
+        return INVALID
     if operator in ("==", "!=") and (has_unknown(left) or has_unknown(right)):
         return _compare_unknown(operator, left, right)
     if operator in ("&&", "||"):
@@ -1913,7 +1948,7 @@ def _index_value(value: Any, index: Any) -> Any:
 
 
 FUNCTIONS: dict[str, Callable[[list[Any]], Any]] = {
-    "toset": lambda args: _as_list(args),
+    "toset": lambda args: _as_set(args),
     "tolist": lambda args: _as_list(args),
     "tostring": lambda args: _tostring(args),
     "tonumber": lambda args: _tonumber(args),
@@ -1970,6 +2005,21 @@ def _call_function(name: str, args: list[Any]) -> Any:
 
 def _as_list(args: list[Any]) -> Any:
     return list(args[0]) if len(args) == 1 and isinstance(args[0], list) else INVALID
+
+
+def _as_set(args: list[Any]) -> Any:
+    items = _as_list(args)
+    if items is INVALID or has_unknown(items):
+        return items
+    return _dedupe(items)
+
+
+def _dedupe(items: list[Any]) -> list[Any]:
+    out: list[Any] = []
+    for item in items:
+        if not any(_same_value(item, seen) for seen in out):
+            out.append(item)
+    return out
 
 
 def _any_all_true(args: list[Any], *, any_: bool) -> Any:
@@ -2126,11 +2176,7 @@ def _compact(args: list[Any]) -> Any:
 def _distinct(args: list[Any]) -> Any:
     if len(args) != 1 or not isinstance(args[0], list):
         return INVALID
-    out: list[Any] = []
-    for item in args[0]:
-        if not any(_same_value(item, seen) for seen in out):
-            out.append(item)
-    return out
+    return _dedupe(args[0])
 
 
 def _flatten(args: list[Any]) -> Any:
@@ -2184,7 +2230,11 @@ def _sort(args: list[Any]) -> Any:
 def _contains(args: list[Any]) -> Any:
     if len(args) != 2 or not isinstance(args[0], list):
         return INVALID
-    return any(_same_value(args[1], item) for item in args[0])
+    if any(_same_value(args[1], item) for item in args[0]):
+        return True
+    if isinstance(args[1], AccountIdHole) or any(isinstance(item, AccountIdHole) for item in args[0]):
+        return INVALID
+    return False
 
 
 def _concat(args: list[Any]) -> Any:
