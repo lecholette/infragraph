@@ -12,35 +12,46 @@ from typing import Any
 from infragraph_slicer.store import NodeRecord
 
 
-class _UnresolvedType:
+class _Invalid:
+    pass
+
+
+INVALID = _Invalid()
+
+MAX_CHOICES = 64
+
+
+@dataclass(frozen=True)
+class AccountIdHole:
+    source: str
+
+
+@dataclass(frozen=True)
+class AccountArn:
+    prefix: str
+    suffix: str
+    source: str
+
+    def display(self) -> str:
+        return f"{self.prefix}${{{self.source}}}{self.suffix}"
+
+
+@dataclass(frozen=True)
+class Resolution:
+    values: tuple[Any, ...] = ()
+    reason: str = ""
+
+    @property
+    def unresolved(self) -> bool:
+        return bool(self.reason)
+
     def __repr__(self) -> str:
-        return "UNRESOLVED"
-
-
-UNRESOLVED = _UnresolvedType()
-
-
-class _Alternatives:
-    def __init__(self, options: list[Any]) -> None:
-        flat: list[Any] = []
-        for option in options:
-            if isinstance(option, _Alternatives):
-                flat.extend(option.options)
-            else:
-                flat.append(option)
-        unique: list[Any] = []
-        for option in flat:
-            if not any(_same_value(option, seen) for seen in unique):
-                unique.append(option)
-        self.options = unique
-
-    def __repr__(self) -> str:
-        return f"ALT{self.options!r}"
+        if self.unresolved:
+            return f"UNRESOLVED({self.reason})"
+        return f"RESOLVED{self.values!r}"
 
 
 def _same_value(left: Any, right: Any) -> bool:
-    if left is UNRESOLVED or right is UNRESOLVED:
-        return left is right
     if type(left) is not type(right):
         return False
     try:
@@ -49,46 +60,34 @@ def _same_value(left: Any, right: Any) -> bool:
         return left is right
 
 
-def _make_choice(options: list[Any]) -> Any:
-    flattened: list[Any] = []
-    for option in options:
-        if isinstance(option, _Alternatives):
-            flattened.extend(option.options)
-        else:
-            flattened.append(option)
+def resolved(*items: Any) -> Resolution:
+    if not items:
+        return failed("no value")
     unique: list[Any] = []
-    for option in flattened:
-        if not any(_same_value(option, seen) for seen in unique):
-            unique.append(option)
-    if len(unique) == 1:
-        return unique[0]
-    return _Alternatives(unique)
+    for item in items:
+        if not any(_same_value(item, seen) for seen in unique):
+            unique.append(item)
+    if len(unique) > MAX_CHOICES:
+        return failed("choice budget")
+    return Resolution(tuple(unique))
 
 
-def _contains_unresolved(value: Any) -> bool:
-    if value is UNRESOLVED:
-        return True
-    if isinstance(value, _Alternatives):
-        return any(option is UNRESOLVED for option in value.options)
-    return False
+def failed(reason: str) -> Resolution:
+    return Resolution((), reason or "unknown value")
 
 
-def _expand_choices(
-    items: list[Any], build: Callable[[list[Any]], Any], limit: int = 64
-) -> Any:
+def _product(items: list[list[Any]]) -> list[list[Any]] | None:
+    size = 1
+    for item in items:
+        if not item:
+            return None
+        size *= len(item)
+        if size > MAX_CHOICES:
+            return None
     combos: list[list[Any]] = [[]]
     for item in items:
-        options = item.options if isinstance(item, _Alternatives) else [item]
-        combos = [combo + [option] for combo in combos for option in options]
-        if len(combos) > limit:
-            combos = combos[:limit]
-    return _make_choice([build(combo) for combo in combos])
-
-
-def _choice_options(value: Any) -> list[Any]:
-    if isinstance(value, _Alternatives):
-        return list(value.options)
-    return [value]
+        combos = [combo + [option] for combo in combos for option in item]
+    return combos
 
 
 TRAVERSAL_RE = re.compile(
@@ -115,45 +114,6 @@ def _cap_text(text: str) -> str:
     if len(text) > MAX_RESOLVED_LEN:
         raise _LimitExceeded("length cap")
     return text
-
-
-def is_unresolved_value(value: Any) -> bool:
-    if value is UNRESOLVED:
-        return True
-    if isinstance(value, str):
-        return "${" in value
-    if isinstance(value, _Alternatives):
-        return any(is_unresolved_value(option) for option in value.options)
-    if isinstance(value, (list, tuple)):
-        return any(is_unresolved_value(item) for item in value)
-    if isinstance(value, dict):
-        return any(is_unresolved_value(item) for item in value.values())
-    return False
-
-
-def template_literal_text(value: str) -> str:
-    pieces: list[str] = []
-    index = 0
-    while index < len(value):
-        start = value.find("${", index)
-        if start < 0:
-            pieces.append(value[index:])
-            break
-        if start > index:
-            pieces.append(value[index:start])
-        end = _template_end(value, start)
-        if end >= len(value):
-            return "".join(pieces)
-        index = end + 1
-    return "".join(pieces)
-
-
-def is_partially_unresolved(value: Any) -> bool:
-    return (
-        isinstance(value, str)
-        and "${" in value
-        and bool(template_literal_text(value).strip())
-    )
 
 
 def join_id(prefix: str, ident: str) -> str:
@@ -312,297 +272,152 @@ def _unquote_hcl(text: str) -> str:
     return text[1:-1] if len(text) >= 2 else text
 
 
+def _combine_resolution_lists(items: list[Resolution]) -> Resolution:
+    for item in items:
+        if item.unresolved:
+            return item
+    combos = _product([list(item.values) for item in items])
+    if combos is None:
+        return failed("choice budget")
+    return resolved(*[list(combo) for combo in combos])
+
+
 class ValueResolver:
     def __init__(self, by_id: dict[str, NodeRecord]) -> None:
         self.by_id = by_id
         self._steps = 0
-        self._reasons: list[str] = []
-        self._local_cache: dict[tuple[str, str], tuple[Any, str | None]] = {}
-        self._var_cache: dict[tuple[str, str], tuple[Any, str | None]] = {}
-        self._output_cache: dict[tuple[str, str], tuple[Any, str | None]] = {}
+        self._limit_reason = ""
+        self._local_cache: dict[tuple[str, str], Resolution] = {}
+        self._var_cache: dict[tuple[str, str], Resolution] = {}
+        self._output_cache: dict[tuple[str, str], Resolution] = {}
 
-    def resolve(
-        self,
-        node: NodeRecord,
-        value: Any,
-        env: dict[str, Any] | None = None,
-    ) -> Any:
-        result, _reason = self.resolve_with_reason(node, value, env)
-        return result
-
-    def resolve_with_reason(
-        self,
-        node: NodeRecord,
-        value: Any,
-        env: dict[str, Any] | None = None,
-    ) -> tuple[Any, str | None]:
-        self._begin()
+    def resolve(self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None) -> Resolution:
+        self._steps, self._limit_reason = 0, ""
         try:
             result = self._resolve_value(node, value, env or {}, 0)
         except _LimitExceeded as exc:
-            self._note_reason(exc.reason)
-            result = UNRESOLVED
+            return failed(exc.reason)
         except RecursionError:
-            self._note_reason("depth limit")
-            result = UNRESOLVED
-        if isinstance(result, _Alternatives):
-            result = _pick_riskier(result.options)
-        reason = None
-        if is_unresolved_value(result):
-            reason = self._reasons[0] if self._reasons else "unknown value"
-        return result, reason
-
-    def resolve_choices(
-        self,
-        node: NodeRecord,
-        value: Any,
-        env: dict[str, Any] | None = None,
-    ) -> list[Any]:
-        choices, _reason = self.resolve_choices_with_reason(node, value, env)
-        return choices
-
-    def resolve_choices_with_reason(
-        self,
-        node: NodeRecord,
-        value: Any,
-        env: dict[str, Any] | None = None,
-    ) -> tuple[list[Any], str | None]:
-        self._begin()
-        try:
-            result = self._resolve_value(node, value, env or {}, 0)
-            choices = _choice_options(result)
-        except _LimitExceeded as exc:
-            self._note_reason(exc.reason)
-            choices = [UNRESOLVED]
-        except RecursionError:
-            self._note_reason("depth limit")
-            choices = [UNRESOLVED]
-        reason = None
-        if any(is_unresolved_value(choice) for choice in choices):
-            reason = self._reasons[0] if self._reasons else "unknown value"
-        return choices, reason
-
-    def _begin(self) -> None:
-        self._steps = 0
-        self._reasons = []
-
-    def _note_reason(self, reason: str) -> None:
-        if reason not in self._reasons:
-            self._reasons.append(reason)
+            return failed("depth limit")
+        return failed(self._limit_reason) if self._limit_reason else result
 
     def _consume_step(self) -> bool:
         self._steps += 1
-        if self._steps > MAX_STEPS:
-            self._note_reason("step budget")
-            return False
-        return True
+        if self._steps <= MAX_STEPS:
+            return True
+        if not self._limit_reason:
+            self._limit_reason = "step budget"
+        return False
 
-    def _store_memo(
-        self,
-        cache: dict[tuple[str, str], tuple[Any, str | None]],
-        key: tuple[str, str],
-        before: int,
-        result: Any,
-    ) -> Any:
-        del before
-        if not is_unresolved_value(result):
-            cache[key] = (result, None)
+    def _store_memo(self, cache: dict[tuple[str, str], Resolution], key: tuple[str, str], result: Resolution) -> Resolution:
+        if not result.unresolved:
+            cache[key] = result
         return result
 
-    def _memo_lookup(
-        self,
-        cache: dict[tuple[str, str], tuple[Any, str | None]],
-        key: tuple[str, str],
-    ) -> tuple[bool, Any]:
-        if key not in cache:
-            return False, None
-        value, reason = cache[key]
-        if reason is not None:
-            self._note_reason(reason)
-        return True, value
-
-    def _resolve_value(
-        self,
-        node: NodeRecord,
-        value: Any,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _resolve_value(self, node: NodeRecord, value: Any, env: dict[str, Any], depth: int) -> Resolution:
         if not self._consume_step():
-            return UNRESOLVED
+            return failed(self._limit_reason or "step budget")
         if depth > MAX_DEPTH:
-            self._note_reason("depth limit")
-            return UNRESOLVED
+            return failed("depth limit")
+        if isinstance(value, Resolution):
+            return value
+        if isinstance(value, (AccountIdHole, AccountArn)):
+            return resolved(value)
         if isinstance(value, str):
             return self._resolve_string(node, value, env, depth)
         if isinstance(value, list):
-            items = [
-                self._resolve_value(node, item, env, depth + 1)
-                for item in value
-            ]
-            return _expand_choices(items, list)
+            return self._resolve_list(node, value, env, depth)
         if isinstance(value, dict):
-            resolved = {
-                key: self._resolve_value(node, item, env, depth + 1)
-                for key, item in value.items()
-            }
-            keys = list(resolved)
-            return _expand_choices(
-                [resolved[key] for key in keys],
-                lambda combo: {
-                    key: combo[index] for index, key in enumerate(keys)
-                },
-            )
-        return value
+            return self._resolve_map(node, value, env, depth)
+        return resolved(value)
 
-    def _resolve_string(
-        self,
-        node: NodeRecord,
-        value: str,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _resolve_list(self, node: NodeRecord, value: list[Any], env: dict[str, Any], depth: int) -> Resolution:
+        return _combine_resolution_lists([
+            self._resolve_value(node, item, env, depth + 1) for item in value
+        ])
+
+    def _resolve_map(self, node: NodeRecord, value: dict[str, Any], env: dict[str, Any], depth: int) -> Resolution:
+        keys = list(value)
+        items = [self._resolve_value(node, value[key], env, depth + 1) for key in keys]
+        for item in items:
+            if item.unresolved:
+                return item
+        combos = _product([list(item.values) for item in items])
+        if combos is None:
+            return failed("choice budget")
+        built = [{key: combo[index] for index, key in enumerate(keys)} for combo in combos]
+        return resolved(*built)
+
+    def _resolve_string(self, node: NodeRecord, value: str, env: dict[str, Any], depth: int) -> Resolution:
         if "${" not in value:
-            return value
-        segments = self._scan_segments(node, value, env, depth)
-        if not segments:
-            return value
-        if len(segments) == 1 and segments[0][0] == "expr":
-            result, _original = segments[0][1]
-            return value if result is UNRESOLVED else result
-        return _join_segments(segments)
-
-    def _scan_segments(
-        self,
-        node: NodeRecord,
-        value: str,
-        env: dict[str, Any],
-        depth: int,
-    ) -> list[tuple[str, Any]]:
+            return resolved(value)
         segments: list[tuple[str, Any]] = []
-        cursor = 0
-        index = 0
+        cursor = index = 0
         while index < len(value):
             start = value.find("${", index)
             if start < 0:
                 break
             end = _template_end(value, start)
             if end >= len(value):
-                break
+                return failed("unterminated template")
             if start > cursor:
                 segments.append(("lit", value[cursor:start]))
             expr = value[start + 2 : end]
-            result = self._eval_expr(node, expr, env, depth + 1)
-            segments.append(("expr", (result, value[start : end + 1])))
-            cursor = end + 1
-            index = end + 1
+            segments.append(("expr", self._eval_expr(node, expr, env, depth + 1)))
+            cursor = index = end + 1
         if cursor < len(value):
             segments.append(("lit", value[cursor:]))
-        return segments
+        if len(segments) == 1 and segments[0][0] == "expr":
+            return segments[0][1]
+        return _render_template(segments)
 
-    def _eval_expr(
-        self,
-        node: NodeRecord,
-        expr: str,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_expr(self, node: NodeRecord, expr: str, env: dict[str, Any], depth: int) -> Resolution:
         if not self._consume_step():
-            return UNRESOLVED
+            return failed(self._limit_reason or "step budget")
         if depth > MAX_DEPTH:
-            self._note_reason("depth limit")
-            return UNRESOLVED
+            return failed("depth limit")
         text = _strip_outer_parens(expr.strip())
         if not text:
-            return UNRESOLVED
+            return failed("unknown value")
         literal = _literal_value(text)
-        if literal is not UNRESOLVED:
-            return literal
+        if literal is not INVALID:
+            return resolved(literal)
         conditional = _split_ternary(text)
         if conditional is not None:
-            return self._eval_conditional(
-                node, conditional, env, depth + 1
-            )
+            return self._eval_conditional(node, conditional, env, depth + 1)
         binary = self._eval_binary(node, text, env, depth + 1)
-        if binary is not UNRESOLVED:
+        if binary is not None:
             return binary
         return self._eval_compound(node, text, env, depth)
 
-    def _eval_conditional(
-        self,
-        node: NodeRecord,
-        parts: tuple[str, str, str],
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_conditional(self, node: NodeRecord, parts: tuple[str, str, str], env: dict[str, Any], depth: int) -> Resolution:
         condition_expr, true_expr, false_expr = parts
         condition = self._eval_expr(node, condition_expr, env, depth)
         outcomes: list[Any] = []
-        for option in _choice_options(condition):
-            outcomes.extend(
-                self._conditional_branches(
-                    node, option, true_expr, false_expr, env, depth
-                )
-            )
-        choice = _make_choice(outcomes)
-        if _contains_unresolved(choice):
-            self._note_reason("conditional branch unresolved")
-        return choice
+        for truth in _conditional_truths(condition):
+            for expr in _conditional_branches(truth, true_expr, false_expr):
+                result = self._eval_expr(node, expr, env, depth + 1)
+                if result.unresolved:
+                    return failed("conditional branch unresolved")
+                outcomes.extend(result.values)
+        return resolved(*outcomes)
 
-    def _conditional_branches(
-        self,
-        node: NodeRecord,
-        condition: Any,
-        true_expr: str,
-        false_expr: str,
-        env: dict[str, Any],
-        depth: int,
-    ) -> list[Any]:
-        truth = _truthy(condition)
-        if truth is True:
-            return [self._eval_expr(node, true_expr, env, depth + 1)]
-        if truth is False:
-            return [self._eval_expr(node, false_expr, env, depth + 1)]
-        return [
-            self._eval_expr(node, true_expr, env, depth + 1),
-            self._eval_expr(node, false_expr, env, depth + 1),
-        ]
-
-    def _eval_binary(
-        self,
-        node: NodeRecord,
-        text: str,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_binary(self, node: NodeRecord, text: str, env: dict[str, Any], depth: int) -> Resolution | None:
         if text.startswith("!") and not text.startswith("!="):
-            operand = self._eval_expr(node, text[1:], env, depth + 1)
-            return _expand_choices(
-                [operand],
-                lambda combo: _negate_truth(combo[0]),
-            )
+            return _negate_resolution(self._eval_expr(node, text[1:], env, depth + 1))
         found = _find_top_operator(text)
         if found is None:
-            return UNRESOLVED
+            return None
         operator, index = found
         left_expr = text[:index].strip()
         right_expr = text[index + len(operator) :].strip()
         if not left_expr or not right_expr:
-            return UNRESOLVED
+            return failed("unknown value")
         left = self._eval_expr(node, left_expr, env, depth + 1)
         right = self._eval_expr(node, right_expr, env, depth + 1)
-        return _expand_choices(
-            [left, right],
-            lambda combo: _apply_binary(operator, combo[0], combo[1]),
-        )
+        return _apply_binary_resolution(operator, left, right)
 
-    def _eval_compound(
-        self,
-        node: NodeRecord,
-        text: str,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_compound(self, node: NodeRecord, text: str, env: dict[str, Any], depth: int) -> Resolution:
         if text.startswith("[") and text.endswith("]"):
             return self._eval_list(node, text[1:-1], env, depth)
         if text.startswith("{") and text.endswith("}"):
@@ -611,230 +426,138 @@ class ValueResolver:
         if chained is not None:
             base_text, chain_text = chained
             value = self._eval_expr(node, base_text, env, depth + 1)
-            return self._apply_chain(
-                value, self._chain_steps(chain_text), node, env, depth
-            )
+            return self._apply_chain(value, self._chain_steps(chain_text), node, env, depth)
         call = CALL_RE.match(text)
         if call is not None and text.endswith(")"):
             inner = text[call.end() : -1]
-            return self._eval_call(
-                call.group(1), _split_top_level(inner), node, env, depth
-            )
+            return self._eval_call(call.group(1), _split_top_level(inner), node, env, depth)
         traversal = TRAVERSAL_RE.match(text)
         if traversal is None:
-            return UNRESOLVED
-        return self._eval_traversal(
-            node, traversal.group(1), traversal.group(2), env, depth
-        )
+            return failed("unsupported expression")
+        return self._eval_traversal(node, traversal.group(1), traversal.group(2), env, depth)
 
-    def _eval_list(
-        self,
-        node: NodeRecord,
-        inner: str,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_list(self, node: NodeRecord, inner: str, env: dict[str, Any], depth: int) -> Resolution:
         for_kind = _parse_for(inner, is_map=False)
         if for_kind is not None:
             return self._eval_for(node, for_kind, env, depth)
-        parts = _split_top_level(inner)
-        items = [self._eval_expr(node, part, env, depth + 1) for part in parts]
-        if any(item is UNRESOLVED for item in items):
-            return UNRESOLVED
-        return _expand_choices(items, list)
+        items = [self._eval_expr(node, part, env, depth + 1) for part in _split_top_level(inner)]
+        return _combine_resolution_lists(items)
 
-    def _eval_map(
-        self,
-        node: NodeRecord,
-        inner: str,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_map(self, node: NodeRecord, inner: str, env: dict[str, Any], depth: int) -> Resolution:
         for_kind = _parse_for(inner, is_map=True)
         if for_kind is not None:
             return self._eval_for(node, for_kind, env, depth)
-        entries: list[tuple[str, Any]] = []
+        entries: list[tuple[Resolution, Resolution]] = []
         for entry in _split_top_level(inner):
             parsed = _split_map_entry(entry)
             if parsed is None:
-                return UNRESOLVED
+                return failed("unknown value")
             raw_key, raw_value = parsed
-            key = _map_key_value(raw_key, node, self, env, depth + 1)
-            value = self._eval_expr(node, raw_value, env, depth + 1)
-            if key is UNRESOLVED or value is UNRESOLVED:
-                return UNRESOLVED
-            entries.append((str(key), value))
-        if any(isinstance(value, _Alternatives) for _key, value in entries):
-            keys = [key for key, _value in entries]
-            values = [value for _key, value in entries]
-            return _expand_choices(
-                values,
-                lambda combo: {
-                    key: combo[index] for index, key in enumerate(keys)
-                },
-            )
-        return {key: value for key, value in entries}
+            entries.append((
+                self._map_key_value(raw_key, node, env, depth + 1),
+                self._eval_expr(node, raw_value, env, depth + 1),
+            ))
+        return _combine_map_entries(entries)
 
-    def _eval_for(
-        self,
-        node: NodeRecord,
-        parsed: _ForSpec,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _map_key_value(self, raw_key: str, node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
+        text = raw_key.strip()
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", text):
+            return resolved(text)
+        return self._eval_expr(node, text, env, depth)
+
+    def _eval_for(self, node: NodeRecord, parsed: _ForSpec, env: dict[str, Any], depth: int) -> Resolution:
         collection = self._eval_expr(node, parsed.collection, env, depth + 1)
-        if collection is UNRESOLVED:
-            return UNRESOLVED
-        if isinstance(collection, _Alternatives):
-            options = [
-                self._eval_for_collection(node, parsed, option, env, depth)
-                for option in collection.options
-                if option is not UNRESOLVED
-            ]
-            return _make_choice(options) if options else UNRESOLVED
-        return self._eval_for_collection(node, parsed, collection, env, depth)
+        if collection.unresolved:
+            return collection
+        outcomes: list[Any] = []
+        for candidate in collection.values:
+            result = self._eval_for_collection(node, parsed, candidate, env, depth)
+            if result.unresolved:
+                return result
+            outcomes.extend(result.values)
+        return resolved(*outcomes) if outcomes else resolved({} if parsed.is_map else [])
 
-    def _eval_for_collection(
-        self,
-        node: NodeRecord,
-        parsed: _ForSpec,
-        collection: Any,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_for_collection(self, node: NodeRecord, parsed: _ForSpec, collection: Any, env: dict[str, Any], depth: int) -> Resolution:
         pairs = _for_pairs(collection, len(parsed.names))
         if pairs is None:
-            return UNRESOLVED
+            return failed("unknown value")
         if parsed.is_map:
             return self._eval_for_map(node, parsed, pairs, env, depth)
         return self._eval_for_list(node, parsed, pairs, env, depth)
 
-    def _eval_for_list(
-        self,
-        node: NodeRecord,
-        parsed: _ForSpec,
-        pairs: list[tuple[Any, Any]],
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
-        out: list[Any] = []
+    def _eval_for_list(self, node: NodeRecord, parsed: _ForSpec, pairs: list[tuple[Any, Any]], env: dict[str, Any], depth: int) -> Resolution:
+        items: list[Resolution] = []
         for key, value in pairs:
             iter_env = _for_env(env, parsed.names, key, value)
-            if not _for_matches(
-                node, self, parsed.condition, iter_env, depth
-            ):
+            match = self._for_condition(node, parsed, iter_env, depth)
+            if match is None:
+                return failed("for condition unresolved")
+            if not match:
                 continue
             item = self._eval_expr(node, parsed.result, iter_env, depth + 1)
-            if item is UNRESOLVED:
-                return UNRESOLVED
-            out.append(item)
-        return out
+            if item.unresolved:
+                return item
+            items.append(item)
+        return _combine_resolution_lists(items)
 
-    def _eval_for_map(
-        self,
-        node: NodeRecord,
-        parsed: _ForSpec,
-        pairs: list[tuple[Any, Any]],
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _for_condition(self, node: NodeRecord, parsed: _ForSpec, env: dict[str, Any], depth: int) -> bool | None:
+        if parsed.condition is None:
+            return True
+        result = self._eval_expr(node, parsed.condition, env, depth + 1)
+        if result.unresolved:
+            return None
+        truths = {_truthy(value) for value in result.values}
+        if None in truths or len(truths) > 1:
+            return None
+        return next(iter(truths))
+
+    def _eval_for_map(self, node: NodeRecord, parsed: _ForSpec, pairs: list[tuple[Any, Any]], env: dict[str, Any], depth: int) -> Resolution:
         split = _split_arrow(parsed.result)
         if split is None:
-            return UNRESOLVED
+            return failed("unknown value")
         key_expr, value_expr = split
-        out: dict[str, Any] = {}
+        entries: list[tuple[Resolution, Resolution]] = []
         for key, value in pairs:
             iter_env = _for_env(env, parsed.names, key, value)
-            if not _for_matches(
-                node, self, parsed.condition, iter_env, depth
-            ):
+            match = self._for_condition(node, parsed, iter_env, depth)
+            if match is None:
+                return failed("for condition unresolved")
+            if not match:
                 continue
-            out_key = self._eval_expr(node, key_expr, iter_env, depth + 1)
-            out_value = self._eval_expr(node, value_expr, iter_env, depth + 1)
-            if out_key is UNRESOLVED or out_value is UNRESOLVED:
-                return UNRESOLVED
-            out[str(out_key)] = out_value
-        return out
+            entries.append((
+                self._eval_expr(node, key_expr, iter_env, depth + 1),
+                self._eval_expr(node, value_expr, iter_env, depth + 1),
+            ))
+        return _combine_map_entries(entries)
 
-    def _eval_call(
-        self,
-        name: str,
-        raw_args: list[str],
-        node: NodeRecord,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_call(self, name: str, raw_args: list[str], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
         lower = name.lower()
-        if lower == "try":
-            return self._eval_try(raw_args, node, env, depth)
         if lower in ("coalesce", "coalescelist"):
             return self._eval_coalesce(lower, raw_args, node, env, depth)
         if lower == "lookup":
             return self._eval_lookup(raw_args, node, env, depth)
-        args = [
-            self._eval_expr(node, arg, env, depth + 1) for arg in raw_args
-        ]
-        if any(arg is UNRESOLVED for arg in args):
-            return UNRESOLVED
-        if any(isinstance(arg, _Alternatives) for arg in args):
-            return _expand_choices(
-                args, lambda combo: _call_function(lower, combo)
-            )
-        return _call_function(lower, args)
+        args = [self._eval_expr(node, arg, env, depth + 1) for arg in raw_args]
+        return _call_with_resolutions(lower, args)
 
-    def _eval_try(
-        self,
-        raw_args: list[str],
-        node: NodeRecord,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_coalesce(self, name: str, raw_args: list[str], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
         for raw in raw_args:
             result = self._eval_expr(node, raw, env, depth + 1)
-            options = _choice_options(result)
-            if any(
-                option is not UNRESOLVED
-                and not (isinstance(option, str) and "${" in option)
-                for option in options
-            ):
+            if result.unresolved:
                 return result
-        return UNRESOLVED
-
-    def _eval_coalesce(
-        self,
-        name: str,
-        raw_args: list[str],
-        node: NodeRecord,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
-        for raw in raw_args:
-            result = self._eval_expr(node, raw, env, depth + 1)
-            if any(
-                _coalesce_usable(name, option)
-                for option in _choice_options(result)
-            ):
+            usable = [option for option in result.values if _coalesce_usable(name, option)]
+            if len(usable) == len(result.values):
                 return result
-        return UNRESOLVED
+            if usable:
+                return failed("unknown value")
+        return failed("unknown value")
 
-    def _eval_lookup(
-        self,
-        raw_args: list[str],
-        node: NodeRecord,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_lookup(self, raw_args: list[str], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
         if len(raw_args) not in (2, 3):
-            return UNRESOLVED
+            return failed("unknown value")
         mappings = self._eval_expr(node, raw_args[0], env, depth + 1)
         key = self._eval_expr(node, raw_args[1], env, depth + 1)
-        default: Any = UNRESOLVED
-        if len(raw_args) == 3:
-            default = self._eval_expr(node, raw_args[2], env, depth + 1)
-        outcomes: list[Any] = []
-        for mapping in _choice_options(mappings):
-            outcomes.extend(_lookup_one(mapping, key, default))
-        return _make_choice(outcomes)
+        default = self._eval_expr(node, raw_args[2], env, depth + 1) if len(raw_args) == 3 else None
+        return _lookup_resolution(mappings, key, default)
 
     def _chain_steps(self, chain_text: str) -> list[tuple[str, str]]:
         steps: list[tuple[str, str]] = []
@@ -845,196 +568,176 @@ class ValueResolver:
                 steps.append(("index", match.group(2) or ""))
         return steps
 
-    def _eval_traversal(
-        self,
-        node: NodeRecord,
-        base: str,
-        chain_text: str,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_traversal(self, node: NodeRecord, base: str, chain_text: str, env: dict[str, Any], depth: int) -> Resolution:
         steps = self._chain_steps(chain_text)
         if base in env:
-            return self._apply_chain(env[base], steps, node, env, depth)
+            raw = env[base]
+            current = raw if isinstance(raw, Resolution) else resolved(raw)
+            return self._apply_chain(current, steps, node, env, depth)
         return self._eval_named_root(node, base, steps, env, depth)
 
-    def _eval_named_root(
-        self,
-        node: NodeRecord,
-        base: str,
-        steps: list[tuple[str, str]],
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_named_root(self, node: NodeRecord, base: str, steps: list[tuple[str, str]], env: dict[str, Any], depth: int) -> Resolution:
+        if base == "data":
+            return self._eval_data(node, steps)
         if base == "module":
             return self._eval_module_output(node, steps, env, depth)
-        lookup = {"var": self._lookup_var, "local": self._lookup_local}.get(
-            base
-        )
+        lookup = {"var": self._lookup_var, "local": self._lookup_local}.get(base)
         if lookup is None or not steps or steps[0][0] != "attr":
-            return UNRESOLVED
+            return failed("unknown value")
         value = lookup(node, steps[0][1], depth + 1)
         return self._apply_chain(value, steps[1:], node, env, depth)
 
-    def _eval_module_output(
-        self,
-        node: NodeRecord,
-        steps: list[tuple[str, str]],
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _eval_data(self, node: NodeRecord, steps: list[tuple[str, str]]) -> Resolution:
+        if len(steps) != 3 or any(kind != "attr" for kind, _ in steps):
+            return failed("unknown value")
+        data_type, data_name, attr = (raw for _, raw in steps)
+        if data_type != "aws_caller_identity" or attr != "account_id":
+            return failed("unknown value")
+        ident = join_id(node.module_path, f"data.aws_caller_identity.{data_name}")
+        target = self.by_id.get(ident)
+        if target is not None:
+            bound = target.attrs.get("account_id")
+            if isinstance(bound, str) and re.fullmatch(r"\d{12}", bound):
+                return resolved(bound)
+        return resolved(AccountIdHole(f"data.aws_caller_identity.{data_name}.account_id"))
+
+    def _eval_module_output(self, node: NodeRecord, steps: list[tuple[str, str]], env: dict[str, Any], depth: int) -> Resolution:
         if len(steps) < 2 or (steps[0][0], steps[1][0]) != ("attr", "attr"):
-            return UNRESOLVED
-        value = self._lookup_output(
-            node, steps[0][1], steps[1][1], depth + 1
-        )
+            return failed("unknown value")
+        value = self._lookup_output(node, steps[0][1], steps[1][1], depth + 1)
         return self._apply_chain(value, steps[2:], node, env, depth)
 
-    def _apply_chain(
-        self,
-        value: Any,
-        steps: list[tuple[str, str]],
-        node: NodeRecord,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _apply_chain(self, value: Resolution, steps: list[tuple[str, str]], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
         current = value
-        for position, (kind, raw) in enumerate(steps):
+        for kind, raw in steps:
             if not self._consume_step():
-                return UNRESOLVED
-            if isinstance(current, _Alternatives):
-                rest = steps[position:]
-                return _make_choice(
-                    [
-                        self._apply_chain(option, rest, node, env, depth)
-                        for option in current.options
-                    ]
-                )
-            if current is UNRESOLVED:
-                return UNRESOLVED
+                return failed(self._limit_reason or "step budget")
+            if current.unresolved:
+                return current
             current = self._chain_step(current, kind, raw, node, env, depth)
         return current
 
-    def _chain_step(
-        self,
-        current: Any,
-        kind: str,
-        raw: str,
-        node: NodeRecord,
-        env: dict[str, Any],
-        depth: int,
-    ) -> Any:
+    def _chain_step(self, current: Resolution, kind: str, raw: str, node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
         if kind != "index":
-            if raw.isdigit():
-                return _index_value(current, int(raw))
-            return _attr_value(current, raw)
+            return self._attribute_step(current, raw)
         index = self._eval_expr(node, raw, env, depth + 1)
-        if index is UNRESOLVED:
-            return _unknown_index(current)
-        if isinstance(index, _Alternatives):
-            return _make_choice(
-                [
-                    _index_value(current, option)
-                    for option in index.options
-                ]
-            )
-        return _index_value(current, index)
+        if index.unresolved:
+            return index
+        combos = _product([list(current.values), list(index.values)])
+        if combos is None:
+            return failed("choice budget")
+        outcomes: list[Any] = []
+        for base, key in combos:
+            if isinstance(base, Resolution):
+                return base
+            value = _index_value(base, key)
+            if isinstance(value, Resolution):
+                if value.unresolved:
+                    return value
+                outcomes.extend(value.values)
+                continue
+            if value is INVALID:
+                return failed("unknown value")
+            outcomes.append(value)
+        return resolved(*outcomes)
 
-    def _lookup_var(self, node: NodeRecord, name: str, depth: int) -> Any:
+    def _attribute_step(self, current: Resolution, raw: str) -> Resolution:
+        key: Any = int(raw) if raw.isdigit() else raw
+        outcomes: list[Any] = []
+        for base in current.values:
+            if isinstance(base, Resolution):
+                if base.unresolved:
+                    return base
+                outcomes.extend(base.values)
+                continue
+            value = _index_value(base, key)
+            if value is INVALID:
+                value = _attr_value(base, raw)
+            if isinstance(value, Resolution):
+                if value.unresolved:
+                    return value
+                outcomes.extend(value.values)
+                continue
+            if value is INVALID:
+                return failed("unknown value")
+            outcomes.append(value)
+        return resolved(*outcomes)
+
+    def _lookup_var(self, node: NodeRecord, name: str, depth: int) -> Resolution:
         target = self.by_id.get(join_id(node.module_path, f"var.{name}"))
         if target is None or target.kind != "variable":
-            return UNRESOLVED
+            return failed("unknown value")
         key = (target.module_path, name)
-        found, cached = self._memo_lookup(self._var_cache, key)
-        if found:
+        cached = self._var_cache.get(key)
+        if cached is not None:
             return cached
-        before = len(self._reasons)
-        module = (
-            self.by_id.get(target.module_path) if target.module_path else None
-        )
+        module = self.by_id.get(target.module_path) if target.module_path else None
         if module is not None and name in module.attrs:
-            envs = self._module_envs(module, depth + 1)
-            if envs == [{}]:
-                result = self._resolve_value(
-                    module, module.attrs[name], {}, depth + 1
-                )
-                return self._store_memo(self._var_cache, key, before, result)
-            return _make_choice(
-                [
-                    self._resolve_value(
-                        module, module.attrs[name], env, depth + 1
-                    )
-                    for env in envs
-                ]
-            )
-        result = self._variable_default(target, depth + 1)
-        return self._store_memo(self._var_cache, key, before, result)
+            result = self._module_variable(module, name, depth)
+        else:
+            result = self._variable_default(target, depth + 1)
+        return self._store_memo(self._var_cache, key, result)
 
-    def _module_envs(
-        self, module: NodeRecord, depth: int
-    ) -> list[dict[str, Any]]:
-        if "for_each" in module.attrs:
-            raw_each = self._resolve_value(
-                module, module.attrs["for_each"], {}, depth + 1
-            )
-            envs = _each_envs(raw_each)
-            if envs:
-                return envs
-        if "count" in module.attrs:
-            raw_count = self._resolve_value(
-                module, module.attrs["count"], {}, depth + 1
-            )
-            envs = _count_envs(raw_count)
-            if envs:
-                return envs
-        return [{}]
+    def _module_variable(self, module: NodeRecord, name: str, depth: int) -> Resolution:
+        envs, reason = self._module_envs(module, depth + 1)
+        if reason:
+            return failed(reason)
+        outcomes: list[Any] = []
+        for env in envs:
+            result = self._resolve_value(module, module.attrs[name], env, depth + 1)
+            if result.unresolved:
+                return result
+            outcomes.extend(result.values)
+        return resolved(*outcomes)
 
-    def _variable_default(self, target: NodeRecord, depth: int) -> Any:
+    def _module_envs(self, module: NodeRecord, depth: int) -> tuple[list[dict[str, Any]], str]:
+        each = module.attrs.get("for_each")
+        if each is not None:
+            return self._expansion_envs(module, each, _each_envs, depth, "unknown for_each")
+        count = module.attrs.get("count")
+        if count is not None:
+            return self._expansion_envs(module, count, _count_envs, depth, "unknown count")
+        return [{}], ""
+
+    def _expansion_envs(self, module: NodeRecord, raw: Any, builder: Callable[[Any], list[dict[str, Any]]], depth: int, fallback: str) -> tuple[list[dict[str, Any]], str]:
+        result = self._resolve_value(module, raw, {}, depth + 1)
+        if result.unresolved:
+            return [], result.reason
+        envs: list[dict[str, Any]] = []
+        for candidate in result.values:
+            envs.extend(builder(candidate))
+        return (envs, "") if envs else ([], fallback)
+
+    def _variable_default(self, target: NodeRecord, depth: int) -> Resolution:
         if "default" not in target.attrs:
-            return UNRESOLVED
+            return failed("unknown value")
         default = target.attrs["default"]
         if isinstance(default, str) and default == "<redacted>":
-            return UNRESOLVED
+            return failed("redacted variable")
         return self._resolve_value(target, default, {}, depth)
 
-    def _lookup_local(self, node: NodeRecord, name: str, depth: int) -> Any:
+    def _lookup_local(self, node: NodeRecord, name: str, depth: int) -> Resolution:
         target = self.by_id.get(join_id(node.module_path, f"local.{name}"))
-        if target is None or target.kind != "local":
-            return UNRESOLVED
-        if "value" not in target.attrs:
-            return UNRESOLVED
+        if target is None or target.kind != "local" or "value" not in target.attrs:
+            return failed("unknown local")
         key = (target.module_path, name)
-        found, cached = self._memo_lookup(self._local_cache, key)
-        if found:
+        cached = self._local_cache.get(key)
+        if cached is not None:
             return cached
-        before = len(self._reasons)
-        result = self._resolve_value(
-            target, target.attrs["value"], {}, depth + 1
-        )
-        return self._store_memo(self._local_cache, key, before, result)
+        result = self._resolve_value(target, target.attrs["value"], {}, depth + 1)
+        return self._store_memo(self._local_cache, key, result)
 
-    def _lookup_output(
-        self,
-        node: NodeRecord,
-        module_name: str,
-        output_name: str,
-        depth: int,
-    ) -> Any:
+    def _lookup_output(self, node: NodeRecord, module_name: str, output_name: str, depth: int) -> Resolution:
         ident = f"module.{module_name}.output.{output_name}"
         target = self.by_id.get(join_id(node.module_path, ident))
-        if target is None or target.kind != "output":
-            return UNRESOLVED
-        if "value" not in target.attrs:
-            return UNRESOLVED
+        if target is None or target.kind != "output" or "value" not in target.attrs:
+            return failed("unknown output")
         key = (target.module_path, ident)
-        found, cached = self._memo_lookup(self._output_cache, key)
-        if found:
+        cached = self._output_cache.get(key)
+        if cached is not None:
             return cached
-        before = len(self._reasons)
-        result = self._resolve_value(
-            target, target.attrs["value"], {}, depth + 1
-        )
-        return self._store_memo(self._output_cache, key, before, result)
+        result = self._resolve_value(target, target.attrs["value"], {}, depth + 1)
+        return self._store_memo(self._output_cache, key, result)
 
 
 def _split_map_entry(entry: str) -> tuple[str, str] | None:
@@ -1233,8 +936,6 @@ def _find_top_operator(text: str) -> tuple[str, int] | None:
 
 
 def _truthy(value: Any) -> bool | None:
-    if value is UNRESOLVED:
-        return None
     if isinstance(value, bool):
         return value
     if value is None:
@@ -1247,20 +948,79 @@ def _truthy(value: Any) -> bool | None:
             return True
         if lowered in ("false", ""):
             return False
-        return None
     return None
 
 
-def _negate_truth(value: Any) -> Any:
-    truth = _truthy(value)
+def _conditional_truths(result: Resolution) -> list[bool | None]:
+    if result.unresolved:
+        return [None]
+    out: list[bool | None] = []
+    for value in result.values:
+        truth = _truthy(value)
+        if truth not in out:
+            out.append(truth)
+    return out
+
+
+def _conditional_branches(
+    truth: bool | None, true_expr: str, false_expr: str
+) -> tuple[str, ...]:
     if truth is None:
-        return UNRESOLVED
-    return not truth
+        return (true_expr, false_expr)
+    return (true_expr,) if truth else (false_expr,)
+
+
+def _negate_resolution(result: Resolution) -> Resolution:
+    if result.unresolved:
+        return result
+    outcomes: list[Any] = []
+    for value in result.values:
+        truth = _truthy(value)
+        if truth is None:
+            return failed("unknown value")
+        outcomes.append(not truth)
+    return resolved(*outcomes)
+
+
+def _all_truthy(result: Resolution, want: bool) -> bool:
+    if result.unresolved or not result.values:
+        return False
+    return all(_truthy(value) is want for value in result.values)
+
+
+def _unknown_binary_constant(
+    operator: str, left: Resolution, right: Resolution
+) -> Any:
+    if operator == "||":
+        if _all_truthy(left, True) or _all_truthy(right, True):
+            return True
+    if operator == "&&":
+        if _all_truthy(left, False) or _all_truthy(right, False):
+            return False
+    return INVALID
+
+
+def _apply_binary_resolution(
+    operator: str, left: Resolution, right: Resolution
+) -> Resolution:
+    if left.unresolved or right.unresolved:
+        constant = _unknown_binary_constant(operator, left, right)
+        if constant is not INVALID:
+            return resolved(constant)
+        return failed(left.reason or right.reason)
+    combos = _product([list(left.values), list(right.values)])
+    if combos is None:
+        return failed("choice budget")
+    outcomes: list[Any] = []
+    for left_value, right_value in combos:
+        value = _apply_binary(operator, left_value, right_value)
+        if value is INVALID:
+            return failed("unknown value")
+        outcomes.append(value)
+    return resolved(*outcomes)
 
 
 def _apply_binary(operator: str, left: Any, right: Any) -> Any:
-    if left is UNRESOLVED or right is UNRESOLVED:
-        return _binary_with_unknown(operator, left, right)
     if operator in ("&&", "||"):
         return _binary_logic(operator, left, right)
     if operator in ("==", "!="):
@@ -1275,41 +1035,29 @@ def _apply_binary(operator: str, left: Any, right: Any) -> Any:
 
 def _binary_plus(left: Any, right: Any) -> Any:
     if isinstance(left, bool) or isinstance(right, bool):
-        return UNRESOLVED
+        return INVALID
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
         return left + right
     if isinstance(left, str) and isinstance(right, str):
         if len(left) + len(right) > MAX_RESOLVED_LEN:
             raise _LimitExceeded("length cap")
         return left + right
-    return UNRESOLVED
+    return INVALID
 
 
 def _binary_minus(left: Any, right: Any) -> Any:
     if isinstance(left, bool) or isinstance(right, bool):
-        return UNRESOLVED
+        return INVALID
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
         return left - right
-    return UNRESOLVED
-
-
-def _binary_with_unknown(operator: str, left: Any, right: Any) -> Any:
-    if operator == "||":
-        if _truthy(left) is True or _truthy(right) is True:
-            return True
-        if _truthy(left) is False and _truthy(right) is False:
-            return False
-    if operator == "&&":
-        if _truthy(left) is False or _truthy(right) is False:
-            return False
-    return UNRESOLVED
+    return INVALID
 
 
 def _binary_logic(operator: str, left: Any, right: Any) -> Any:
     left_truth = _truthy(left)
     right_truth = _truthy(right)
     if left_truth is None or right_truth is None:
-        return UNRESOLVED
+        return INVALID
     if operator == "&&":
         return left_truth and right_truth
     return left_truth or right_truth
@@ -1325,7 +1073,180 @@ def _compare_values(operator: str, left: Any, right: Any) -> Any:
             return bool(left > right)
         return bool(left >= right)
     except TypeError:
-        return UNRESOLVED
+        return INVALID
+
+
+def _combine_map_entries(
+    entries: list[tuple[Resolution, Resolution]],
+) -> Resolution:
+    items: list[Resolution] = []
+    for key, value in entries:
+        if key.unresolved:
+            return key
+        if value.unresolved:
+            return value
+        items.extend((key, value))
+    combos = _product([list(item.values) for item in items])
+    if combos is None:
+        return failed("choice budget")
+    built: list[dict[str, Any]] = []
+    for combo in combos:
+        mapping: dict[str, Any] = {}
+        for index in range(len(entries)):
+            mapping[str(combo[2 * index])] = combo[2 * index + 1]
+        built.append(mapping)
+    return resolved(*built)
+
+
+def _call_with_resolutions(
+    name: str, args: list[Resolution]
+) -> Resolution:
+    for arg in args:
+        if arg.unresolved:
+            return arg
+    combos = _product([list(arg.values) for arg in args])
+    if combos is None:
+        return failed("choice budget")
+    outcomes: list[Any] = []
+    for combo in combos:
+        value = _call_function(name, combo)
+        if value is INVALID:
+            return failed("unknown value")
+        outcomes.append(value)
+    return resolved(*outcomes)
+
+
+def _lookup_unknown_key(
+    mappings: Resolution, default: Resolution | None
+) -> Resolution:
+    if default is not None and default.unresolved:
+        return default
+    outcomes: list[Any] = []
+    for mapping in mappings.values:
+        if not isinstance(mapping, dict):
+            return failed("unknown value")
+        outcomes.extend(mapping.values())
+        if default is not None:
+            outcomes.extend(default.values)
+    if not outcomes:
+        return failed("unknown key")
+    return resolved(*outcomes)
+
+
+def _lookup_resolution(
+    mappings: Resolution,
+    key: Resolution,
+    default: Resolution | None,
+) -> Resolution:
+    if mappings.unresolved:
+        return mappings
+    if key.unresolved:
+        return _lookup_unknown_key(mappings, default)
+    combos = _product([list(mappings.values), list(key.values)])
+    if combos is None:
+        return failed("choice budget")
+    outcomes: list[Any] = []
+    for mapping, lookup_key in combos:
+        if not isinstance(mapping, dict):
+            return failed("unknown value")
+        text = str(lookup_key)
+        if text in mapping:
+            outcomes.append(mapping[text])
+            continue
+        if default is None:
+            return failed("unknown key")
+        if default.unresolved:
+            return default
+        outcomes.extend(default.values)
+    return resolved(*outcomes)
+
+
+def _capped_template(text: str) -> str:
+    if len(text) > MAX_RESOLVED_LEN:
+        raise _LimitExceeded("length cap")
+    return text
+
+
+_ACCOUNT_ARN_PREFIX_RE = re.compile(
+    r"^arn:(?:aws|aws-cn|aws-us-gov|aws-iso|aws-iso-b|aws-iso-e|aws-iso-f):iam::$"
+)
+_ACCOUNT_ARN_SUFFIX_RE = re.compile(
+    r"^:(?:root|[a-z0-9-]+/[A-Za-z0-9_+=,.@/-]+)$"
+)
+
+
+def _template_value(value: Any) -> Any:
+    if isinstance(value, AccountIdHole):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return INVALID
+
+
+def _template_account_arn(
+    joined: str, hole: AccountIdHole
+) -> Any:
+    marker = "\x00"
+    parts = joined.split(marker)
+    if len(parts) != 2:
+        return INVALID
+    prefix, suffix = parts
+    if not _ACCOUNT_ARN_PREFIX_RE.match(prefix):
+        return INVALID
+    if not _ACCOUNT_ARN_SUFFIX_RE.match(suffix):
+        return INVALID
+    return AccountArn(prefix, suffix, hole.source)
+
+
+def _render_template_combo(
+    segments: list[tuple[str, Any]], combo: list[Any]
+) -> Any:
+    pieces: list[str] = []
+    hole: AccountIdHole | None = None
+    position = 0
+    for kind, payload in segments:
+        if kind == "lit":
+            pieces.append(str(payload))
+            continue
+        value = combo[position]
+        position += 1
+        piece = _template_value(value)
+        if piece is INVALID:
+            return INVALID
+        if isinstance(piece, AccountIdHole):
+            if hole is not None:
+                return INVALID
+            hole = piece
+            pieces.append("\x00")
+            continue
+        pieces.append(str(piece))
+    joined = _capped_template("".join(pieces))
+    if hole is None:
+        return joined
+    return _template_account_arn(joined, hole)
+
+
+def _render_template(segments: list[tuple[str, Any]]) -> Resolution:
+    expr_values = [
+        payload
+        for kind, payload in segments
+        if kind == "expr"
+    ]
+    for result in expr_values:
+        if result.unresolved:
+            return result
+    combos = _product([list(result.values) for result in expr_values])
+    if combos is None:
+        return failed("choice budget")
+    outcomes: list[Any] = []
+    for combo in combos:
+        value = _render_template_combo(segments, combo)
+        if value is INVALID:
+            return failed("unknown template value")
+        outcomes.append(value)
+    return resolved(*outcomes)
 
 
 def _for_pairs(collection: Any, name_count: int) -> list[tuple[Any, Any]] | None:
@@ -1357,36 +1278,8 @@ def _for_env(
     return scoped
 
 
-def _for_matches(
-    node: NodeRecord,
-    resolver: ValueResolver,
-    condition: str | None,
-    env: dict[str, Any],
-    depth: int,
-) -> bool:
-    if condition is None:
-        return True
-    result = resolver._eval_expr(node, condition, env, depth + 1)
-    return _truthy(result) is not False
-
-
-def _map_key_value(
-    raw_key: str,
-    node: NodeRecord,
-    resolver: ValueResolver,
-    env: dict[str, Any],
-    depth: int,
-) -> Any:
-    text = raw_key.strip()
-    if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", text):
-        return text
-    return resolver._eval_expr(node, text, env, depth)
-
-
 def _coalesce_usable(name: str, value: Any) -> bool:
-    if value is UNRESOLVED or value is None:
-        return False
-    if isinstance(value, str) and "${" in value:
+    if value is None:
         return False
     if name == "coalescelist":
         return isinstance(value, list) and bool(value)
@@ -1395,41 +1288,7 @@ def _coalesce_usable(name: str, value: Any) -> bool:
     return True
 
 
-def _lookup_one(mapping: Any, key: Any, default: Any) -> list[Any]:
-    if not isinstance(mapping, dict):
-        return [UNRESOLVED]
-    if key is UNRESOLVED:
-        return [*mapping.values(), default]
-    if isinstance(key, _Alternatives):
-        outcomes: list[Any] = []
-        for option in key.options:
-            outcomes.extend(_lookup_one(mapping, option, default))
-        if any(
-            option is UNRESOLVED or str(option) not in mapping
-            for option in key.options
-        ):
-            outcomes.append(default)
-        return outcomes
-    lookup_key = str(key)
-    if lookup_key in mapping:
-        return [mapping[lookup_key]]
-    return [default]
-
-
-def _unknown_index(current: Any) -> Any:
-    if isinstance(current, dict):
-        return _make_choice(list(current.values()))
-    if isinstance(current, list):
-        return _make_choice(list(current))
-    return UNRESOLVED
-
-
 def _each_envs(value: Any) -> list[dict[str, Any]]:
-    if isinstance(value, _Alternatives):
-        envs: list[dict[str, Any]] = []
-        for option in value.options:
-            envs.extend(_each_envs(option))
-        return envs
     if isinstance(value, dict):
         return [
             {"each": {"key": key, "value": item}}
@@ -1449,118 +1308,33 @@ def _count_envs(value: Any) -> list[dict[str, Any]]:
     ]
 
 
-def _pick_riskier(options: list[Any]) -> Any:
-    if not options:
-        return UNRESOLVED
-    if any(option is UNRESOLVED for option in options):
-        return UNRESOLVED
-    return max(options, key=_risk_key)
-
-
-def _risk_key(value: Any) -> tuple[int, int, str]:
-    if isinstance(value, bool):
-        return (int(value), 0, "")
-    if isinstance(value, str):
-        return _string_risk(value)
-    if isinstance(value, (list, tuple)):
-        return _container_risk(list(value))
-    if isinstance(value, dict):
-        return _container_risk(list(value.values()))
-    if isinstance(value, (int, float)):
-        return (min(abs(int(value)), 999), 0, "")
-    return (0, 0, "")
-
-
-def _container_risk(items: list[Any]) -> tuple[int, int, str]:
-    if not items:
-        return (0, 0, "")
-    return max(_risk_key(item) for item in items)
-
-
-def _string_risk(value: str) -> tuple[int, int, str]:
-    network = _parse_network(value)
-    if network is not None:
-        if network.prefixlen <= 1:
-            return (6, -network.prefixlen, value)
-        if network.is_private:
-            return (1, 0, value)
-        return (5, -network.prefixlen, value)
-    lowered = value.strip().lower()
-    if lowered in ("0.0.0.0/0", "::/0"):
-        return (6, 0, value)
-    weak = ("tls-1-0", "tls-1-1", "tls13-1-0", "tls13-1-1", "tlsv1")
-    safe = ("tls-1-2", "tls13-1-2", "tls13-1-3", "tlsv1.2", "tlsv1_2")
-    if any(token in lowered for token in weak):
-        return (4, 0, value)
-    if any(token in lowered for token in safe):
-        return (1, 0, value)
-    return (3, 0, value)
-
-
-def _parse_network(value: str) -> Any:
-    if "/" not in value:
-        return None
-    try:
-        return ipaddress.ip_network(value.strip(), strict=False)
-    except ValueError:
-        return None
-
-
 def _literal_value(text: str) -> Any:
     if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         return _unquote_hcl(text)
-    keyword = {"true": True, "false": False, "null": None}.get(text, UNRESOLVED)
-    if keyword is not UNRESOLVED:
+    keyword = {"true": True, "false": False, "null": None}.get(text, INVALID)
+    if keyword is not INVALID:
         return keyword
     if INT_RE.match(text):
         return int(text)
     if FLOAT_RE.match(text):
         return float(text)
-    return UNRESOLVED
-
-
-def _join_segments(segments: list[tuple[str, Any]]) -> str:
-    pieces: list[str] = []
-    total = 0
-    for kind, payload in segments:
-        if kind == "lit":
-            piece = str(payload)
-        else:
-            result, original = payload
-            piece = _segment_text(result, original)
-        total += len(piece)
-        if total > MAX_RESOLVED_LEN:
-            raise _LimitExceeded("length cap")
-        pieces.append(piece)
-    return "".join(pieces)
-
-
-def _segment_text(result: Any, original: str) -> str:
-    if isinstance(result, _Alternatives):
-        if any(option is UNRESOLVED for option in result.options):
-            return str(original)
-        result = _pick_riskier(result.options)
-    if result is UNRESOLVED or isinstance(result, (list, dict, _Alternatives)):
-        return str(original)
-    if isinstance(result, bool):
-        return "true" if result else "false"
-    return str(result)
+    return INVALID
 
 
 def _attr_value(current: Any, name: str) -> Any:
     if isinstance(current, dict) and name in current:
         return current[name]
-    return UNRESOLVED
+    return INVALID
 
 
 def _index_value(value: Any, index: Any) -> Any:
     if isinstance(value, list) and isinstance(index, int):
         if not isinstance(index, bool) and 0 <= index < len(value):
             return value[index]
-        return UNRESOLVED
+        return INVALID
     if isinstance(value, dict) and str(index) in value:
         return value[str(index)]
-    return UNRESOLVED
+    return INVALID
 
 
 FUNCTIONS: dict[str, Callable[[list[Any]], Any]] = {
@@ -1604,25 +1378,21 @@ FUNCTIONS: dict[str, Callable[[list[Any]], Any]] = {
 def _call_function(name: str, args: list[Any]) -> Any:
     function = FUNCTIONS.get(name)
     if function is None:
-        return UNRESOLVED
+        return INVALID
     return function(args)
 
 
 def _as_list(args: list[Any]) -> Any:
-    if len(args) == 1 and isinstance(args[0], list):
-        return list(args[0])
-    return UNRESOLVED
+    return list(args[0]) if len(args) == 1 and isinstance(args[0], list) else INVALID
 
 
 def _length(args: list[Any]) -> Any:
-    if len(args) == 1 and isinstance(args[0], (list, dict, str)):
-        return len(args[0])
-    return UNRESOLVED
+    return len(args[0]) if len(args) == 1 and isinstance(args[0], (list, dict, str)) else INVALID
 
 
 def _range(args: list[Any]) -> Any:
     if len(args) not in (1, 2, 3) or not all(_int_like(arg) for arg in args):
-        return UNRESOLVED
+        return INVALID
     numbers = [int(arg) for arg in args]
     if len(numbers) == 1:
         start, stop, step = 0, numbers[0], 1
@@ -1631,12 +1401,12 @@ def _range(args: list[Any]) -> Any:
     else:
         start, stop, step = numbers
     if step == 0:
-        return UNRESOLVED
+        return INVALID
     try:
         values = range(start, stop, step)
         count = len(values)
     except (ValueError, OverflowError):
-        return UNRESOLVED
+        return INVALID
     if count > MAX_RANGE_LEN:
         raise _LimitExceeded("length cap")
     return list(values)
@@ -1644,7 +1414,7 @@ def _range(args: list[Any]) -> Any:
 
 def _string_case(name: str, args: list[Any]) -> Any:
     if len(args) != 1 or not isinstance(args[0], str):
-        return UNRESOLVED
+        return INVALID
     if name == "lower":
         return _cap_text(args[0].lower())
     if name == "upper":
@@ -1656,7 +1426,7 @@ def _string_case(name: str, args: list[Any]) -> Any:
 
 def _tostring(args: list[Any]) -> Any:
     if len(args) != 1:
-        return UNRESOLVED
+        return INVALID
     value = args[0]
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -1665,46 +1435,38 @@ def _tostring(args: list[Any]) -> Any:
 
 def _tonumber(args: list[Any]) -> Any:
     if len(args) != 1:
-        return UNRESOLVED
+        return INVALID
     value = args[0]
     if isinstance(value, bool):
-        return UNRESOLVED
+        return INVALID
     if isinstance(value, (int, float)):
         return value
     if not isinstance(value, str):
-        return UNRESOLVED
+        return INVALID
     text = value.strip()
     if INT_RE.match(text):
         return int(text)
     if FLOAT_RE.match(text):
         return float(text)
-    return UNRESOLVED
+    return INVALID
 
 
 def _tobool(args: list[Any]) -> Any:
-    if len(args) != 1:
-        return UNRESOLVED
-    return _truthy(args[0])
+    return _truthy(args[0]) if len(args) == 1 else INVALID
 
 
 def _split_string(args: list[Any]) -> Any:
     if len(args) != 2 or not all(isinstance(arg, str) for arg in args):
-        return UNRESOLVED
+        return INVALID
     separator, text = str(args[0]), str(args[1])
     return text.split(separator) if separator else list(text)
 
 
 def _substr(args: list[Any]) -> Any:
-    if len(args) != 3 or not isinstance(args[0], str):
-        return UNRESOLVED
-    offset, length = args[1], args[2]
-    if not _int_like(offset) or not _int_like(length):
-        return UNRESOLVED
-    start = int(offset)
-    size = int(length)
-    if size < 0:
-        return _cap_text(args[0][start:])
-    return _cap_text(args[0][start : start + size])
+    if len(args) != 3 or not isinstance(args[0], str) or not _int_like(args[1]) or not _int_like(args[2]):
+        return INVALID
+    start, size = int(args[1]), int(args[2])
+    return _cap_text(args[0][start:] if size < 0 else args[0][start : start + size])
 
 
 def _int_like(value: Any) -> bool:
@@ -1713,13 +1475,13 @@ def _int_like(value: Any) -> bool:
 
 def _trim(args: list[Any]) -> Any:
     if len(args) != 2 or not all(isinstance(arg, str) for arg in args):
-        return UNRESOLVED
+        return INVALID
     return _cap_text(str(args[0]).strip(str(args[1])))
 
 
 def _trim_affix(args: list[Any], *, prefix: bool) -> Any:
     if len(args) != 2 or not all(isinstance(arg, str) for arg in args):
-        return UNRESOLVED
+        return INVALID
     text, affix = str(args[0]), str(args[1])
     if not affix:
         return _cap_text(text)
@@ -1732,17 +1494,13 @@ def _trim_affix(args: list[Any], *, prefix: bool) -> Any:
 
 def _compact(args: list[Any]) -> Any:
     if len(args) != 1 or not isinstance(args[0], list):
-        return UNRESOLVED
-    return [
-        item
-        for item in args[0]
-        if item not in (None, "") and item is not UNRESOLVED
-    ]
+        return INVALID
+    return [item for item in args[0] if item not in (None, "")]
 
 
 def _distinct(args: list[Any]) -> Any:
     if len(args) != 1 or not isinstance(args[0], list):
-        return UNRESOLVED
+        return INVALID
     out: list[Any] = []
     for item in args[0]:
         if not any(_same_value(item, seen) for seen in out):
@@ -1752,31 +1510,28 @@ def _distinct(args: list[Any]) -> Any:
 
 def _flatten(args: list[Any]) -> Any:
     if len(args) != 1 or not isinstance(args[0], list):
-        return UNRESOLVED
+        return INVALID
     out: list[Any] = []
     for item in args[0]:
-        if isinstance(item, list):
-            out.extend(item)
-        else:
-            out.append(item)
+        out.extend(item) if isinstance(item, list) else out.append(item)
     return out
 
 
 def _keys(args: list[Any]) -> Any:
     if len(args) != 1 or not isinstance(args[0], dict):
-        return UNRESOLVED
+        return INVALID
     return list(args[0].keys())
 
 
 def _values(args: list[Any]) -> Any:
     if len(args) != 1 or not isinstance(args[0], dict):
-        return UNRESOLVED
+        return INVALID
     return list(args[0].values())
 
 
 def _merge(args: list[Any]) -> Any:
     if not all(isinstance(arg, dict) for arg in args):
-        return UNRESOLVED
+        return INVALID
     merged: dict[str, Any] = {}
     for arg in args:
         merged.update(arg)
@@ -1785,30 +1540,25 @@ def _merge(args: list[Any]) -> Any:
 
 def _one(args: list[Any]) -> Any:
     if len(args) != 1 or not isinstance(args[0], list):
-        return UNRESOLVED
+        return INVALID
     return args[0][0] if len(args[0]) == 1 else None
 
 
 def _slice(args: list[Any]) -> Any:
-    if len(args) != 3 or not isinstance(args[0], list):
-        return UNRESOLVED
-    start, end = args[1], args[2]
-    if not _int_like(start) or not _int_like(end):
-        return UNRESOLVED
-    return args[0][int(start) : int(end)]
+    if len(args) != 3 or not isinstance(args[0], list) or not _int_like(args[1]) or not _int_like(args[2]):
+        return INVALID
+    return args[0][int(args[1]) : int(args[2])]
 
 
 def _sort(args: list[Any]) -> Any:
-    if len(args) != 1 or not isinstance(args[0], list):
-        return UNRESOLVED
-    if not all(isinstance(item, str) for item in args[0]):
-        return UNRESOLVED
+    if len(args) != 1 or not isinstance(args[0], list) or not all(isinstance(item, str) for item in args[0]):
+        return INVALID
     return sorted(args[0])
 
 
 def _contains(args: list[Any]) -> Any:
     if len(args) != 2 or not isinstance(args[0], list):
-        return UNRESOLVED
+        return INVALID
     return any(_same_value(args[1], item) for item in args[0])
 
 
@@ -1816,17 +1566,17 @@ def _concat(args: list[Any]) -> Any:
     out: list[Any] = []
     for arg in args:
         if not isinstance(arg, list):
-            return UNRESOLVED
+            return INVALID
         out.extend(arg)
     return out
 
 
 def _join(args: list[Any]) -> Any:
     if len(args) != 2:
-        return UNRESOLVED
+        return INVALID
     separator, items = args
     if not isinstance(separator, str) or not isinstance(items, list):
-        return UNRESOLVED
+        return INVALID
     pieces: list[str] = []
     total = 0
     for index, item in enumerate(items):
@@ -1840,96 +1590,72 @@ def _join(args: list[Any]) -> Any:
 
 def _element(args: list[Any]) -> Any:
     if len(args) != 2:
-        return UNRESOLVED
+        return INVALID
     items, index = args
-    if not isinstance(items, list) or not items:
-        return UNRESOLVED
-    if not isinstance(index, int) or isinstance(index, bool):
-        return UNRESOLVED
+    if not isinstance(items, list) or not items or not _int_like(index):
+        return INVALID
     return items[index % len(items)]
 
 
 def _replace(args: list[Any]) -> Any:
     if len(args) != 3 or not all(isinstance(arg, str) for arg in args):
-        return UNRESOLVED
+        return INVALID
     text, old, new = str(args[0]), str(args[1]), str(args[2])
-    if old == "":
-        projected = len(text) + (len(text) + 1) * len(new)
-    else:
-        projected = len(text) + text.count(old) * (len(new) - len(old))
+    projected = len(text) + (len(text) + 1) * len(new) if old == "" else len(text) + text.count(old) * (len(new) - len(old))
     if projected > MAX_RESOLVED_LEN:
         raise _LimitExceeded("length cap")
     return text.replace(old, new)
 
 
 def _cidrsubnet(args: list[Any]) -> Any:
-    if len(args) != 3:
-        return UNRESOLVED
+    if len(args) != 3 or not _cidrsubnet_args_valid(args[0], args[1], args[2]):
+        return INVALID
     prefix, newbits, netnum = args
-    if not _cidrsubnet_args_valid(prefix, newbits, netnum):
-        return UNRESOLVED
     try:
         network = ipaddress.ip_network(str(prefix), strict=False)
     except ValueError:
-        return UNRESOLVED
+        return INVALID
     return _cidrsubnet_result(network, int(newbits), int(netnum))
 
 
-def _cidrsubnet_args_valid(
-    prefix: Any, newbits: Any, netnum: Any
-) -> bool:
-    if not isinstance(prefix, str):
-        return False
-    for value in (newbits, netnum):
-        if not isinstance(value, int) or isinstance(value, bool):
-            return False
-    return True
+def _cidrsubnet_args_valid(prefix: Any, newbits: Any, netnum: Any) -> bool:
+    return isinstance(prefix, str) and _int_like(newbits) and _int_like(netnum)
 
 
-def _cidrsubnet_result(
-    network: ipaddress.IPv4Network | ipaddress.IPv6Network,
-    newbits: int,
-    netnum: int,
-) -> Any:
+def _cidrsubnet_result(network: ipaddress.IPv4Network | ipaddress.IPv6Network, newbits: int, netnum: int) -> Any:
     new_prefix = network.prefixlen + newbits
-    if newbits < 0 or new_prefix > network.max_prefixlen:
-        return UNRESOLVED
-    if netnum < 0 or netnum >= (1 << newbits):
-        return UNRESOLVED
-    host_bits = network.max_prefixlen - new_prefix
-    base = int(network.network_address)
-    address = ipaddress.ip_address(base + (netnum << host_bits))
+    if newbits < 0 or new_prefix > network.max_prefixlen or netnum < 0 or netnum >= (1 << newbits):
+        return INVALID
+    numeric = int(network.network_address) + (netnum << (network.max_prefixlen - new_prefix))
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+        ipaddress.IPv6Address(numeric) if network.version == 6 else ipaddress.IPv4Address(numeric)
+    )
     return str(ipaddress.ip_network(f"{address}/{new_prefix}", strict=False))
 
 
 def _cidrhost(args: list[Any]) -> Any:
-    if len(args) != 2 or not isinstance(args[0], str):
-        return UNRESOLVED
-    hostnum = args[1]
-    if not _int_like(hostnum):
-        return UNRESOLVED
+    if len(args) != 2 or not isinstance(args[0], str) or not _int_like(args[1]):
+        return INVALID
     try:
         network = ipaddress.ip_network(str(args[0]), strict=False)
     except ValueError:
-        return UNRESOLVED
-    index = int(hostnum)
+        return INVALID
+    index = int(args[1])
     if index < 0:
         index = network.num_addresses + index
     if index < 0 or index >= network.num_addresses:
-        return UNRESOLVED
+        return INVALID
     return str(network.network_address + index)
 
 
 def _cidrnetmask(args: list[Any]) -> Any:
     if len(args) != 1 or not isinstance(args[0], str):
-        return UNRESOLVED
+        return INVALID
     try:
         network = ipaddress.ip_network(str(args[0]), strict=False)
     except ValueError:
-        return UNRESOLVED
-    if not isinstance(network, ipaddress.IPv4Network):
-        return UNRESOLVED
-    return str(network.netmask)
+        return INVALID
+    return str(network.netmask) if isinstance(network, ipaddress.IPv4Network) else INVALID
 
 
 MAX_FORMAT_WIDTH = 64
@@ -1949,18 +1675,15 @@ class _FormatSpec:
 
 
 def _format(args: list[Any]) -> Any:
-    if not args or not isinstance(args[0], str):
-        return UNRESOLVED
+    if not args or not isinstance(args[0], str): return INVALID
     values = list(args[1:])
-    if len(values) == 1 and isinstance(values[0], (list, tuple)):
-        values = list(values[0])
+    if len(values) == 1 and isinstance(values[0], (list, tuple)): values = list(values[0])
     tokens = _format_tokens(args[0])
-    if tokens is None:
-        return UNRESOLVED
+    if tokens is None: return INVALID
     try:
         return _render_format(tokens, values)
     except (ValueError, OverflowError, TypeError):
-        return UNRESOLVED
+        return INVALID
 
 
 def _format_tokens(fmt: str) -> list[str | _FormatSpec] | None:
@@ -1969,219 +1692,128 @@ def _format_tokens(fmt: str) -> list[str | _FormatSpec] | None:
     while index < len(fmt):
         if fmt[index] != "%":
             next_percent = fmt.find("%", index)
-            if next_percent < 0:
-                next_percent = len(fmt)
-            tokens.append(fmt[index:next_percent])
-            index = next_percent
-            continue
+            if next_percent < 0: next_percent = len(fmt)
+            tokens.append(fmt[index:next_percent]); index = next_percent; continue
         parsed = _parse_format_directive(fmt, index)
-        if parsed is None:
-            return None
-        spec, index = parsed
-        tokens.append(spec)
+        if parsed is None: return None
+        spec, index = parsed; tokens.append(spec)
     return tokens
 
 
-def _parse_format_directive(
-    fmt: str, index: int
-) -> tuple[_FormatSpec, int] | None:
-    if index + 1 >= len(fmt):
-        return None
-    if fmt[index + 1] == "%":
-        return _FormatSpec("%"), index + 2
-    parsed_index = _parse_format_index(fmt, index + 1)
-    if parsed_index is None:
-        return None
-    explicit, cursor = parsed_index
-    parsed_flags = _parse_format_flags(fmt, cursor)
-    if parsed_flags is None:
-        return None
-    flags, cursor = parsed_flags
-    parsed_width = _parse_format_dimension(fmt, cursor)
-    if parsed_width is None:
-        return None
-    width, cursor = parsed_width
-    parsed_precision = _parse_format_precision(fmt, cursor)
-    if parsed_precision is None:
-        return None
-    precision, cursor = parsed_precision
-    if cursor >= len(fmt):
-        return None
-    verb = fmt[cursor]
-    if verb not in ("s", "d", "v"):
-        return None
+def _parse_format_directive(fmt: str, index: int) -> tuple[_FormatSpec, int] | None:
+    if index + 1 >= len(fmt): return None
+    if fmt[index + 1] == "%": return _FormatSpec("%"), index + 2
+    parsed = _parse_format_index(fmt, index + 1)
+    if parsed is None: return None
+    explicit, cursor = parsed
+    flags, cursor = _parse_format_flags(fmt, cursor)
+    dimension = _parse_format_dimension(fmt, cursor)
+    if dimension is None: return None
+    width, cursor = dimension
+    precision_result = _parse_format_precision(fmt, cursor)
+    if precision_result is None: return None
+    precision, cursor = precision_result
+    if cursor >= len(fmt) or fmt[cursor] not in ("s", "d", "v"): return None
     zero, left, plus, space = flags
-    return (
-        _FormatSpec(
-            verb=verb,
-            explicit=explicit,
-            zero=zero,
-            left=left,
-            plus=plus,
-            space=space,
-            width=width,
-            precision=precision,
-        ),
-        cursor + 1,
-    )
+    return (_FormatSpec(fmt[cursor], explicit, zero, left, plus, space, width, precision), cursor + 1)
 
 
-def _parse_format_index(
-    fmt: str, cursor: int
-) -> tuple[int | None, int] | None:
-    if cursor >= len(fmt) or fmt[cursor] != "[":
-        return None, cursor
+def _parse_format_index(fmt: str, cursor: int) -> tuple[int | None, int] | None:
+    if cursor >= len(fmt) or fmt[cursor] != "[": return None, cursor
     close = fmt.find("]", cursor + 1)
-    if close < 0:
-        return None
     digits = fmt[cursor + 1 : close]
-    if not digits.isdigit():
-        return None
+    if close < 0 or not digits.isdigit(): return None
     return int(digits), close + 1
 
 
-def _parse_format_flags(
-    fmt: str, cursor: int
-) -> tuple[tuple[bool, bool, bool, bool], int] | None:
+def _parse_format_flags(fmt: str, cursor: int) -> tuple[tuple[bool, bool, bool, bool], int]:
     flags: set[str] = set()
     while cursor < len(fmt) and fmt[cursor] in _FORMAT_FLAGS:
-        flags.add(fmt[cursor])
-        cursor += 1
+        flags.add(fmt[cursor]); cursor += 1
     return ("0" in flags, "-" in flags, "+" in flags, " " in flags), cursor
 
 
-def _parse_format_dimension(
-    fmt: str, cursor: int
-) -> tuple[int | None, int] | None:
+def _parse_format_dimension(fmt: str, cursor: int) -> tuple[int | None, int] | None:
     value, cursor = _parse_format_bound(fmt, cursor)
-    if value < 0:
-        return None
-    return (value if value > 0 else None), cursor
+    if value < 0: return None
+    return (value if value else None), cursor
 
 
-def _parse_format_precision(
-    fmt: str, cursor: int
-) -> tuple[int | None, int] | None:
-    if cursor >= len(fmt) or fmt[cursor] != ".":
-        return None, cursor
-    start = cursor + 1
-    value, end = _parse_format_bound(fmt, start)
-    if value < 0 or end == start:
-        return None
-    return value, end
+def _parse_format_precision(fmt: str, cursor: int) -> tuple[int | None, int] | None:
+    if cursor >= len(fmt) or fmt[cursor] != ".": return None, cursor
+    value, end = _parse_format_bound(fmt, cursor + 1)
+    return (value, end) if value >= 0 and end > cursor + 1 else None
 
 
 def _parse_format_bound(fmt: str, cursor: int) -> tuple[int, int]:
     value = 0
     while cursor < len(fmt) and fmt[cursor].isdigit():
-        value = value * 10 + int(fmt[cursor])
-        cursor += 1
-        if value > MAX_FORMAT_WIDTH:
-            return -1, cursor
+        value = value * 10 + int(fmt[cursor]); cursor += 1
+        if value > MAX_FORMAT_WIDTH: return -1, cursor
     return value, cursor
 
 
-def _render_format(
-    tokens: list[str | _FormatSpec],
-    values: list[Any],
-) -> Any:
+def _render_format(tokens: list[str | _FormatSpec], values: list[Any]) -> Any:
     out: list[str] = []
-    total = 0
-    auto_index = 0
+    total, auto_index = 0, 0
     for token in tokens:
         if isinstance(token, str):
-            total = _add_format_piece(out, total, token)
-            continue
+            total = _add_format_piece(out, total, token); continue
         if token.verb == "%":
-            total = _add_format_piece(out, total, "%")
-            continue
+            total = _add_format_piece(out, total, "%"); continue
         value_index, auto_index = _format_indices(token.explicit, auto_index)
         rendered = _format_token(token, value_index, values)
-        if rendered is UNRESOLVED:
-            return UNRESOLVED
+        if rendered is INVALID: return INVALID
         total = _add_format_piece(out, total, rendered)
     return "".join(out)
 
 
-def _format_indices(
-    explicit: int | None, auto_index: int
-) -> tuple[int, int]:
-    if explicit is None:
-        return auto_index, auto_index + 1
+def _format_indices(explicit: int | None, auto_index: int) -> tuple[int, int]:
+    if explicit is None: return auto_index, auto_index + 1
     return explicit - 1, auto_index
 
 
 def _format_token(spec: _FormatSpec, index: int, values: list[Any]) -> Any:
-    if index < 0 or index >= len(values):
-        return UNRESOLVED
+    if index < 0 or index >= len(values): return INVALID
     value = values[index]
-    if value is UNRESOLVED or isinstance(value, (dict, _Alternatives)):
-        return UNRESOLVED
-    try:
-        return _format_value(value, spec)
-    except (ValueError, OverflowError, TypeError):
-        return UNRESOLVED
+    if value is INVALID or isinstance(value, dict): return INVALID
+    try: return _format_value(value, spec)
+    except (ValueError, OverflowError, TypeError): return INVALID
 
 
 def _add_format_piece(out: list[str], total: int, piece: str) -> int:
     total += len(piece)
-    if total > MAX_RESOLVED_LEN:
-        raise _LimitExceeded("length cap")
+    if total > MAX_RESOLVED_LEN: raise _LimitExceeded("length cap")
     out.append(piece)
     return total
 
 
 def _format_value(value: Any, spec: _FormatSpec) -> Any:
-    if spec.verb == "d":
-        return _format_integer(value, spec)
-    if isinstance(value, bool):
-        rendered = "true" if value else "false"
-    else:
-        rendered = str(value)
-    if spec.precision is not None:
-        rendered = rendered[: spec.precision]
+    if spec.verb == "d": return _format_integer(value, spec)
+    rendered = ("true" if value else "false") if isinstance(value, bool) else str(value)
+    if spec.precision is not None: rendered = rendered[: spec.precision]
     return _apply_format_padding("", spec, rendered, numeric=False)
 
 
 def _format_integer(value: Any, spec: _FormatSpec) -> Any:
-    try:
-        number = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return UNRESOLVED
-    sign = ""
-    if number < 0:
-        sign = "-"
-        digits = str(-number)
+    try: number = int(value)
+    except (TypeError, ValueError, OverflowError): return INVALID
+    if number < 0: sign, digits = "-", str(-number)
     else:
         digits = str(number)
-        if spec.plus:
-            sign = "+"
-        elif spec.space:
-            sign = " "
+        sign = "+" if spec.plus else (" " if spec.space else "")
     if spec.precision is not None:
-        if len(digits) < spec.precision:
-            digits = "0" * (spec.precision - len(digits)) + digits
-        if spec.precision == 0 and digits == "0":
-            digits = ""
+        if len(digits) < spec.precision: digits = "0" * (spec.precision - len(digits)) + digits
+        if spec.precision == 0 and digits == "0": digits = ""
     return _apply_format_padding(sign, spec, digits, numeric=True)
 
 
-def _apply_format_padding(
-    sign: str,
-    spec: _FormatSpec,
-    digits: str,
-    *,
-    numeric: bool,
-) -> Any:
+def _apply_format_padding(sign: str, spec: _FormatSpec, digits: str, *, numeric: bool) -> Any:
     text = sign + digits if numeric else digits
     if spec.width is not None and len(text) < spec.width:
         pad_len = spec.width - len(text)
-        if spec.left:
-            text = text + " " * pad_len
-        elif spec.zero and numeric:
-            text = sign + "0" * pad_len + digits
-        else:
-            text = " " * pad_len + text
-    if len(text) > MAX_RESOLVED_LEN:
-        raise _LimitExceeded("length cap")
+        if spec.left: text = text + " " * pad_len
+        elif spec.zero and numeric: text = sign + "0" * pad_len + digits
+        else: text = " " * pad_len + text
+    if len(text) > MAX_RESOLVED_LEN: raise _LimitExceeded("length cap")
     return text

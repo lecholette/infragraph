@@ -110,6 +110,15 @@ class Statement:
     not_resources: list[str] = field(default_factory=list)
     resolved_nodes: list[str] = field(default_factory=list)
     unresolved_reason: str = ""
+    actions_unknown: bool = False
+    not_actions_unknown: bool = False
+    resources_unknown: bool = False
+    not_resources_unknown: bool = False
+    principals_unknown: bool = False
+    conditions_unknown: bool = False
+    effect_unknown: bool = False
+    possible: bool = False
+    account_arns: list[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -258,6 +267,8 @@ def _condition_values_restrict(variable: str, values: list[str]) -> bool:
 def restricting_conditions(
     statement: Statement,
 ) -> list[tuple[str, str, list[str]]]:
+    if statement.conditions_unknown:
+        return []
     out: list[tuple[str, str, list[str]]] = []
     for variable, operator, values in normalized_conditions(statement):
         if variable not in RESTRICTING_CONDITION_KEYS:

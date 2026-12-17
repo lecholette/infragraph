@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 from dataclasses import dataclass
-from typing import Any, Iterable, Literal, Protocol, cast
+from typing import Any, Iterable, Literal, Protocol
 
 from infragraph_slicer import values
 from infragraph_slicer.store import NodeRecord
@@ -46,6 +46,10 @@ class GraphLike(Protocol):
 
     def line_for_attr(self, node: NodeRecord, attr: str) -> int: ...
 
+    def resolve_value(
+        self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None
+    ) -> values.Resolution: ...
+
 
 @dataclass(frozen=True)
 class IngressRule:
@@ -65,6 +69,8 @@ class IngressRule:
     unresolved_attr: str = ""
     unresolved_reason: str = ""
     unresolved_value: str = ""
+    possible: bool = False
+    possible_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,53 +139,8 @@ def _in_private_space(
     return any(network.subnet_of(net) for net in PRIVATE_V6_NETWORKS)
 
 
-def _bounded_partial_v4(before: str) -> ipaddress.IPv4Network | None:
-    complete = before.split(".")[:-1]
-    if not complete or len(complete) > 3:
-        return None
-    if any(not part.isdigit() or int(part) > 255 for part in complete):
-        return None
-    octets = complete + ["0"] * (4 - len(complete))
-    text = ".".join(octets) + f"/{8 * len(complete)}"
-    try:
-        return ipaddress.IPv4Network(text, strict=False)
-    except ValueError:
-        return None
-
-
-def _bounded_partial_v6(before: str) -> ipaddress.IPv6Network | None:
-    complete = before.split(":")[:-1]
-    if not complete or len(complete) > 7:
-        return None
-    if any(
-        not part or len(part) > 4 or any(c not in "0123456789abcdefABCDEF" for c in part)
-        for part in complete
-    ):
-        return None
-    text = ":".join(complete) + f"::/{16 * len(complete)}"
-    try:
-        return ipaddress.IPv6Network(text, strict=False)
-    except ValueError:
-        return None
-
-
-def _bounded_partial_network(
-    value: Any,
-) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
-    if not isinstance(value, str) or "${" not in value:
-        return None
-    text = value.strip()
-    start = text.find("${")
-    before = text[:start]
-    if "/" in before or "/" not in text[start:]:
-        return None
-    if ":" in before:
-        return _bounded_partial_v6(before)
-    return _bounded_partial_v4(before)
-
-
 def classify_cidr(value: Any) -> CidrClass:
-    network = _parse_network(value) or _bounded_partial_network(value)
+    network = _parse_network(value)
     if network is None:
         return "unknown"
     if network.prefixlen <= 1:
@@ -204,27 +165,27 @@ def is_broad_public(value: Any, max_prefix: int = 16) -> bool:
 
 
 def _resolve_value(
-    graph: GraphLike, node: NodeRecord, value: Any
-) -> Any:
+    graph: GraphLike,
+    node: NodeRecord,
+    value: Any,
+    env: dict[str, Any] | None = None,
+) -> values.Resolution:
     resolver = getattr(graph, "resolve_value", None)
     if not callable(resolver):
-        return value
-    return resolver(node, value)
+        return values.resolved(value)
+    result = resolver(node, value, env)
+    if isinstance(result, values.Resolution):
+        return result
+    return values.resolved(result)
 
 
-def _resolve_value_with_reason(
+def _resolve_single(
     graph: GraphLike, node: NodeRecord, value: Any
-) -> tuple[Any, str | None]:
-    resolver = getattr(graph, "resolve_value_with_reason", None)
-    if callable(resolver):
-        result, reason = cast(
-            tuple[Any, str | None], resolver(node, value)
-        )
-        return result, reason
-    resolved = _resolve_value(graph, node, value)
-    if values.is_unresolved_value(resolved):
-        return resolved, "unknown value"
-    return resolved, None
+) -> Any:
+    result = _resolve_value(graph, node, value)
+    if result.unresolved or len(result.values) != 1:
+        return None
+    return result.values[0]
 
 
 def _flatten_scalars(value: Any) -> list[Any]:
@@ -240,36 +201,33 @@ def _flatten_scalars(value: Any) -> list[Any]:
     return []
 
 
-def _assumed_cidr(attr: str) -> str:
-    return "::/0" if "ipv6" in attr else "0.0.0.0/0"
-
-
 def _cidr_entries(
     graph: GraphLike,
     node: NodeRecord,
     container: dict[str, Any],
     attrs: tuple[str, ...],
-) -> list[tuple[str, str, str | None]]:
-    entries: list[tuple[str, str, str | None]] = []
+) -> tuple[
+    list[tuple[str, str]],
+    tuple[str, str] | None,
+    str,
+]:
+    entries: list[tuple[str, str]] = []
+    unresolved: tuple[str, str] | None = None
+    possible_reason = ""
     for attr in attrs:
         if attr not in container:
             continue
-        resolved, reason = _resolve_value_with_reason(
-            graph, node, container[attr]
-        )
-        if values.is_unresolved_value(resolved):
-            assumed = _assumed_cidr(attr)
-            if isinstance(resolved, str) and values.is_partially_unresolved(
-                resolved
-            ):
-                bounded = _bounded_partial_network(resolved)
-                if bounded is not None:
-                    assumed = str(bounded)
-            entries.append((attr, assumed, reason or "unknown value"))
+        result = _resolve_value(graph, node, container[attr])
+        if result.unresolved:
+            unresolved = unresolved or (attr, result.reason)
+            possible_reason = possible_reason or result.reason
             continue
-        for value in _flatten_scalars(resolved):
-            entries.append((attr, str(value), None))
-    return entries
+        if len(result.values) > 1:
+            possible_reason = possible_reason or "multiple candidates"
+        for candidate in result.values:
+            for value in _flatten_scalars(candidate):
+                entries.append((attr, str(value)))
+    return entries, unresolved, possible_reason
 
 
 def _value_source(
@@ -304,6 +262,33 @@ def _node_variants(
     return [("", node)]
 
 
+def _rule_best_attr(
+    entries: list[tuple[str, str]],
+    unresolved: tuple[str, str] | None,
+) -> str:
+    if not entries:
+        return unresolved[0] if unresolved else ""
+    return max(
+        entries, key=lambda entry: CLASS_ORDER[classify_cidr(entry[1])]
+    )[0]
+
+
+def _rule_possible_reason(
+    container: dict[str, Any],
+    unresolved: tuple[str, str] | None,
+    candidate_reason: str,
+    possible_reason: str,
+) -> str:
+    marker = str(container.get("__ig_possible__", ""))
+    if possible_reason:
+        return possible_reason
+    if marker:
+        return marker
+    if candidate_reason:
+        return candidate_reason
+    return unresolved[1] if unresolved else ""
+
+
 def _make_rule(
     graph: GraphLike,
     *,
@@ -317,23 +302,27 @@ def _make_rule(
     sg_resolved: bool = True,
     instance: str = "",
     sg_instance: str = "",
+    possible_reason: str = "",
 ) -> IngressRule | None:
-    entries = _cidr_entries(graph, node, container, cidr_attrs)
-    if not entries:
-        return None
-    best = max(
-        entries, key=lambda entry: CLASS_ORDER[classify_cidr(entry[1])]
+    entries, unresolved, candidate_reason = _cidr_entries(
+        graph, node, container, cidr_attrs
     )
+    if not entries and unresolved is None:
+        return None
     cidrs = tuple(entry[1] for entry in entries)
-    unresolved = next((entry for entry in entries if entry[2] is not None), None)
-    resolved_port = _port(_resolve_value(graph, node, from_port))
-    resolved_to_port = _port(_resolve_value(graph, node, to_port))
-    resolved_protocol = _resolve_value(graph, node, protocol)
+    resolved_port = _port(_resolve_single(graph, node, from_port))
+    resolved_to_port = _port(_resolve_single(graph, node, to_port))
+    resolved_protocol = _resolve_single(graph, node, protocol)
+    reason = _rule_possible_reason(
+        container, unresolved, candidate_reason, possible_reason
+    )
     return IngressRule(
         sg=sg_id,
         source=node.id,
         file=node.file,
-        line=graph.line_for_attr(node, best[0]),
+        line=graph.line_for_attr(
+            node, _rule_best_attr(entries, unresolved)
+        ),
         from_port=resolved_port,
         to_port=resolved_to_port,
         protocol=str(resolved_protocol) if resolved_protocol is not None else "",
@@ -344,10 +333,12 @@ def _make_rule(
         instance=instance,
         sg_instance=sg_instance,
         unresolved_attr=unresolved[0] if unresolved else "",
-        unresolved_reason=str(unresolved[2]) if unresolved else "",
+        unresolved_reason=str(unresolved[1]) if unresolved else "",
         unresolved_value=(
             str(container.get(unresolved[0], "")) if unresolved else ""
         ),
+        possible=bool(reason),
+        possible_reason=reason,
     )
 
 
@@ -371,6 +362,7 @@ def _inline_rules(graph: GraphLike, node: NodeRecord) -> list[IngressRule]:
                 ),
                 instance=instance,
                 sg_instance=instance,
+                possible_reason=str(variant.attrs.get("__ig_possible__", "")),
             )
             if rule is not None:
                 rules.append(rule)
@@ -420,11 +412,18 @@ def _standalone_rules_for(
         if target.kind == "data"
     )
     if not keys:
-        raw = _resolve_value(graph, variant, variant.attrs.get("security_group_id"))
-        if isinstance(raw, str) and raw and "${" not in raw:
-            keys = [(f"external:{raw}", False, "")]
-        else:
+        result = _resolve_value(
+            graph, variant, variant.attrs.get("security_group_id")
+        )
+        strings = [
+            item
+            for item in result.values
+            if isinstance(item, str) and item
+        ]
+        if result.unresolved or not strings:
             keys = [(f"unresolved:{node.id}", False, "")]
+        else:
+            keys = [(f"external:{item}", False, "") for item in strings]
     rules: list[IngressRule] = []
     for sg_id, sg_resolved, sg_instance in keys:
         rule = _make_rule(
@@ -439,6 +438,7 @@ def _standalone_rules_for(
             protocol=protocol,
             instance=instance,
             sg_instance=sg_instance,
+            possible_reason=str(variant.attrs.get("__ig_possible__", "")),
         )
         if rule is not None:
             rules.append(rule)

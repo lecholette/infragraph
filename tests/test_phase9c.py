@@ -43,9 +43,10 @@ def test_format_width_is_bounded_and_reports_worst_case(
     findings = _by_rule(result, "EXP007")
     assert findings
     why = " ".join(hop.why for hop in findings[0].path)
-    assert "value unresolved (unknown value); assumed worst case" in why
+    assert "(possible: value unresolved)" in why
     assert any(
-        "value unresolved (unknown value); assumed worst case" in entry["why"]
+        "ingress cidr_ipv4 value unresolved (unknown value); possible exposure"
+        in entry["why"]
         for entry in result.unknown_values
     )
 
@@ -58,11 +59,11 @@ def test_deep_locals_reports_unresolved_worst_case(tmp_path: Path) -> None:
     assert findings
     assert findings[0].severity == "high"
     why = " ".join(hop.why for hop in findings[0].path)
-    assert "0.0.0.0/0" in why
-    assert "value unresolved (depth limit); assumed worst case" in why
+    assert "0.0.0.0/0" not in why
+    assert "(possible: value unresolved)" in why
     assert any(
-        "ingress cidr_ipv4 value unresolved (depth limit); "
-        "assumed worst case" in entry["why"]
+        "ingress cidr_ipv4 value unresolved (depth limit); possible exposure"
+        in entry["why"]
         for entry in result.unknown_values
     )
 
@@ -77,14 +78,18 @@ def test_format_supports_only_allowed_verbs_and_positional(
     )
     good = '${format("%s/%d/%v/%%", "0.0.0.0", 0, true)}'
     pos = '${format("%[1]s/%[2]d", "0.0.0.0", 0)}'
-    assert resolver.resolve(node, good) == "0.0.0.0/0/true/%"
-    assert resolver.resolve(node, pos) == "0.0.0.0/0"
-    assert values.is_unresolved_value(
-        resolver.resolve(node, '${format("%q", "0.0.0.0")}')
+    assert resolver.resolve(node, good).values == ("0.0.0.0/0/true/%",)
+    assert resolver.resolve(node, pos).values == ("0.0.0.0/0",)
+    assert resolver.resolve(node, '${format("%q", "0.0.0.0")}').unresolved
+    assert resolver.resolve(node, '${format("%10s", "0.0.0.0")}').values == (
+        "   0.0.0.0",
     )
-    assert resolver.resolve(node, '${format("%10s", "0.0.0.0")}') == "   0.0.0.0"
-    assert resolver.resolve(node, '${format("%-s", "0.0.0.0")}') == "0.0.0.0"
-    assert resolver.resolve(node, '${format("%.2s", "0.0.0.0")}') == "0."
+    assert resolver.resolve(node, '${format("%-s", "0.0.0.0")}').values == (
+        "0.0.0.0",
+    )
+    assert resolver.resolve(node, '${format("%.2s", "0.0.0.0")}').values == (
+        "0.",
+    )
 
 
 def test_cidr_comprehension_range_join_cidrsubnet(tmp_path: Path) -> None:
@@ -146,9 +151,9 @@ def test_iam_policy_unresolved_actions_use_worst_case(tmp_path: Path) -> None:
     ]
     assert findings
     why = " ".join(hop.why for hop in findings[0].path)
-    assert "value unresolved (unknown value); assumed worst case" in why
+    assert "(possible: value unresolved)" in why
     assert any(
-        "policy action value unresolved (unknown value); assumed worst case"
+        "policy action value unresolved (unknown value); possible exposure"
         in entry["why"]
         for entry in result.unknown_values
     )

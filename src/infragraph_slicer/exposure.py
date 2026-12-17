@@ -88,7 +88,6 @@ CLOUDFRONT_TYPES = frozenset(
     {"aws_cloudfront_distribution", "aws_cloudfront_distribution_config"}
 )
 ARN_ACCOUNT_RE = re.compile(r"arn:[^:]+:iam::(\d{12}):")
-ARN_LOOSE_ACCOUNT_RE = re.compile(r"arn:[^:]+:iam::([^:]*):")
 ACCOUNT_ID_RE = re.compile(r"^\d{12}$")
 INT_RE = re.compile(r"^-?\d+$")
 CLI_MUTATING_PREFIXES = (
@@ -151,6 +150,7 @@ class Finding:
     path: list[Hop]
     remediation: str
     contributing_rules: list[str] = field(default_factory=list)
+    confidence: str = "confirmed"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -161,6 +161,7 @@ class Finding:
             "path": [hop.to_dict() for hop in self.path],
             "remediation": self.remediation,
             "contributing_rules": list(self.contributing_rules),
+            "confidence": self.confidence,
         }
 
 
@@ -382,54 +383,6 @@ def _unique_nodes(nodes: list[NodeRecord]) -> list[NodeRecord]:
     return out
 
 
-def _scoped_worst_case(value: Any) -> str:
-    if isinstance(value, str) and values.is_partially_unresolved(value):
-        return value
-    return "*"
-
-
-def _policy_strings(value: Any) -> tuple[list[str], bool]:
-    if not isinstance(value, list) and values.is_unresolved_value(value):
-        return [_scoped_worst_case(value)], True
-    items = value if isinstance(value, list) else [value]
-    out: list[str] = []
-    unresolved = False
-    for item in items:
-        if values.is_unresolved_value(item):
-            unresolved = True
-            out.append(_scoped_worst_case(item))
-        else:
-            out.append(item if isinstance(item, str) else str(item))
-    return out, unresolved
-
-
-def _principal_entries(
-    resolved_type: Any, resolved_id: Any
-) -> tuple[list[tuple[str, str]], bool]:
-    type_unresolved = values.is_unresolved_value(resolved_type)
-    type_text = (
-        _scoped_worst_case(resolved_type)
-        if type_unresolved
-        else (resolved_type if isinstance(resolved_type, str) else str(resolved_type))
-    )
-    if type_unresolved and type_text == "*":
-        return [("*", "*")], True
-    if values.is_unresolved_value(resolved_id):
-        return [(type_text, _scoped_worst_case(resolved_id))], True
-    ids = resolved_id if isinstance(resolved_id, list) else [resolved_id]
-    out: list[tuple[str, str]] = []
-    unresolved = False
-    for item in ids:
-        if values.is_unresolved_value(item):
-            unresolved = True
-            out.append((type_text, _scoped_worst_case(item)))
-        else:
-            out.append(
-                (type_text, item if isinstance(item, str) else str(item))
-            )
-    return out, unresolved
-
-
 class _Graph:
     def __init__(
         self, conn: sqlite3.Connection, accounts: Iterable[str] | None = None
@@ -497,18 +450,25 @@ class _Graph:
 
     def resolve_value(
         self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None
-    ) -> Any:
+    ) -> values.Resolution:
         return self.resolver.resolve(node, value, env)
 
-    def resolve_value_with_reason(
-        self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None
-    ) -> tuple[Any, str | None]:
-        return self.resolver.resolve_with_reason(node, value, env)
-
-    def resolve_choices(
-        self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None
-    ) -> list[Any]:
-        return self.resolver.resolve_choices(node, value, env)
+    def _resolve_structure(
+        self, node: NodeRecord, value: Any, env: dict[str, Any]
+    ) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: self._resolve_structure(node, item, env)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [
+                self._resolve_structure(node, item, env) for item in value
+            ]
+        result = self.resolve_value(node, value, env)
+        if result.unresolved or len(result.values) != 1:
+            return value
+        return result.values[0]
 
     def instance_nodes(self, node: NodeRecord) -> list[tuple[str, NodeRecord]]:
         variants = self._instance_nodes.get(node.id)
@@ -524,34 +484,67 @@ class _Graph:
             return cached
         envs = self._static_envs(node)
         variants = [
-            (label, self._variant_node(node, env)) for label, env in envs
+            (label, self._variant_node(node, env, possible))
+            for label, env, possible in envs
         ]
         self._static_instances[node.id] = variants
         return variants
 
-    def _static_envs(self, node: NodeRecord) -> list[tuple[str, dict[str, Any]]]:
+    def _static_envs(
+        self, node: NodeRecord
+    ) -> list[tuple[str, dict[str, Any], str]]:
         if "for_each" in node.attrs:
-            return _for_each_envs(
-                self.resolve_value(node, node.attrs.get("for_each"))
+            return self._static_expansion(
+                node, node.attrs.get("for_each"), "for_each"
             )
         if "count" in node.attrs:
-            return _count_envs(
-                self.resolve_value(node, node.attrs.get("count"))
+            return self._static_expansion(
+                node, node.attrs.get("count"), "count"
             )
-        return [("", {})]
+        return [("", {}, "")]
+
+    def _static_expansion(
+        self, node: NodeRecord, raw: Any, kind: str
+    ) -> list[tuple[str, dict[str, Any], str]]:
+        result = self.resolve_value(node, raw)
+        if result.unresolved:
+            return [
+                ("", self._unknown_iter_env(kind, result.reason), "value unresolved")
+            ]
+        possible = "multiple candidates" if len(result.values) > 1 else ""
+        out: list[tuple[str, dict[str, Any], str]] = []
+        for candidate in result.values:
+            envs = (
+                _for_each_envs(candidate)
+                if kind == "for_each"
+                else _count_envs(candidate)
+            )
+            out.extend((label, env, possible) for label, env in envs)
+        return out
+
+    def _unknown_iter_env(self, kind: str, reason: str) -> dict[str, Any]:
+        marker = values.failed(reason)
+        if kind == "for_each":
+            return {"each": {"key": marker, "value": marker}}
+        return {"count": {"index": marker}}
 
     def _variant_node(
-        self, node: NodeRecord, env: dict[str, Any]
+        self, node: NodeRecord, env: dict[str, Any], possible: str = ""
     ) -> NodeRecord:
-        dynamic_blocks = self._expand_dynamic(node, node.attrs, env)
+        dynamic_blocks, dynamic_possible = self._expand_dynamic(
+            node, node.attrs, env
+        )
         attrs: dict[str, Any] = {}
         for key, value in node.attrs.items():
             if key == "dynamic":
                 continue
-            attrs[key] = self.resolve_value(node, value, env)
+            attrs[key] = self._resolve_structure(node, value, env)
         for key, blocks in dynamic_blocks.items():
             existing = _as_list(attrs.get(key))
             attrs[key] = existing + blocks
+        marker = possible or dynamic_possible
+        if marker:
+            attrs["__ig_possible__"] = marker
         return NodeRecord(
             node.id,
             node.kind,
@@ -569,15 +562,32 @@ class _Graph:
         node: NodeRecord,
         attrs: dict[str, Any],
         env: dict[str, Any],
-    ) -> dict[str, list[Any]]:
+    ) -> tuple[dict[str, list[Any]], str]:
         expanded: dict[str, list[Any]] = {}
+        possible = ""
         for entry in _as_dicts(attrs.get("dynamic")):
             for label, spec in entry.items():
                 if label.startswith("__") or not isinstance(spec, dict):
                     continue
-                blocks = self._dynamic_items(node, label, spec, env)
+                blocks, reason = self._dynamic_items(node, label, spec, env)
                 expanded.setdefault(label, []).extend(blocks)
-        return expanded
+                possible = possible or reason
+        return expanded, possible
+
+    def _dynamic_envs(
+        self, iter_name: str, result: values.Resolution
+    ) -> tuple[list[dict[str, Any]], str]:
+        if result.unresolved:
+            env = {iter_name: self._unknown_iter_env("for_each", result.reason)["each"]}
+            return [env], "value unresolved"
+        possible = "multiple candidates" if len(result.values) > 1 else ""
+        envs: list[dict[str, Any]] = []
+        for candidate in result.values:
+            for key, value in _for_each_items(candidate):
+                envs.append(
+                    {iter_name: {"key": key, "value": value}}
+                )
+        return envs, possible
 
     def _dynamic_items(
         self,
@@ -585,18 +595,22 @@ class _Graph:
         label: str,
         spec: dict[str, Any],
         env: dict[str, Any],
-    ) -> list[Any]:
+    ) -> tuple[list[Any], str]:
         iter_name = _iterator_name(spec.get("iterator"), label)
         contents = _as_dicts(spec.get("content"))
         raw_each = spec.get("for_each")
-        each_items = _for_each_items(self.resolve_value(node, raw_each, env))
+        result = self.resolve_value(node, raw_each, env)
+        iter_envs, possible = self._dynamic_envs(iter_name, result)
         blocks: list[Any] = []
-        for key, value in each_items:
-            iter_env = dict(env)
-            iter_env[iter_name] = {"key": key, "value": value}
+        for iter_env in iter_envs:
+            scoped = dict(env)
+            scoped.update(iter_env)
             for content in contents:
-                blocks.append(self.resolve_value(node, content, iter_env))
-        return blocks
+                block = self._resolve_structure(node, content, scoped)
+                if isinstance(block, dict) and possible:
+                    block["__ig_possible__"] = possible
+                blocks.append(block)
+        return blocks, possible
 
     def value_source_for(
         self, node: NodeRecord, attrs: tuple[str, ...]
@@ -718,87 +732,220 @@ class _Graph:
         source = self.by_id.get(statement.source_node)
         if source is None:
             return statement
-        resolve = self.resolve_value
+        return replace(statement, **self._resolve_statement_fields(source, statement))
 
-        def text_value(raw: str) -> str:
-            resolved = resolve(source, raw)
-            if values.is_unresolved_value(resolved):
-                return _scoped_worst_case(resolved)
-            return resolved if isinstance(resolved, str) else str(resolved)
+    def _resolve_statement_fields(
+        self, source: NodeRecord, statement: iam.Statement
+    ) -> dict[str, Any]:
+        fields = {
+            "actions": ("action", statement.actions),
+            "not_actions": ("not_action", statement.not_actions),
+            "resources": ("resource", statement.resources),
+            "not_resources": ("not_resource", statement.not_resources),
+        }
+        resolved = {
+            name: self._resolve_text_field(source, raws, label, statement.line)
+            for name, (label, raws) in fields.items()
+        }
+        principals, arns, p_unk, p_pos, p_why = self._resolve_principals(
+            source, statement
+        )
+        effect, e_unk, e_pos, e_why = self._resolve_effect(source, statement)
+        conds, c_unk, c_pos, c_why = self._resolve_conditions(
+            source, statement.conditions, statement.line
+        )
+        reasons = [v[3] for v in resolved.values()] + [p_why, e_why, c_why]
+        flags = [v[2] for v in resolved.values()] + [v[1] for v in resolved.values()]
+        flags += [p_unk, e_unk, c_unk, p_pos, e_pos, c_pos]
+        out: dict[str, Any] = {
+            "principals": principals,
+            "account_arns": arns,
+            "effect": effect,
+            "conditions": conds,
+            "principals_unknown": p_unk,
+            "effect_unknown": e_unk,
+            "conditions_unknown": c_unk,
+            "unresolved_reason": next((r for r in reasons if r), ""),
+            "possible": any(flags),
+        }
+        for name, (items, unknown, _possible, _reason) in resolved.items():
+            out[name] = items
+            out[f"{name}_unknown"] = unknown
+        return out
 
-        actions, action_reason = self._resolve_policy_values(
-            source, statement.actions, "action", statement
-        )
-        not_actions, not_action_reason = self._resolve_policy_values(
-            source, statement.not_actions, "not_action", statement
-        )
-        principals, principal_reason = self._resolve_policy_principals(
-            source, statement.principals, statement
-        )
-        conditions = resolve(source, statement.conditions)
-        reason = action_reason or not_action_reason or principal_reason
-        return replace(
-            statement,
-            actions=actions,
-            not_actions=not_actions,
-            resources=[text_value(item) for item in statement.resources],
-            not_resources=[text_value(item) for item in statement.not_resources],
-            principals=principals,
-            conditions=conditions if isinstance(conditions, dict) else {},
-            unresolved_reason=reason,
-        )
-
-    def _resolve_policy_values(
+    def _resolve_text_field(
         self,
         source: NodeRecord,
         raw_items: list[str],
         field_name: str,
-        statement: iam.Statement,
-    ) -> tuple[list[str], str]:
+        line: int,
+    ) -> tuple[list[str], bool, bool, str]:
         out: list[str] = []
+        unknown = False
+        possible = False
         reason = ""
         for raw in raw_items:
-            resolved, item_reason = self.resolve_value_with_reason(source, raw)
-            pieces, unresolved = _policy_strings(resolved)
-            if unresolved:
-                reason = reason or item_reason or "unknown value"
-            out.extend(pieces)
-        if reason:
+            result = self.resolve_value(source, raw)
+            if result.unresolved:
+                unknown = True
+                reason = reason or result.reason
+                continue
+            possible = possible or len(result.values) > 1
+            for item in result.values:
+                self._append_text_values(out, item)
+        if unknown:
             self.note_unknown(
                 source,
                 f"policy {field_name} value unresolved ({reason}); "
-                "assumed worst case",
-                statement.line,
+                "possible exposure",
+                line,
             )
-        return out, reason
+        return out, unknown, possible, reason
 
-    def _resolve_policy_principals(
-        self,
-        source: NodeRecord,
-        raw_principals: list[tuple[str, str]],
-        statement: iam.Statement,
-    ) -> tuple[list[tuple[str, str]], str]:
-        out: list[tuple[str, str]] = []
+    def _append_text_values(self, out: list[str], item: Any) -> None:
+        if isinstance(item, list):
+            for nested in item:
+                self._append_text_values(out, nested)
+            return
+        if isinstance(item, (str, int, float)) and not isinstance(item, bool):
+            out.append(str(item))
+
+    def _resolve_principals(
+        self, source: NodeRecord, statement: iam.Statement
+    ) -> tuple[list[tuple[str, str]], list[Any], bool, bool, str]:
+        principals: list[tuple[str, str]] = []
+        account_arns: list[Any] = []
+        unknown = possible = False
         reason = ""
-        for ptype, pid in raw_principals:
-            resolved_type, type_reason = self.resolve_value_with_reason(
-                source, ptype
+        for ptype, pid in statement.principals:
+            out, arns, unk, pos, why = self._principal_pair(
+                source, ptype, pid
             )
-            resolved_id, id_reason = self.resolve_value_with_reason(source, pid)
-            entries, unresolved = _principal_entries(
-                resolved_type, resolved_id
-            )
-            out.extend(entries)
-            if unresolved:
-                reason = reason or id_reason or type_reason or "unknown value"
-        if reason:
+            principals.extend(out)
+            account_arns.extend(arns)
+            unknown = unknown or unk
+            possible = possible or pos
+            reason = reason or why
+        if unknown:
             self.note_unknown(
                 source,
-                f"policy principal value unresolved ({reason}); "
-                "assumed worst case",
+                f"policy principal value unresolved ({reason}); possible exposure",
                 statement.line,
             )
-        return out, reason
+        return principals, account_arns, unknown, possible, reason
+
+    def _principal_pair(
+        self, source: NodeRecord, ptype: str, pid: str
+    ) -> tuple[list[tuple[str, str]], list[Any], bool, bool, str]:
+        type_result = self.resolve_value(source, ptype)
+        id_result = self.resolve_value(source, pid)
+        if type_result.unresolved or id_result.unresolved:
+            return [], [], True, False, id_result.reason or type_result.reason
+        possible = len(type_result.values) > 1 or len(id_result.values) > 1
+        out, arns, unknown = self._principal_values(type_result, id_result)
+        return out, arns, unknown, possible, (
+            "unknown principal" if unknown else ""
+        )
+
+    def _principal_values(
+        self, type_result: values.Resolution, id_result: values.Resolution
+    ) -> tuple[list[tuple[str, str]], list[Any], bool]:
+        out: list[tuple[str, str]] = []
+        arns: list[Any] = []
+        unknown = False
+        for ptype in type_result.values:
+            for pid in id_result.values:
+                if str(ptype) == "AWS" and isinstance(pid, values.AccountArn):
+                    arns.append(pid)
+                elif isinstance(pid, (values.AccountArn, values.AccountIdHole)):
+                    unknown = True
+                else:
+                    self._append_principals(out, ptype, pid)
+        return out, arns, unknown
+
+    def _append_principals(
+        self, out: list[tuple[str, str]], ptype: Any, pid: Any
+    ) -> None:
+        if isinstance(pid, list):
+            for item in pid:
+                self._append_principals(out, ptype, item)
+        elif isinstance(pid, (str, int, float)) and not isinstance(pid, bool):
+            out.append((str(ptype), str(pid)))
+
+    def _resolve_effect(
+        self, source: NodeRecord, statement: iam.Statement
+    ) -> tuple[str, bool, bool, str]:
+        result = self.resolve_value(source, statement.effect)
+        if not result.unresolved:
+            unique = sorted(
+                {item for item in result.values if isinstance(item, str)}
+            )
+            if len(unique) == 1:
+                return unique[0], False, len(result.values) > 1, ""
+            reason = "ambiguous effect"
+        else:
+            reason = result.reason
+        self.note_unknown(
+            source,
+            f"policy effect value unresolved ({reason}); possible exposure",
+            statement.line,
+        )
+        return statement.effect, True, not result.unresolved, reason
+
+    def _resolve_conditions(
+        self, source: NodeRecord, conditions: dict[str, Any], line: int
+    ) -> tuple[dict[str, Any], bool, bool, str]:
+        tree, unknown, possible, reason = self._resolve_condition_tree(
+            source, conditions
+        )
+        if unknown:
+            self.note_unknown(
+                source,
+                f"policy condition value unresolved ({reason}); possible exposure",
+                line,
+            )
+        return tree if isinstance(tree, dict) else {}, unknown, possible, reason
+
+    def _resolve_condition_tree(
+        self, source: NodeRecord, node: Any
+    ) -> tuple[Any, bool, bool, str]:
+        if isinstance(node, dict):
+            out: dict[str, Any] = {}
+            unknown = possible = False
+            reason = ""
+            for key, item in node.items():
+                value, unk, pos, why = self._resolve_condition_tree(
+                    source, item
+                )
+                out[str(key)] = value
+                unknown = unknown or unk
+                possible = possible or pos
+                reason = reason or why
+            return out, unknown, possible, reason
+        if isinstance(node, list):
+            return self._resolve_condition_list(source, node)
+        result = self.resolve_value(source, node)
+        if result.unresolved:
+            return None, True, False, result.reason
+        if len(result.values) == 1:
+            return result.values[0], False, False, ""
+        return list(result.values), False, True, ""
+
+    def _resolve_condition_list(
+        self, source: NodeRecord, node: list[Any]
+    ) -> tuple[Any, bool, bool, str]:
+        out: list[Any] = []
+        unknown = possible = False
+        reason = ""
+        for item in node:
+            value, unk, pos, why = self._resolve_condition_tree(source, item)
+            if unk:
+                unknown = True
+                reason = reason or why
+                continue
+            possible = possible or pos
+            out.extend(value if isinstance(value, list) else [value])
+        return out, unknown, possible, reason
 
     def profiles_for_role(self, role: NodeRecord) -> list[NodeRecord]:
         out: list[NodeRecord] = []
@@ -951,6 +1098,7 @@ def _finding(
     path: list[Hop],
     severity: str | None = None,
     contributing_rules: list[str] | None = None,
+    possible: bool = False,
 ) -> Finding:
     return Finding(
         rule_id=meta.id,
@@ -960,6 +1108,7 @@ def _finding(
         path=path,
         remediation=meta.remediation,
         contributing_rules=list(contributing_rules or []),
+        confidence="possible" if possible else "confirmed",
     )
 
 
@@ -993,10 +1142,16 @@ def _ingress_groups(
     return groups
 
 
+def _rule_possible(rule: IngressRule) -> bool:
+    return bool(rule.possible or rule.unresolved_reason)
+
+
 def _group_kind(group: list[IngressRule]) -> str:
     cidrs = _group_cidrs(group)
-    internet = netcheck.union_is_internet(cidrs) or any(
-        rule.cls == "internet" for rule in group
+    internet = (
+        netcheck.union_is_internet(cidrs)
+        or any(rule.cls == "internet" for rule in group)
+        or any(_rule_possible(rule) for rule in group)
     )
     broad_public = any(netcheck.is_broad_public(cidr) for cidr in cidrs)
     if not internet and not broad_public:
@@ -1175,7 +1330,7 @@ def _note_unresolved_cidrs(
             graph.note_unknown(
                 source,
                 f"ingress {attr} value unresolved ({rule.unresolved_reason}); "
-                "assumed worst case",
+                "possible exposure",
                 rule.line,
             )
             for ref in extract_refs(rule.unresolved_value):
@@ -1227,21 +1382,33 @@ def _note_instance_disagreements(
 def _worst_case_suffix(reason: str) -> str:
     if not reason:
         return ""
-    return f" (value unresolved ({reason}); assumed worst case)"
+    return " (possible: value unresolved)"
 
 
 def _statement_why(statement: iam.Statement, base: str) -> str:
-    return base + _worst_case_suffix(statement.unresolved_reason)
+    if statement.unresolved_reason:
+        return base + _worst_case_suffix(statement.unresolved_reason)
+    if statement.possible:
+        return base + _worst_case_suffix("possible")
+    return base
+
+
+def _ingress_summary(rule: IngressRule) -> str:
+    if rule.cidrs:
+        return ", ".join(rule.cidrs)
+    return "possible internet ingress (CIDR unresolved)"
 
 
 def _exp001_why(rule: IngressRule) -> str:
-    why = f"security group ingress allows {', '.join(rule.cidrs)}"
+    why = f"security group ingress allows {_ingress_summary(rule)}"
     if not rule.instance:
-        return why + _worst_case_suffix(rule.unresolved_reason)
+        return why + _worst_case_suffix(
+            rule.possible_reason or rule.unresolved_reason
+        )
     source = f", resolved from {rule.value_source}" if rule.value_source else ""
     return (
         f"{why} (instance [{rule.instance}]{source})"
-        + _worst_case_suffix(rule.unresolved_reason)
+        + _worst_case_suffix(rule.possible_reason or rule.unresolved_reason)
     )
 
 
@@ -1289,8 +1456,10 @@ def _emit_exp001_sg(
 
 
 def _rule_contributes(rule: IngressRule) -> bool:
-    return rule.cls == "internet" or any(
-        netcheck.is_broad_public(cidr) for cidr in rule.cidrs
+    return (
+        _rule_possible(rule)
+        or rule.cls == "internet"
+        or any(netcheck.is_broad_public(cidr) for cidr in rule.cidrs)
     )
 
 
@@ -1319,8 +1488,16 @@ def _emit_exp001_group(
         path.append(_hop(sg, f"security group {sg.name} allows ingress"))
     path.append(_hop(sink, f"{sink.type} attaches security group {sg.id}"))
     unique_addresses = list(dict.fromkeys(addresses))
+    possible = any(_rule_possible(rule) for rule in ordered_rules)
     out.append(
-        _finding(meta, sink.id, path, severity, unique_addresses)
+        _finding(
+            meta,
+            sink.id,
+            path,
+            severity,
+            unique_addresses,
+            possible=possible,
+        )
     )
 
 
@@ -1338,6 +1515,20 @@ def _principal_allows_public(principals: list[tuple[str, str]]) -> bool:
     )
 
 
+def _principal_public_state(
+    statement: iam.Statement,
+) -> tuple[bool, bool]:
+    if _principal_allows_public(statement.principals):
+        return True, False
+    if statement.principals_unknown:
+        return False, True
+    return False, False
+
+
+def _statement_may_allow(statement: iam.Statement) -> bool:
+    return statement.effect_unknown or statement.effect == "Allow"
+
+
 def _rule_targets(graph: _Graph, statement: iam.Statement) -> list[NodeRecord]:
     targets = [
         graph.by_id[nid]
@@ -1352,17 +1543,23 @@ def _rule_targets(graph: _Graph, statement: iam.Statement) -> list[NodeRecord]:
     return graph.resolved_targets(source, POLICY_TARGET_ATTRS)
 
 
+def _exp002_match(statement: iam.Statement) -> bool:
+    if not _statement_may_allow(statement):
+        return False
+    if iam.restricting_conditions(statement):
+        return False
+    confirmed_public, possible_public = _principal_public_state(statement)
+    return bool(confirmed_public or possible_public)
+
+
 def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for node in graph.nodes:
         if node.type not in SENSITIVE_POLICY_TYPES:
             continue
         for statement in graph.statements(node.id):
-            if statement.effect != "Allow":
+            if not _exp002_match(statement):
                 continue
-            if iam.restricting_conditions(statement):
-                continue
-            if not _principal_allows_public(statement.principals):
-                continue
+            _, possible_public = _principal_public_state(statement)
             targets = _rule_targets(graph, statement)
             path = [
                 Hop(
@@ -1380,10 +1577,15 @@ def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                 for target in targets
             )
             anchor = targets[0].id if targets else node.id
-            out.append(_finding(meta, anchor, path))
+            possible = bool(
+                statement.possible or statement.effect_unknown or possible_public
+            )
+            out.append(_finding(meta, anchor, path, possible=possible))
 
 
 def _trust_condition_safe(statement: iam.Statement) -> bool:
+    if statement.conditions_unknown:
+        return False
     for variable, operator, values in iam.normalized_conditions(statement):
         if variable not in ("sts:externalid", "aws:principalorgid"):
             continue
@@ -1398,9 +1600,6 @@ def _principal_account(principal_id: str) -> str | None:
     match = ARN_ACCOUNT_RE.search(principal_id)
     if match is not None:
         return match.group(1)
-    loose = ARN_LOOSE_ACCOUNT_RE.search(principal_id)
-    if loose is not None and "${" in loose.group(1):
-        return loose.group(1)
     stripped = principal_id.strip()
     if ACCOUNT_ID_RE.match(stripped):
         return stripped
@@ -1408,10 +1607,11 @@ def _principal_account(principal_id: str) -> str | None:
 
 
 def _foreign_principals(
-    graph: _Graph, principals: list[tuple[str, str]]
-) -> list[str]:
+    graph: _Graph, statement: iam.Statement
+) -> tuple[list[str], bool]:
     foreign: list[str] = []
-    for ptype, pid in principals:
+    possible = False
+    for ptype, pid in statement.principals:
         if ptype not in ("AWS", "*"):
             continue
         account = _principal_account(pid)
@@ -1419,15 +1619,44 @@ def _foreign_principals(
             continue
         if not graph.accounts or account not in graph.accounts:
             foreign.append(pid)
-    return foreign
+    for account_arn in statement.account_arns:
+        foreign.append(account_arn.display())
+        possible = True
+    return foreign, possible
 
 
-def _trust_allows_assume(statement: iam.Statement) -> bool:
-    if statement.effect != "Allow":
-        return False
-    return any(
-        action.lower() == "sts:assumerole" or action == "*"
-        for action in statement.actions
+def _action_pattern_matches(pattern: str, target: str) -> bool:
+    import fnmatch
+
+    return fnmatch.fnmatchcase(target.lower(), pattern.strip().lower())
+
+
+def _action_may_match(statement: iam.Statement, target: str, include_wildcard: bool = False) -> tuple[bool, bool]:
+    if statement.actions_unknown: return True, True
+    if statement.actions:
+        lowered = target.lower()
+        matched = any(action.strip().lower() == lowered or (include_wildcard and action.strip() == "*") for action in statement.actions)
+        return matched, bool(matched and statement.possible)
+    if statement.not_actions or statement.not_actions_unknown:
+        excluded = any(
+            _action_pattern_matches(entry, target)
+            for entry in statement.not_actions
+        )
+        return not excluded, bool(
+            not excluded
+            and (statement.possible or statement.not_actions_unknown)
+        )
+    return False, False
+
+
+def _trust_allows_assume(statement: iam.Statement) -> tuple[bool, bool]:
+    if not _statement_may_allow(statement):
+        return False, False
+    matched, possible = _action_may_match(statement, "sts:assumerole", include_wildcard=True)
+    if not matched:
+        return False, False
+    return True, bool(
+        possible or statement.effect_unknown or statement.possible
     )
 
 
@@ -1454,11 +1683,12 @@ def _role_permission_hops(graph: _Graph, role: NodeRecord) -> list[Hop]:
 def _rule_exp003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for role in graph.resources("aws_iam_role"):
         for statement in graph.statements(role.id):
-            if not _trust_allows_assume(statement):
+            allows, allows_possible = _trust_allows_assume(statement)
+            if not allows:
                 continue
             if _trust_condition_safe(statement):
                 continue
-            foreign = _foreign_principals(graph, statement.principals)
+            foreign, foreign_possible = _foreign_principals(graph, statement)
             if not foreign:
                 continue
             path = [
@@ -1475,15 +1705,28 @@ def _rule_exp003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                 _hop(role, f"role {role.name} trusts a foreign account"),
             ]
             path.extend(_role_permission_hops(graph, role))
-            out.append(_finding(meta, role.id, path))
+            out.append(
+                _finding(
+                    meta,
+                    role.id,
+                    path,
+                    possible=bool(
+                        allows_possible
+                        or foreign_possible
+                        or statement.possible
+                    ),
+                )
+            )
 
 
 def _rule_exp006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for role in graph.resources("aws_iam_role"):
         for statement in graph.statements(role.id):
-            if not _trust_allows_assume(statement):
+            allows, allows_possible = _trust_allows_assume(statement)
+            if not allows:
                 continue
-            if not _principal_allows_public(statement.principals):
+            confirmed_public, possible_public = _principal_public_state(statement)
+            if not confirmed_public and not possible_public:
                 continue
             if iam.restricting_conditions(statement):
                 continue
@@ -1499,7 +1742,18 @@ def _rule_exp006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                 ),
                 _hop(role, f"role {role.name} is assumable by any AWS principal"),
             ]
-            out.append(_finding(meta, role.id, path))
+            out.append(
+                _finding(
+                    meta,
+                    role.id,
+                    path,
+                    possible=bool(
+                        allows_possible
+                        or possible_public
+                        or statement.possible
+                    ),
+                )
+            )
 
 
 def _rule_exp007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -1509,10 +1763,13 @@ def _rule_exp007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     ranked = _ranked_ingress_groups(unresolved)
     for key in sorted(ranked, key=lambda item: (item[0], item[2], item[3])):
         rule, kind, cidrs, _rule_count = ranked[key]
+        joined = ", ".join(cidrs) if cidrs else "possible internet"
         why = (
             f"security group {rule.sg} allows {kind} ingress "
-            f"from {', '.join(cidrs)}"
-            + _worst_case_suffix(rule.unresolved_reason)
+            f"from {joined}"
+            + _worst_case_suffix(
+                rule.possible_reason or rule.unresolved_reason
+            )
         )
         if kind == "internet":
             severity = max(
@@ -1521,7 +1778,15 @@ def _rule_exp007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         else:
             severity = meta.severity
         hop = Hop(rule.source, rule.file, rule.line, why)
-        out.append(_finding(meta, rule.source, [hop], severity))
+        out.append(
+            _finding(
+                meta,
+                rule.source,
+                [hop],
+                severity,
+                possible=_rule_possible(rule),
+            )
+        )
 
 
 def _is_wildcard_action(action: str) -> bool:
@@ -1539,12 +1804,12 @@ def _is_wildcard_resource(resources: list[str]) -> bool:
 
 def _not_action_covers_service(not_action: str, service: str) -> bool:
     action = not_action.strip().lower()
-    if action == "*":
+    if action in ("*", "*:*"):
         return True
     if ":" not in action:
         return action == service
     svc, verb = action.split(":", 1)
-    return svc == service and verb == "*"
+    return svc in ("*", service) and verb == "*"
 
 
 def _not_actions_cover_all(not_actions: list[str]) -> bool:
@@ -1558,21 +1823,34 @@ def _not_actions_cover_all(not_actions: list[str]) -> bool:
 
 
 def _exp004_action_matches(statement: iam.Statement) -> bool:
+    if statement.actions_unknown:
+        return True
     if any(_is_wildcard_action(action) for action in statement.actions):
         return True
-    return bool(statement.not_actions) and not _not_actions_cover_all(
-        statement.not_actions
+    if statement.not_actions or statement.not_actions_unknown:
+        return not _not_actions_cover_all(statement.not_actions)
+    return False
+
+
+def _not_resources_cover_all(not_resources: list[str]) -> bool:
+    return any(
+        entry.strip() in ("*", "*:*", "arn:*:*:*:*:*")
+        for entry in not_resources
     )
 
 
 def _exp004_resource_matches(statement: iam.Statement) -> bool:
-    return bool(statement.not_resources) or _is_wildcard_resource(
-        statement.resources
-    )
+    if statement.resources_unknown:
+        return True
+    if _is_wildcard_resource(statement.resources):
+        return True
+    if statement.not_resources or statement.not_resources_unknown:
+        return not _not_resources_cover_all(statement.not_resources)
+    return False
 
 
 def _exp004_statement_matches(statement: iam.Statement) -> bool:
-    if statement.effect != "Allow":
+    if not _statement_may_allow(statement):
         return False
     return _exp004_action_matches(statement) and _exp004_resource_matches(statement)
 
@@ -1580,7 +1858,8 @@ def _exp004_statement_matches(statement: iam.Statement) -> bool:
 def _exp004_path_statement(
     statement: iam.Statement, source_node: str
 ) -> Hop:
-    if statement.not_actions and not any(
+    has_not = statement.not_actions or statement.not_actions_unknown
+    if has_not and not any(
         _is_wildcard_action(action) for action in statement.actions
     ):
         why = "Allow with NotAction on Resource '*'"
@@ -1597,6 +1876,10 @@ def _exp004_path_statement(
 def _literal_strings(values_in: list[Any]) -> list[str]:
     out: list[str] = []
     for value in values_in:
+        if isinstance(value, values.Resolution):
+            if not value.unresolved:
+                out.extend(_literal_strings(list(value.values)))
+            continue
         if isinstance(value, str):
             if "${" not in value:
                 out.append(value)
@@ -1630,8 +1913,9 @@ def _emit_exp004_node(
         if not _exp004_statement_matches(statement):
             continue
         first = _exp004_path_statement(statement, node.id)
+        possible = bool(statement.possible or statement.effect_unknown)
         if not roles:
-            out.append(_finding(meta, node.id, [first]))
+            out.append(_finding(meta, node.id, [first], possible=possible))
             continue
         for role in roles:
             path = [first, _hop(role, f"policy attached to role {role.name}")]
@@ -1639,7 +1923,14 @@ def _emit_exp004_node(
                 _hop(compute, f"{compute.type} carries role {role.id}")
                 for compute in graph.compute_for_role(role)
             )
-            out.append(_finding(meta, _exp004_anchor(node, role), path))
+            out.append(
+                _finding(
+                    meta,
+                    _exp004_anchor(node, role),
+                    path,
+                    possible=possible,
+                )
+            )
 
 
 def _rule_exp005(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -1647,19 +1938,35 @@ def _rule_exp005(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         if node.kind != "resource":
             continue
         for statement in graph.statements(node.id):
-            if statement.effect != "Allow":
+            if not _statement_may_allow(statement):
                 continue
-            if not any(a.lower() == "iam:passrole" for a in statement.actions):
+            action_match, action_possible = _action_may_match(
+                statement, "iam:passrole"
+            )
+            if not action_match:
                 continue
-            if not _is_wildcard_resource(statement.resources):
+            if not _exp004_resource_matches(statement):
                 continue
             hop = Hop(
                 node.id,
                 statement.file,
                 statement.line,
-                "Allow iam:PassRole on Resource '*'",
+                _statement_why(
+                    statement, "Allow iam:PassRole on Resource '*'"
+                ),
             )
-            out.append(_finding(meta, node.id, [hop]))
+            out.append(
+                _finding(
+                    meta,
+                    node.id,
+                    [hop],
+                    possible=bool(
+                        statement.possible
+                        or statement.effect_unknown
+                        or action_possible
+                    ),
+                )
+            )
 
 
 # --- hardening rules ------------------------------------------------------
@@ -1714,21 +2021,7 @@ def _rule_hrd001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     )
 
 
-WORST_CASE_NOTE = "(value unresolved; assumed worst case)"
-
-
-def _choice_unresolved(value: Any) -> bool:
-    if value is values.UNRESOLVED or value is None:
-        return True
-    return isinstance(value, str) and "${" in value
-
-
-def _bool_choice_unresolved(value: Any) -> bool:
-    if _choice_unresolved(value):
-        return True
-    if isinstance(value, str):
-        return value.strip().lower() not in ("true", "false")
-    return not isinstance(value, bool)
+WORST_CASE_NOTE = " (possible: value unresolved)"
 
 
 def _choice_true(value: Any) -> bool:
@@ -1737,15 +2030,14 @@ def _choice_true(value: Any) -> bool:
     return isinstance(value, str) and value.strip().lower() == "true"
 
 
-def _uncertain_choices(
-    choices: list[Any], *, boolean: bool = False
-) -> bool:
-    probe = _bool_choice_unresolved if boolean else _choice_unresolved
-    return (
-        not choices
-        or len(choices) > 1
-        or any(probe(choice) for choice in choices)
-    )
+def _uncertain_result(result: values.Resolution) -> bool:
+    return result.unresolved or len(result.values) != 1
+
+
+def _uncertain_suffix(result: values.Resolution) -> str:
+    if not _uncertain_result(result):
+        return ""
+    return _worst_case_suffix(result.reason or "possible")
 
 
 def _rule_hrd002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -1761,16 +2053,16 @@ def _rule_hrd002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                 )
             )
             continue
-        choices = graph.resolve_choices(rds, rds.attrs["storage_encrypted"])
-        risky = any(not _choice_true(choice) for choice in choices)
-        uncertain = _uncertain_choices(choices)
+        result = graph.resolve_value(rds, rds.attrs["storage_encrypted"])
+        uncertain = _uncertain_result(result)
+        risky = result.unresolved or any(
+            not _choice_true(choice) for choice in result.values
+        )
         if not risky and not uncertain:
             continue
         if uncertain:
             graph.note_unknown(rds, "storage_encrypted unresolved")
-        why = "storage_encrypted is false or missing"
-        if uncertain:
-            why = f"{why} {WORST_CASE_NOTE}"
+        why = "storage_encrypted is false or missing" + _uncertain_suffix(result)
         out.append(
             _finding(
                 meta,
@@ -1782,6 +2074,7 @@ def _rule_hrd002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                         graph.line_for_attr(rds, "storage_encrypted"),
                     )
                 ],
+                possible=uncertain,
             )
         )
 
@@ -1790,18 +2083,20 @@ def _rule_hrd003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for node in graph.nodes:
         if node.kind != "resource" or "publicly_accessible" not in node.attrs:
             continue
-        choices = graph.resolve_choices(
+        result = graph.resolve_value(
             node, node.attrs["publicly_accessible"]
         )
-        risky = any(_choice_true(choice) for choice in choices)
-        uncertain = _uncertain_choices(choices)
+        uncertain = _uncertain_result(result)
+        risky = result.unresolved or any(
+            _choice_true(choice) for choice in result.values
+        )
         if not risky and not uncertain:
             continue
         if uncertain:
             graph.note_unknown(node, "publicly_accessible unresolved")
         why = "publicly_accessible = true"
         if uncertain:
-            why = f"publicly_accessible may be true {WORST_CASE_NOTE}"
+            why = "publicly_accessible may be true" + _uncertain_suffix(result)
         out.append(
             _finding(
                 meta,
@@ -1813,15 +2108,26 @@ def _rule_hrd003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                         graph.line_for_attr(node, "publicly_accessible"),
                     )
                 ],
+                possible=uncertain,
             )
         )
 
 
-def _http_tokens_required(node: NodeRecord, option: Mapping[str, Any]) -> bool:
-    tokens = option.get("http_tokens")
-    if isinstance(tokens, str) and "${" in tokens:
-        return False
-    return tokens == "required"
+def _http_token_state(value: Any) -> tuple[bool, bool]:
+    if isinstance(value, values.Resolution):
+        if value.unresolved or len(value.values) != 1:
+            return False, True
+        value = value.values[0]
+    return value == "required", False
+
+
+def _metadata_tokens_state(
+    options: list[dict[str, Any]],
+) -> tuple[bool, bool]:
+    if not options:
+        return False, False
+    states = [_http_token_state(option.get("http_tokens")) for option in options]
+    return all(ok for ok, _ in states), any(uncertain for _, uncertain in states)
 
 
 def _rule_hrd004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -1829,14 +2135,14 @@ def _rule_hrd004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     templates = graph.resources("aws_launch_template")
     for node in instances + templates:
         options = _as_dicts(node.attrs.get("metadata_options"))
-        if options and all(_http_tokens_required(node, o) for o in options):
+        required, uncertain = _metadata_tokens_state(options)
+        if required and not uncertain:
             continue
-        if any(
-            isinstance(o.get("http_tokens"), str)
-            and "${" in str(o.get("http_tokens"))
-            for o in options
-        ):
+        if uncertain:
             graph.note_unknown(node, "metadata_options.http_tokens unresolved")
+        why = "metadata_options.http_tokens is not required"
+        if uncertain:
+            why += WORST_CASE_NOTE
         out.append(
             _finding(
                 meta,
@@ -1844,10 +2150,11 @@ def _rule_hrd004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                 [
                     _hop(
                         node,
-                        "metadata_options.http_tokens is not required",
+                        why,
                         graph.line_for_attr(node, "metadata_options"),
                     )
                 ],
+                possible=uncertain,
             )
         )
 
@@ -1858,15 +2165,13 @@ def _tls_policy_allowed(
     return any(pattern.match(policy) for pattern in patterns)
 
 
-def _protocol_requires_tls(choices: list[Any]) -> bool:
-    for choice in choices:
-        if choice is values.UNRESOLVED or not isinstance(choice, str):
-            return True
-        if "${" in choice:
-            return True
-        if choice.upper() in ("HTTPS", "TLS"):
-            return True
-    return False
+def _protocol_requires_tls(result: values.Resolution) -> bool:
+    if result.unresolved:
+        return True
+    return any(
+        isinstance(choice, str) and choice.upper() in ("HTTPS", "TLS")
+        for choice in result.values
+    )
 
 
 def _check_lb_listener(
@@ -1876,23 +2181,24 @@ def _check_lb_listener(
     if raw_policy is None:
         _check_missing_lb_policy(graph, node, meta, out)
         return
-    choices = graph.resolve_choices(node, raw_policy)
+    result = graph.resolve_value(node, raw_policy)
     unsafe = [
         choice
-        for choice in choices
+        for choice in result.values
         if isinstance(choice, str)
-        and not _choice_unresolved(choice)
         and not _tls_policy_allowed(choice, TLS_POLICY_PATTERNS)
     ]
-    unresolved = any(_choice_unresolved(choice) for choice in choices)
-    uncertain = unresolved or len(choices) > 1
+    uncertain = _uncertain_result(result)
     if unsafe:
         policy = unsafe[0]
         why = f"ssl_policy {policy} is outside the TLS 1.2+ allowlist"
         if uncertain:
-            why = f"{why} {WORST_CASE_NOTE}"
+            why += _uncertain_suffix(result)
     elif uncertain:
-        why = f"ssl_policy could not be verified as TLS 1.2+ {WORST_CASE_NOTE}"
+        why = (
+            "ssl_policy could not be verified as TLS 1.2+"
+            + _uncertain_suffix(result)
+        )
     else:
         return
     if uncertain:
@@ -1908,6 +2214,7 @@ def _check_lb_listener(
                     graph.line_for_attr(node, "ssl_policy"),
                 )
             ],
+            possible=uncertain,
         )
     )
 
@@ -1915,26 +2222,25 @@ def _check_lb_listener(
 def _check_missing_lb_policy(
     graph: _Graph, node: NodeRecord, meta: RuleMeta, out: list[Finding]
 ) -> None:
-    choices = graph.resolve_choices(node, node.attrs.get("protocol"))
-    if not _protocol_requires_tls(choices):
+    result = graph.resolve_value(node, node.attrs.get("protocol"))
+    if not _protocol_requires_tls(result):
         return
-    uncertain = _uncertain_choices(choices) or any(
-        not isinstance(choice, str) for choice in choices
-    )
+    uncertain = _uncertain_result(result)
     why = "HTTPS/TLS listener has no ssl_policy"
     if uncertain:
-        why = f"{why} {WORST_CASE_NOTE}"
+        why += _uncertain_suffix(result)
         graph.note_unknown(node, "protocol unresolved")
     out.append(
         _finding(
             meta,
             node.id,
             [_hop(node, why, graph.line_for_attr(node, "ssl_policy"))],
+            possible=uncertain,
         )
     )
 
 
-def _cloudfront_policy(node: NodeRecord) -> str | None:
+def _cloudfront_policy(node: NodeRecord) -> Any:
     for block_name in (
         "viewer_certificate",
         "default_cache_behavior",
@@ -1945,7 +2251,7 @@ def _cloudfront_policy(node: NodeRecord) -> str | None:
     ):
         for block in _as_dicts(node.attrs.get(block_name)):
             candidate = block.get("minimum_protocol_version")
-            if isinstance(candidate, str):
+            if isinstance(candidate, (str, values.Resolution)):
                 return candidate
     return None
 
@@ -1953,14 +2259,31 @@ def _cloudfront_policy(node: NodeRecord) -> str | None:
 def _check_cloudfront(
     graph: _Graph, node: NodeRecord, meta: RuleMeta, out: list[Finding]
 ) -> None:
-    policy = _cloudfront_policy(node)
-    if policy is None:
+    raw_policy = _cloudfront_policy(node)
+    if raw_policy is None:
         return
-    if "${" in policy:
+    result = graph.resolve_value(node, raw_policy)
+    uncertain = _uncertain_result(result)
+    unsafe = [
+        policy
+        for policy in result.values
+        if isinstance(policy, str)
+        and not _tls_policy_allowed(policy, CLOUDFRONT_TLS_PATTERNS)
+    ]
+    if not unsafe and not uncertain:
+        return
+    if uncertain:
         graph.note_unknown(node, "ssl policy unresolved")
-        return
-    if _tls_policy_allowed(policy, CLOUDFRONT_TLS_PATTERNS):
-        return
+    if unsafe:
+        why = (
+            f"CloudFront minimum_protocol_version {unsafe[0]} is below TLS 1.2"
+            + _uncertain_suffix(result)
+        )
+    else:
+        why = (
+            "CloudFront minimum_protocol_version unresolved"
+            + _uncertain_suffix(result)
+        )
     out.append(
         _finding(
             meta,
@@ -1968,10 +2291,11 @@ def _check_cloudfront(
             [
                 _hop(
                     node,
-                    f"CloudFront minimum_protocol_version {policy} is below TLS 1.2",
+                    why,
                     graph.line_for_attr(node, "viewer_certificate"),
                 )
             ],
+            possible=uncertain,
         )
     )
 
@@ -2028,24 +2352,39 @@ def _rule_hrd007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     )
 
 
-def _kms_public_action(statement: iam.Statement) -> bool:
-    return any(
+def _kms_action_matches(statement: iam.Statement) -> bool:
+    if statement.actions_unknown:
+        return True
+    if any(
         action == "*" or action.lower().startswith("kms:")
         for action in statement.actions
-    )
+    ):
+        return True
+    if statement.not_actions or statement.not_actions_unknown:
+        return not _not_actions_cover_all(statement.not_actions)
+    return False
+
+
+def _hrd008_matches(statement: iam.Statement) -> bool:
+    if not _statement_may_allow(statement):
+        return False
+    if restricting_conditions(statement):
+        return False
+    if not _kms_action_matches(statement):
+        return False
+    confirmed, possible = _principal_public_state(statement)
+    return confirmed or possible
 
 
 def _rule_hrd008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for key in graph.resources("aws_kms_key"):
         for statement in graph.statements(key.id):
-            if statement.effect != "Allow":
+            if not _hrd008_matches(statement):
                 continue
-            if restricting_conditions(statement):
-                continue
-            if not _kms_public_action(statement):
-                continue
-            if not _principal_allows_public(statement.principals):
-                continue
+            _, public_possible = _principal_public_state(statement)
+            possible = bool(
+                statement.possible or statement.effect_unknown or public_possible
+            )
             out.append(
                 _finding(
                     meta,
@@ -2055,9 +2394,13 @@ def _rule_hrd008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                             key.id,
                             statement.file,
                             statement.line,
-                            "KMS key policy grants kms action to principal *",
+                            _statement_why(
+                                statement,
+                                "KMS key policy grants kms action to principal *",
+                            ),
                         )
                     ],
+                    possible=possible,
                 )
             )
 
@@ -2326,10 +2669,16 @@ def render_markdown(result: ExposureResult) -> str:
     if not result.findings:
         lines.extend(["No findings.", ""])
     for finding in result.findings:
+        confidence = (
+            " (possible: value unresolved)"
+            if finding.confidence == "possible"
+            else ""
+        )
         lines.extend(
             [
                 f"## {safe_inline(finding.rule_id)} "
-                f"[{safe_inline(finding.severity)}] {safe_inline(finding.title)}",
+                f"[{safe_inline(finding.severity)}] {safe_inline(finding.title)}"
+                f"{confidence}",
                 "",
                 f"- anchor: `{safe_inline(finding.anchor)}`",
                 f"- remediation: {safe_inline(finding.remediation)}",
@@ -2416,7 +2765,11 @@ def _sarif_result(finding: Finding) -> dict[str, Any] | None:
         "message": {"text": finding.title},
         "locations": [_sarif_location(first)],
         "relatedLocations": related,
-        "properties": {"anchor": finding.anchor, "severity": finding.severity},
+        "properties": {
+            "anchor": finding.anchor,
+            "severity": finding.severity,
+            "confidence": finding.confidence,
+        },
     }
 
 
