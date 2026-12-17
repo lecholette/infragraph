@@ -201,13 +201,13 @@ def render_markdown(ctx: dict[str, Any]) -> str:
         rules = "; ".join(
             f"{safe_inline(r['risk'])} if {safe_inline(r['condition'])}" for r in q["risk_rules"]
         )
-        lines += ["", f"## {q['id']} {safe_inline(q['title'])}"]
+        lines += ["", f"## {safe_inline(q['id'])} {safe_inline(q['title'])}"]
         if rules:
             lines.append(f"risk rules: {rules}")
         for b in q["bps"]:
             risk = b["risk"] or "?"
             lines.append(
-                f"- **{b['id']}** {safe_inline(b['title'])} | risk {safe_inline(risk)} | "
+                f"- **{safe_inline(b['id'])}** {safe_inline(b['title'])} | risk {safe_inline(risk)} | "
                 f"{b['assessability']} | {safe_inline(b['url'])}"
             )
             if b["description"]:

@@ -34,7 +34,9 @@ MAX_REDIRECTS = 3
 _RISK_RE = re.compile(
     r"Level of risk exposed if this best practice is not established:\**\s*([A-Za-z]+)"
 )
-_BP_RE = re.compile(r"^([A-Z]+)(\d{2})-BP(\d{2})$")
+_BP_RE = re.compile(r"([A-Z]+)(\d{2})-BP(\d{2})\Z")
+_Q_RE = re.compile(r"([A-Z]+)\d{2}\Z")
+_DOC_URL_RE = re.compile(r"https://docs\.aws\.amazon\.com/[A-Za-z0-9._~/#%-]*\Z")
 
 
 class WAError(Exception):
@@ -217,8 +219,10 @@ def parse_lens(raw: str) -> Lens:
         questions: list[Question] = []
         for pillar in data["pillars"]:
             for q in pillar["questions"]:
-                m = re.match(r"^([A-Z]+)\d+$", q["id"])
-                code = m.group(1) if m else pillar["id"]
+                m = _Q_RE.fullmatch(q["id"]) if isinstance(q["id"], str) else None
+                if not m:
+                    raise ValueError(f"unexpected question id {str(q['id'])[:40]!r}")
+                code = m.group(1)
                 qq = Question(
                     q["id"], q["title"], q.get("description", ""),
                     [
@@ -229,9 +233,11 @@ def parse_lens(raw: str) -> Lens:
                 )
                 for c in q.get("choices", []):
                     bp_id = c["id"].replace("_", "-")
-                    if not _BP_RE.match(bp_id):
+                    if not _BP_RE.fullmatch(bp_id):
                         continue  # "none of these" style choices
-                    res = c.get("helpfulResource", {})
+                    res = dict(c.get("helpfulResource", {}))
+                    if not _DOC_URL_RE.fullmatch(str(res.get("url", ""))):
+                        res["url"] = ""  # only AWS docs links are passed into a session
                     qq.bps.append(
                         BP(bp_id, c["title"], res.get("url", ""), res.get("displayText", ""),
                            q["id"], code)
