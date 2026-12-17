@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Literal, Protocol
 
 from infragraph_slicer import values
+from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.store import NodeRecord
 
 CidrClass = Literal["internet", "public", "private", "unknown"]
@@ -230,6 +231,87 @@ def _cidr_entries(
     return entries, unresolved, possible_reason
 
 
+def _ref_targets(graph: GraphLike, node: NodeRecord, value: Any) -> list[NodeRecord]:
+    resolver = getattr(graph, "resolved_refs", None)
+    if callable(resolver):
+        result = resolver(node, value)
+        if isinstance(result, list):
+            return [item for item in result if isinstance(item, NodeRecord)]
+    out: list[NodeRecord] = []
+    for ref in extract_refs(value):
+        target = graph.by_id.get(values.qualified_ref(ref, node.module_path))
+        if target is not None and all(t.id != target.id for t in out):
+            out.append(target)
+    return out
+
+
+def _prefix_list_cidrs(graph: GraphLike, target: NodeRecord) -> tuple[list[str], str]:
+    entries = _as_dicts(target.attrs.get("entry")) + _as_dicts(target.attrs.get("entries"))
+    cidrs: list[str] = []
+    for entry in entries:
+        raw = entry.get("cidr") if isinstance(entry, dict) else entry
+        result = _resolve_value(graph, target, raw)
+        if result.unresolved:
+            return [], "prefix list entry unresolved"
+        for candidate in result.values:
+            cidrs.extend(str(value) for value in _flatten_scalars(candidate))
+    return (cidrs, "") if cidrs else ([], "prefix list has no entries")
+
+
+def _prefix_ref_outcome(
+    graph: GraphLike, node: NodeRecord, item: Any
+) -> tuple[list[str], bool, str]:
+    targets = _ref_targets(graph, node, item)
+    prefixes = [
+        t for t in targets
+        if t.kind == "resource" and t.type == "aws_ec2_managed_prefix_list"
+    ]
+    if not prefixes:
+        why = (
+            "prefix list is not managed in this stack" if targets
+            else "prefix list reference unresolved"
+        )
+        return [], True, why
+    cidrs: list[str] = []
+    for target in prefixes:
+        found, reason = _prefix_list_cidrs(graph, target)
+        if reason:
+            return [], True, f"{reason} ({target.id})"
+        cidrs.extend(found)
+    return cidrs, False, ""
+
+
+def _prefix_outcome(
+    graph: GraphLike, node: NodeRecord, item: Any
+) -> tuple[list[str], bool, str]:
+    if extract_refs(item):
+        return _prefix_ref_outcome(graph, node, item)
+    result = _resolve_value(graph, node, item)
+    strings: list[str] = []
+    if not result.unresolved:
+        for candidate in result.values:
+            strings.extend(str(value) for value in _flatten_scalars(candidate))
+    if not strings:
+        return [], True, "prefix list value unresolved"
+    text = strings[0]
+    kind = "not resolved in" if text.startswith("pl-") else "not managed in"
+    return [], True, f"prefix list {text} is {kind} this stack"
+
+
+def _prefix_items(
+    graph: GraphLike, node: NodeRecord, container: dict[str, Any], attrs: tuple[str, ...]
+) -> list[tuple[str, Any, list[str], bool, str]]:
+    out: list[tuple[str, Any, list[str], bool, str]] = []
+    for attr in attrs:
+        if attr not in container:
+            continue
+        raw = container[attr]
+        for item in _as_list(raw):
+            cidrs, possible, reason = _prefix_outcome(graph, node, item)
+            out.append((attr, raw, cidrs, possible, reason))
+    return out
+
+
 def _value_source(
     graph: GraphLike, node: NodeRecord, attrs: tuple[str, ...], instance: str = ""
 ) -> str:
@@ -289,6 +371,21 @@ def _rule_possible_reason(
     return unresolved[1] if unresolved else ""
 
 
+def _apply_prefix_items(
+    entries: list[tuple[str, str]],
+    unresolved: tuple[str, str] | None,
+    prefix_items: list[tuple[str, Any, list[str], bool, str]],
+) -> tuple[tuple[str, str] | None, str]:
+    prefix_reason = ""
+    for attr, _raw, prefix_cidrs, possible, reason in prefix_items:
+        if possible:
+            prefix_reason = prefix_reason or reason
+            unresolved = unresolved or (attr, reason)
+        else:
+            entries.extend((attr, cidr) for cidr in prefix_cidrs)
+    return unresolved, prefix_reason
+
+
 def _make_rule(
     graph: GraphLike,
     *,
@@ -303,19 +400,28 @@ def _make_rule(
     instance: str = "",
     sg_instance: str = "",
     possible_reason: str = "",
+    prefix_attrs: tuple[str, ...] = (),
 ) -> IngressRule | None:
     entries, unresolved, candidate_reason = _cidr_entries(
         graph, node, container, cidr_attrs
     )
-    if not entries and unresolved is None:
+    prefix_items = _prefix_items(graph, node, container, prefix_attrs)
+    if not entries and unresolved is None and not prefix_items:
         return None
+    unresolved, prefix_reason = _apply_prefix_items(
+        entries, unresolved, prefix_items
+    )
     cidrs = tuple(entry[1] for entry in entries)
     resolved_port = _port(_resolve_single(graph, node, from_port))
     resolved_to_port = _port(_resolve_single(graph, node, to_port))
     resolved_protocol = _resolve_single(graph, node, protocol)
     reason = _rule_possible_reason(
-        container, unresolved, candidate_reason, possible_reason
+        container,
+        unresolved,
+        candidate_reason,
+        possible_reason or prefix_reason,
     )
+    value_attrs = cidr_attrs + prefix_attrs
     return IngressRule(
         sg=sg_id,
         source=node.id,
@@ -328,7 +434,7 @@ def _make_rule(
         protocol=str(resolved_protocol) if resolved_protocol is not None else "",
         cidrs=cidrs,
         cls=_rule_class(cidrs),
-        value_source=_value_source(graph, node, cidr_attrs, instance),
+        value_source=_value_source(graph, node, value_attrs, instance),
         sg_resolved=sg_resolved,
         instance=instance,
         sg_instance=sg_instance,
@@ -363,6 +469,7 @@ def _inline_rules(graph: GraphLike, node: NodeRecord) -> list[IngressRule]:
                 instance=instance,
                 sg_instance=instance,
                 possible_reason=str(variant.attrs.get("__ig_possible__", "")),
+                prefix_attrs=("prefix_list_ids",),
             )
             if rule is not None:
                 rules.append(rule)
@@ -396,6 +503,7 @@ def _standalone_rules_for(
     instance: str,
     cidr_attrs: tuple[str, ...],
     protocol_attrs: tuple[str, ...],
+    prefix_attrs: tuple[str, ...] = (),
 ) -> list[IngressRule]:
     protocol = next(
         (variant.attrs[a] for a in protocol_attrs if a in variant.attrs), None
@@ -439,6 +547,7 @@ def _standalone_rules_for(
             instance=instance,
             sg_instance=sg_instance,
             possible_reason=str(variant.attrs.get("__ig_possible__", "")),
+            prefix_attrs=prefix_attrs,
         )
         if rule is not None:
             rules.append(rule)
@@ -450,12 +559,19 @@ def _standalone_rules(
     node: NodeRecord,
     cidr_attrs: tuple[str, ...],
     protocol_attrs: tuple[str, ...],
+    prefix_attrs: tuple[str, ...] = (),
 ) -> list[IngressRule]:
     rules: list[IngressRule] = []
     for instance, variant in _node_variants(graph, node):
         rules.extend(
             _standalone_rules_for(
-                graph, node, variant, instance, cidr_attrs, protocol_attrs
+                graph,
+                node,
+                variant,
+                instance,
+                cidr_attrs,
+                protocol_attrs,
+                prefix_attrs,
             )
         )
     return rules
@@ -478,14 +594,18 @@ def ingress_rules(graph: GraphLike) -> list[IngressRule]:
         if node.type in SG_TYPES:
             rules.extend(_inline_rules(graph, node))
         elif _is_ingress_rule_resource(node):
-            cidr_attrs = (
-                RULE_CIDR_ATTRS
-                if node.type == "aws_vpc_security_group_ingress_rule"
-                else INLINE_CIDR_ATTRS
+            vpc_rule = node.type == "aws_vpc_security_group_ingress_rule"
+            cidr_attrs = RULE_CIDR_ATTRS if vpc_rule else INLINE_CIDR_ATTRS
+            prefix_attrs = (
+                ("prefix_list_id",) if vpc_rule else ("prefix_list_ids",)
             )
             rules.extend(
                 _standalone_rules(
-                    graph, node, cidr_attrs, ("ip_protocol", "protocol")
+                    graph,
+                    node,
+                    cidr_attrs,
+                    ("ip_protocol", "protocol"),
+                    prefix_attrs,
                 )
             )
     return rules

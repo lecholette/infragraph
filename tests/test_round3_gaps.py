@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from infragraph_slicer import store
+from infragraph_slicer.exposure import ExposureResult, evaluate
+from infragraph_slicer.tf_extractor import sync_root
+
+REGRESSIONS = Path(__file__).parent / "fixtures" / "sec_regressions"
+
+
+def _evaluate_fixture(name: str, tmp_path: Path) -> ExposureResult:
+    db = tmp_path / f"{name}.db"
+    sync_root(REGRESSIONS / name, db)
+    conn = store.connect(db)
+    try:
+        return evaluate(conn)
+    finally:
+        conn.close()
+
+
+def _evaluate_tf(tmp_path: Path, name: str, text: str) -> ExposureResult:
+    root = tmp_path / name
+    root.mkdir()
+    (root / "main.tf").write_text(text, encoding="utf-8")
+    db = tmp_path / f"{name}.db"
+    sync_root(root, db)
+    conn = store.connect(db)
+    try:
+        return evaluate(conn)
+    finally:
+        conn.close()
+
+
+def _by_rule(result: ExposureResult, rule_id: str) -> list[Any]:
+    return [finding for finding in result.findings if finding.rule_id == rule_id]
+
+
+def _rule_ids(result: ExposureResult) -> set[str]:
+    return {finding.rule_id for finding in result.findings}
+
+
+def _anchors(result: ExposureResult, rule_id: str) -> set[str]:
+    return {finding.anchor for finding in _by_rule(result, rule_id)}
+
+
+def test_gap1_user_group_inline_and_attached_policies(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap1_user_group_policies", tmp_path)
+    assert {
+        "aws_iam_user.alice",
+        "aws_iam_policy.attached_admin",
+    } <= _anchors(result, "EXP004")
+    assert {
+        "aws_iam_user_policy.admin",
+        "aws_iam_group_policy.passrole",
+        "aws_iam_policy.attached_admin",
+    } <= _anchors(result, "EXP005")
+
+
+def test_gap1_scoped_user_group_policies_clean(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap1_user_group_policies_mitigated", tmp_path)
+    assert "EXP004" not in _rule_ids(result)
+    assert "EXP005" not in _rule_ids(result)
+
+
+def test_gap2_public_lambda_permission(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap2_lambda_public", tmp_path)
+    findings = _by_rule(result, "EXP002")
+    assert {finding.anchor for finding in findings} == {
+        "aws_lambda_permission.public_star",
+        "aws_lambda_permission.service_open",
+    }
+    assert all(finding.severity == "high" for finding in findings)
+
+
+def test_gap2_scoped_lambda_permissions_clean(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap2_lambda_scoped", tmp_path)
+    assert "EXP002" not in _rule_ids(result)
+
+
+def test_gap3_service_principal_confused_deputy(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap3_service_principal_deputy", tmp_path)
+    findings = _by_rule(result, "EXP002")
+    assert {finding.anchor for finding in findings} == {
+        "aws_s3_bucket.no_cond",
+        "aws_s3_bucket.wildcard_source",
+    }
+    assert all(finding.severity == "high" for finding in findings)
+
+
+def test_gap3_concrete_source_scope_clears(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap3_service_principal_scoped", tmp_path)
+    assert "EXP002" not in _rule_ids(result)
+
+
+def test_gap4_ecs_service_sink(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap4_ecs_public", tmp_path)
+    anchors = _anchors(result, "EXP001")
+    assert {
+        "aws_ecs_service.network_service",
+        "aws_ecs_service.lb_service",
+    } <= anchors
+
+
+def test_gap4_private_ecs_service_clean(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap4_ecs_private", tmp_path)
+    assert "EXP001" not in _rule_ids(result)
+
+
+def test_gap5_managed_prefix_list_ingress(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap5_prefix_list_public", tmp_path)
+    exp001 = {
+        finding.anchor: finding for finding in _by_rule(result, "EXP001")
+    }
+    assert {
+        "aws_db_instance.inline_db",
+        "aws_instance.rule_vm",
+        "aws_db_instance.sgr_db",
+        "aws_db_instance.ext_literal_db",
+    } <= set(exp001)
+    assert exp001["aws_db_instance.inline_db"].confidence == "confirmed"
+    external = exp001["aws_db_instance.ext_literal_db"]
+    assert external.confidence == "possible"
+    assert any(
+        unknown["node"]
+        == "aws_vpc_security_group_ingress_rule.ext_literal"
+        and "prefix_list_id" in unknown["why"]
+        for unknown in result.unknown_values
+    )
+    assert (
+        "aws_vpc_security_group_ingress_rule.external_pl"
+        in _anchors(result, "EXP007")
+    )
+
+
+def test_gap5_private_prefix_list_clean(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap5_prefix_list_private", tmp_path)
+    assert "EXP001" not in _rule_ids(result)
+    assert "EXP007" not in _rule_ids(result)
+
+
+def test_gap6_foreign_trust_without_deny_guard(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap6_trust_foreign", tmp_path)
+    assert "aws_iam_role.foreign" in _anchors(result, "EXP003")
+
+
+def test_gap6_externalid_deny_guard_mitigates(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap6_trust_externalid_deny", tmp_path)
+    assert "EXP003" not in _rule_ids(result)
+
+
+SQS_POLICY_TF = """
+resource "aws_sns_topic" "t" { name = "t" }
+resource "aws_sqs_queue" "q" { name = "q" }
+resource "aws_sqs_queue_policy" "p" {
+  queue_url = aws_sqs_queue.q.id
+  policy = <<-JSON
+  {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:SendMessage",
+    "Principal":{"Service":"sns.amazonaws.com"},"Resource":"${aws_sqs_queue.q.arn}",
+    "Condition":{"ArnEquals":{"aws:SourceArn":"%s"}}}]}
+  JSON
+}
+"""
+
+
+def test_round3b_in_stack_source_arn_clears_service_principal(
+    tmp_path: Path,
+) -> None:
+    text = SQS_POLICY_TF % "${aws_sns_topic.t.arn}"
+    result = _evaluate_tf(tmp_path, "in_stack_arn", text)
+    assert "EXP002" not in _rule_ids(result)
+
+
+def test_round3b_variable_source_arn_stays_possible(tmp_path: Path) -> None:
+    text = 'variable "x" {}\n' + (SQS_POLICY_TF % "${var.x}")
+    result = _evaluate_tf(tmp_path, "var_arn", text)
+    findings = _by_rule(result, "EXP002")
+    assert findings and findings[0].confidence == "possible"
+
+
+def test_round3b_lambda_in_stack_source_arn_clears(tmp_path: Path) -> None:
+    text = """
+resource "aws_sns_topic" "t" { name = "t" }
+resource "aws_lambda_permission" "lp" {
+  action        = "lambda:InvokeFunction"
+  function_name = "fn"
+  principal     = "sns.amazonaws.com"
+  source_arn    = aws_sns_topic.t.arn
+}
+"""
+    result = _evaluate_tf(tmp_path, "lambda_arn", text)
+    assert "EXP002" not in _rule_ids(result)
+
+
+def test_gap7_malformed_action_fails_closed(tmp_path: Path) -> None:
+    result = _evaluate_fixture("gap7_malformed_policy", tmp_path)
+    findings = _by_rule(result, "EXP004")
+    assert findings
+    assert findings[0].confidence == "possible"
+    assert any(
+        "policy action" in unknown["why"]
+        for unknown in result.unknown_values
+    )

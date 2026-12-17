@@ -87,6 +87,8 @@ PARSE_ERRORS = (
 POLICY_ATTRS: dict[str, tuple[str, ...]] = {
     "aws_iam_role": ("assume_role_policy",),
     "aws_iam_role_policy": ("policy",),
+    "aws_iam_user_policy": ("policy",),
+    "aws_iam_group_policy": ("policy",),
     "aws_iam_policy": ("policy",),
     "aws_s3_bucket_policy": ("policy",),
     "aws_kms_key": ("policy",),
@@ -157,12 +159,12 @@ def make_context(
     )
 
 
-def _as_list(value: Any) -> list[str]:
+def _as_list(value: Any) -> list[Any]:
     if value is None:
         return []
     if isinstance(value, list):
-        return [str(item) for item in value if item is not None]
-    return [str(value)]
+        return [item for item in value if item is not None]
+    return [value]
 
 
 def _as_dicts(value: Any) -> list[dict[str, Any]]:
@@ -552,6 +554,14 @@ def _qualified(ref: str, module_path: str) -> str:
     return f"{module_path}.{ref}" if module_path else ref
 
 
+def _lambda_principals(raw: Any) -> list[tuple[str, str]]:
+    if isinstance(raw, str) and raw != "*" and raw.endswith(".amazonaws.com"):
+        return [("Service", raw)]
+    if isinstance(raw, str) and raw != "*" and raw.endswith(".amazonaws.com.cn"):
+        return [("Service", raw)]
+    return _normalize_principals(raw)
+
+
 def _lambda_permission_statement(node: NodeRecord, ctx: IamContext) -> list[Statement]:
     if "principal" not in node.attrs:
         return []
@@ -564,7 +574,7 @@ def _lambda_permission_statement(node: NodeRecord, ctx: IamContext) -> list[Stat
             actions=[str(action)] if action is not None else ["lambda:InvokeFunction"],
             not_actions=[],
             resources=resources,
-            principals=_normalize_principals(node.attrs.get("principal", "*")),
+            principals=_lambda_principals(node.attrs.get("principal", "*")),
             conditions={},
             file=node.file,
             line=node.start_line,

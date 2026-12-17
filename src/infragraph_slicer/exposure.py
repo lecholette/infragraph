@@ -32,6 +32,7 @@ SINK_TYPES = frozenset(
         "aws_launch_template",
         "aws_autoscaling_group",
         "aws_eks_node_group",
+        "aws_ecs_service",
     }
 )
 SINK_PREFIXES = ("aws_elasticache_",)
@@ -80,16 +81,40 @@ COMPUTE_TYPES = frozenset(
     }
 )
 ROLE_POLICY_TYPES = frozenset({"aws_iam_role_policy"})
-ROLE_ATTACHMENT_TYPES = frozenset(
-    {"aws_iam_role_policy_attachment", "aws_iam_policy_attachment"}
+USER_GROUP_POLICY_TYPES = frozenset({"aws_iam_user_policy", "aws_iam_group_policy"})
+ROLE_ATTACHMENT_TYPES = frozenset({"aws_iam_role_policy_attachment", "aws_iam_policy_attachment"})
+USER_GROUP_ATTACHMENT_TYPES = frozenset(
+    {"aws_iam_user_policy_attachment", "aws_iam_group_policy_attachment"}
 )
+POLICY_PRINCIPAL_TYPES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "aws_iam_role_policy": ("aws_iam_role", ("role", "roles")),
+    "aws_iam_user_policy": ("aws_iam_user", ("user", "users")),
+    "aws_iam_group_policy": ("aws_iam_group", ("group", "groups")),
+}
+ATTACHMENT_PRINCIPAL_TYPES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "aws_iam_role_policy_attachment": ("aws_iam_role", ("role", "roles")),
+    "aws_iam_policy_attachment": ("aws_iam_role", ("role", "roles")),
+    "aws_iam_user_policy_attachment": ("aws_iam_user", ("user", "users")),
+    "aws_iam_group_policy_attachment": ("aws_iam_group", ("group", "groups")),
+}
 SG_TYPES = frozenset({"aws_security_group", "aws_default_security_group"})
 CLOUDFRONT_TYPES = frozenset(
     {"aws_cloudfront_distribution", "aws_cloudfront_distribution_config"}
 )
 ARN_ACCOUNT_RE = re.compile(r"arn:[^:]+:iam::(\d{12}):")
+ACCOUNT_SEGMENT_RE = re.compile(r"^arn:[^:]+:[^:]+:[^:]*:(\d{12}):")
 ACCOUNT_ID_RE = re.compile(r"^\d{12}$")
 INT_RE = re.compile(r"^-?\d+$")
+IN_STACK_SCOPE_MARK = "__infragraph_in_stack_scope__"
+SOURCE_SCOPE_ATTRS = {"aws:sourcearn": "source_arn", "aws:sourceaccount": "source_account"}
+MODULE_PREFIX = r"(?:module\.[A-Za-z_][A-Za-z0-9_-]*\.)*"
+RESOURCE_ARN_REF_RE = re.compile(
+    rf"^{MODULE_PREFIX}aws_[A-Za-z0-9_]+\.[A-Za-z_][A-Za-z0-9_-]*"
+    r"(?:\[\d+\]|\[\"[^\"]*\"\])?\.arn$"
+)
+CALLER_IDENTITY_REF_RE = re.compile(
+    rf"^{MODULE_PREFIX}data\.aws_caller_identity\.[A-Za-z_][A-Za-z0-9_-]*\.account_id$"
+)
 CLI_MUTATING_PREFIXES = (
     "put-",
     "create-",
@@ -326,6 +351,16 @@ def _as_dicts(value: Any) -> list[dict[str, Any]]:
             out.extend(_as_dicts(item))
         return out
     return []
+
+
+def _single_reference_text(raw: Any) -> str:
+    text = raw.strip() if isinstance(raw, str) else ""
+    if "${" not in text:
+        return text
+    if not (text.startswith("${") and text.endswith("}")):
+        return ""
+    text = text[2:-1].strip()
+    return "" if "${" in text or "{" in text or "}" in text else text
 
 
 MAX_STATIC_INSTANCES = 512
@@ -785,6 +820,9 @@ class _Graph:
         possible = False
         reason = ""
         for raw in raw_items:
+            if self._lambda_scoped_resource(source, raw, field_name):
+                out.append(IN_STACK_SCOPE_MARK)
+                continue
             result = self.resolve_value(source, raw)
             if result.unresolved:
                 unknown = True
@@ -792,7 +830,9 @@ class _Graph:
                 continue
             possible = possible or len(result.values) > 1
             for item in result.values:
-                self._append_text_values(out, item)
+                if not self._append_text_values(out, item):
+                    unknown = True
+                    reason = reason or "malformed policy value"
         if unknown:
             self.note_unknown(
                 source,
@@ -802,13 +842,28 @@ class _Graph:
             )
         return out, unknown, possible, reason
 
-    def _append_text_values(self, out: list[str], item: Any) -> None:
+    def _lambda_scoped_resource(
+        self, source: NodeRecord, raw: Any, field_name: str
+    ) -> bool:
+        return (
+            field_name == "resource" and source.type == "aws_lambda_permission"
+            and self.in_stack_scope_ref(source, raw, "source_arn")
+        )
+
+    def _append_text_values(self, out: list[str], item: Any) -> bool:
+        if isinstance(item, values.AccountArn):
+            out.append(item.display())
+            return True
         if isinstance(item, list):
+            valid = True
             for nested in item:
-                self._append_text_values(out, nested)
-            return
+                if not self._append_text_values(out, nested):
+                    valid = False
+            return valid
         if isinstance(item, (str, int, float)) and not isinstance(item, bool):
             out.append(str(item))
+            return True
+        return False
 
     def _resolve_principals(
         self, source: NodeRecord, statement: iam.Statement
@@ -854,23 +909,36 @@ class _Graph:
         arns: list[Any] = []
         unknown = False
         for ptype in type_result.values:
+            ptype_valid = isinstance(ptype, (str, int, float)) and not isinstance(
+                ptype, bool
+            )
             for pid in id_result.values:
                 if str(ptype) == "AWS" and isinstance(pid, values.AccountArn):
                     arns.append(pid)
-                elif isinstance(pid, (values.AccountArn, values.AccountIdHole)):
+                elif isinstance(pid, values.AccountIdHole):
                     unknown = True
-                else:
-                    self._append_principals(out, ptype, pid)
+                elif not ptype_valid or not self._append_principals(
+                    out, ptype, pid
+                ):
+                    unknown = True
         return out, arns, unknown
 
     def _append_principals(
         self, out: list[tuple[str, str]], ptype: Any, pid: Any
-    ) -> None:
+    ) -> bool:
+        if isinstance(pid, values.AccountArn):
+            out.append((str(ptype), pid.display()))
+            return True
         if isinstance(pid, list):
+            valid = True
             for item in pid:
-                self._append_principals(out, ptype, item)
-        elif isinstance(pid, (str, int, float)) and not isinstance(pid, bool):
+                if not self._append_principals(out, ptype, item):
+                    valid = False
+            return valid
+        if isinstance(pid, (str, int, float)) and not isinstance(pid, bool):
             out.append((str(ptype), str(pid)))
+            return True
+        return False
 
     def _resolve_effect(
         self, source: NodeRecord, statement: iam.Statement
@@ -892,11 +960,40 @@ class _Graph:
         )
         return statement.effect, True, not result.unresolved, reason
 
+    def in_stack_scope_ref(self, node: NodeRecord, raw: Any, attr: str) -> bool:
+        expr = _single_reference_text(raw)
+        if attr == "source_account":
+            return CALLER_IDENTITY_REF_RE.match(expr) is not None
+        if attr != "source_arn" or not RESOURCE_ARN_REF_RE.match(expr):
+            return False
+        address = expr[: -len(".arn")].split("[", 1)[0]
+        target = self.by_id.get(values.join_id(node.module_path, address))
+        return bool(target and target.kind == "resource" and target.type.startswith("aws_"))
+
+    def _mark_source_scopes(
+        self, source: NodeRecord, node: Any, variable: str = ""
+    ) -> Any:
+        if isinstance(node, dict):
+            return {
+                key: self._mark_source_scopes(
+                    source,
+                    item,
+                    str(key).lower() if str(key).lower() in SOURCE_SCOPE_ATTRS else variable,
+                )
+                for key, item in node.items()
+            }
+        if isinstance(node, list):
+            return [self._mark_source_scopes(source, item, variable) for item in node]
+        attr = SOURCE_SCOPE_ATTRS.get(variable)
+        if attr is not None and self.in_stack_scope_ref(source, node, attr):
+            return IN_STACK_SCOPE_MARK
+        return node
+
     def _resolve_conditions(
         self, source: NodeRecord, conditions: dict[str, Any], line: int
     ) -> tuple[dict[str, Any], bool, bool, str]:
         tree, unknown, possible, reason = self._resolve_condition_tree(
-            source, conditions
+            source, self._mark_source_scopes(source, conditions)
         )
         if unknown:
             self.note_unknown(
@@ -968,43 +1065,49 @@ class _Graph:
                 found.append(candidate)
         return found
 
-    def direct_roles(self, source: NodeRecord) -> list[NodeRecord]:
-        if source.type not in ROLE_POLICY_TYPES | ROLE_ATTACHMENT_TYPES:
+    def direct_principals(self, source: NodeRecord) -> list[NodeRecord]:
+        spec = POLICY_PRINCIPAL_TYPES.get(source.type)
+        if spec is None:
+            spec = ATTACHMENT_PRINCIPAL_TYPES.get(source.type)
+        if spec is None:
             return []
-        targets = self.resolved_targets(source, ("role", "roles"))
-        roles = [t for t in targets if t.type == "aws_iam_role"]
-        if roles:
-            return roles
+        ptype, attrs = spec
+        targets = self.resolved_targets(source, attrs)
+        matched = [t for t in targets if t.type == ptype]
+        if matched:
+            return matched
         return [
-            role
-            for role in self.resources("aws_iam_role")
-            if role.module_path == source.module_path
-            and self._literal_identifies(source, ("role", "roles"), role)
+            principal
+            for principal in self.resources(ptype)
+            if principal.module_path == source.module_path
+            and self._literal_identifies(source, attrs, principal)
         ]
 
-    def attached_policy_roles(self, source: NodeRecord) -> list[NodeRecord]:
+    def attached_policy_principals(
+        self, source: NodeRecord
+    ) -> list[NodeRecord]:
         if source.type != "aws_iam_policy":
             return []
-        roles: list[NodeRecord] = []
+        principals: list[NodeRecord] = []
         for attachment in self.nodes:
             if attachment.kind != "resource":
                 continue
-            if attachment.type not in ROLE_ATTACHMENT_TYPES:
+            spec = ATTACHMENT_PRINCIPAL_TYPES.get(attachment.type)
+            if spec is None:
                 continue
             if not self._attachment_targets_policy(attachment, source):
                 continue
-            targets = self.resolved_targets(attachment, ("role", "roles"))
-            matched = [t for t in targets if t.type == "aws_iam_role"]
+            ptype, attrs = spec
+            targets = self.resolved_targets(attachment, attrs)
+            matched = [t for t in targets if t.type == ptype]
             if not matched:
                 matched = [
-                    role
-                    for role in self.resources("aws_iam_role")
-                    if self._literal_identifies(
-                        attachment, ("role", "roles"), role
-                    )
+                    principal
+                    for principal in self.resources(ptype)
+                    if self._literal_identifies(attachment, attrs, principal)
                 ]
-            roles.extend(matched)
-        return roles
+            principals.extend(matched)
+        return _unique_nodes(principals)
 
     def _attachment_targets_policy(
         self, attachment: NodeRecord, policy: NodeRecord
@@ -1046,9 +1149,14 @@ class _Graph:
                 return True
         return False
 
-    def roles_for_policy_node(self, source: NodeRecord) -> list[NodeRecord]:
-        roles = self.direct_roles(source) + self.attached_policy_roles(source)
-        return _unique_nodes(roles)
+    def principals_for_policy_node(
+        self, source: NodeRecord
+    ) -> list[NodeRecord]:
+        principals = (
+            self.direct_principals(source)
+            + self.attached_policy_principals(source)
+        )
+        return _unique_nodes(principals)
 
     def role_policy_nodes(self, role: NodeRecord) -> list[NodeRecord]:
         out: list[NodeRecord] = []
@@ -1238,6 +1346,7 @@ SG_BLOCK_ATTRS = (
     ("network_interface", ("security_groups", "vpc_security_group_ids")),
     ("network_interfaces", ("security_groups", "vpc_security_group_ids")),
     ("vpc_config", ("security_group_ids", "security_groups")),
+    ("network_configuration", ("security_groups", "vpc_security_group_ids")),
 )
 LAUNCH_TEMPLATE_SINKS = frozenset(
     {"aws_autoscaling_group", "aws_eks_node_group"}
@@ -1254,6 +1363,77 @@ def _sink_security_groups(graph: _Graph, sink: NodeRecord) -> list[NodeRecord]:
     return _collect_sink_security_groups(graph, sink, {})
 
 
+def _listener_references_target_group(
+    graph: _Graph, listener: NodeRecord, target_group: NodeRecord
+) -> bool:
+    blocks = _as_dicts(listener.attrs.get("default_action")) + _as_dicts(
+        listener.attrs.get("action")
+    ) + _as_dicts(listener.attrs.get("actions"))
+    return any(
+        target.id == target_group.id
+        for block in blocks
+        for target in graph.resolved_refs(listener, block.get("target_group_arn"))
+    )
+
+
+def _target_group_balancers(graph: _Graph, target_group: NodeRecord) -> list[NodeRecord]:
+    out: list[NodeRecord] = []
+    for lb in graph.resolved_targets(target_group, ("load_balancer_arn", "load_balancer_arns")):
+        if lb.type == "aws_lb":
+            _append_unique(out, [lb])
+    for node in graph.nodes:
+        if node.kind != "resource" or node.type not in ("aws_lb_listener", "aws_lb_listener_rule"):
+            continue
+        if not _listener_references_target_group(graph, node, target_group):
+            continue
+        for lb in graph.resolved_targets(node, ("load_balancer_arn",)):
+            if lb.type == "aws_lb":
+                _append_unique(out, [lb])
+    return out
+
+
+def _ecs_load_balancer_security_groups(
+    graph: _Graph, sink: NodeRecord, memo: dict[str, list[NodeRecord]]
+) -> list[NodeRecord]:
+    target_groups: list[NodeRecord] = []
+    for block in _as_dicts(sink.attrs.get("load_balancer")):
+        for target in graph.resolved_refs(sink, block.get("target_group_arn")):
+            if target.type == "aws_lb_target_group":
+                _append_unique(target_groups, [target])
+    out: list[NodeRecord] = []
+    for target_group in target_groups:
+        for lb in _target_group_balancers(graph, target_group):
+            _append_unique(out, _collect_sink_security_groups(graph, lb, memo))
+    return out
+
+
+def _launch_template_security_groups(
+    graph: _Graph, sink: NodeRecord, memo: dict[str, list[NodeRecord]]
+) -> list[NodeRecord]:
+    out: list[NodeRecord] = []
+    for block in _as_dicts(sink.attrs.get("launch_template")):
+        for attr in ("id", "name"):
+            for target in graph.resolved_refs(sink, block.get(attr)):
+                if target.type == "aws_launch_template":
+                    _append_unique(
+                        out, _collect_sink_security_groups(graph, target, memo)
+                    )
+    return out
+
+
+def _block_security_groups(
+    graph: _Graph, sink: NodeRecord
+) -> list[NodeRecord]:
+    out: list[NodeRecord] = []
+    for block_name, attrs in SG_BLOCK_ATTRS:
+        for block in _as_dicts(sink.attrs.get(block_name)):
+            for attr in attrs:
+                _append_unique(
+                    out, graph.resolved_refs(sink, block.get(attr))
+                )
+    return out
+
+
 def _collect_sink_security_groups(
     graph: _Graph, sink: NodeRecord, memo: dict[str, list[NodeRecord]]
 ) -> list[NodeRecord]:
@@ -1268,21 +1448,15 @@ def _collect_sink_security_groups(
             "security_group_ids",
         ),
     )
-    for block_name, attrs in SG_BLOCK_ATTRS:
-        for block in _as_dicts(sink.attrs.get(block_name)):
-            for attr in attrs:
-                _append_unique(
-                    attached, graph.resolved_refs(sink, block.get(attr))
-                )
+    _append_unique(attached, _block_security_groups(graph, sink))
     if sink.type in LAUNCH_TEMPLATE_SINKS:
-        for block in _as_dicts(sink.attrs.get("launch_template")):
-            for attr in ("id", "name"):
-                for target in graph.resolved_refs(sink, block.get(attr)):
-                    if target.type == "aws_launch_template":
-                        _append_unique(
-                            attached,
-                            _collect_sink_security_groups(graph, target, memo),
-                        )
+        _append_unique(
+            attached, _launch_template_security_groups(graph, sink, memo)
+        )
+    if sink.type == "aws_ecs_service":
+        _append_unique(
+            attached, _ecs_load_balancer_security_groups(graph, sink, memo)
+        )
     result = [sg for sg in attached if sg.type in SG_TYPES]
     memo[sink.id] = result
     return result
@@ -1543,16 +1717,119 @@ def _rule_targets(graph: _Graph, statement: iam.Statement) -> list[NodeRecord]:
     return graph.resolved_targets(source, POLICY_TARGET_ATTRS)
 
 
+def _has_service_principal(statement: iam.Statement) -> bool:
+    return any(str(ptype).strip().lower() == "service" for ptype, _ in statement.principals)
+
+
+def _concrete_account_value(value: str) -> bool:
+    return bool(ACCOUNT_ID_RE.match(value.strip()))
+
+
+def _concrete_arn_account_value(value: str) -> bool:
+    return ACCOUNT_SEGMENT_RE.match(value.strip()) is not None
+
+
+def _base_condition_operator(operator: str) -> str:
+    op = operator.strip().lower()
+    if op.startswith(("foranyvalue:", "forallvalues:")):
+        op = op.split(":", 1)[1]
+    return op[:-len("ifexists")] if op.endswith("ifexists") else op
+
+
+def _concrete_source_scope(statement: iam.Statement) -> bool:
+    if statement.conditions_unknown:
+        return False
+    checkers = {
+        "aws:sourceaccount": _concrete_account_value,
+        "aws:sourcearn": _concrete_arn_account_value,
+    }
+    for variable, operator, values in iam.normalized_conditions(statement):
+        if variable not in checkers:
+            continue
+        if _base_condition_operator(operator) not in ("stringequals", "stringlike", "arnequals", "arnlike"):
+            continue
+        if iam.non_wildcard_values(values) and all(
+            value == IN_STACK_SCOPE_MARK or checkers[variable](value)
+            for value in values
+        ):
+            return True
+    return False
+
+
+def _service_principal_exposed(statement: iam.Statement) -> bool:
+    if not _has_service_principal(statement):
+        return False
+    if _concrete_source_scope(statement):
+        return False
+    if statement.conditions_unknown:
+        return True
+    for variable, _operator, _values in iam.restricting_conditions(statement):
+        if variable not in ("aws:sourcearn", "aws:sourceaccount"):
+            return False
+    return True
+
+
 def _exp002_match(statement: iam.Statement) -> bool:
     if not _statement_may_allow(statement):
         return False
+    if _service_principal_exposed(statement):
+        return True
     if iam.restricting_conditions(statement):
         return False
     confirmed_public, possible_public = _principal_public_state(statement)
     return bool(confirmed_public or possible_public)
 
 
+def _lambda_scoped(graph: _Graph, node: NodeRecord) -> tuple[bool, bool]:
+    uncertain = False
+    for attr, checker in (
+        ("source_account", _concrete_account_value),
+        ("source_arn", _concrete_arn_account_value),
+    ):
+        if attr not in node.attrs:
+            continue
+        if graph.in_stack_scope_ref(node, node.attrs[attr], attr):
+            return True, False
+        result = graph.resolve_value(node, node.attrs[attr])
+        if result.unresolved:
+            uncertain = True
+            continue
+        strings = [str(item) for item in result.values]
+        if strings and all(checker(item) for item in strings):
+            return True, False
+    return False, uncertain
+
+
+def _lambda_permission_state(
+    graph: _Graph, node: NodeRecord, statement: iam.Statement
+) -> tuple[bool, bool]:
+    if not _statement_may_allow(statement):
+        return False, False
+    confirmed_public, possible_public = _principal_public_state(statement)
+    if confirmed_public:
+        return True, possible_public
+    if not _has_service_principal(statement):
+        return False, bool(possible_public or statement.principals_unknown)
+    scoped, uncertain = _lambda_scoped(graph, node)
+    if scoped:
+        return False, False
+    return True, bool(uncertain or statement.principals_unknown)
+
+
+def _rule_exp002_lambda(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in graph.resources("aws_lambda_permission"):
+        for statement in graph.statements(node.id):
+            public, possible_public = _lambda_permission_state(graph, node, statement)
+            if not public:
+                continue
+            why = _statement_why(statement, "Lambda permission allows public invocation")
+            path = [Hop(node.id, statement.file, statement.line, why)]
+            possible = bool(statement.possible or statement.effect_unknown or possible_public)
+            out.append(_finding(meta, node.id, path, possible=possible))
+
+
 def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    _rule_exp002_lambda(graph, meta, out)
     for node in graph.nodes:
         if node.type not in SENSITIVE_POLICY_TYPES:
             continue
@@ -1560,16 +1837,22 @@ def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             if not _exp002_match(statement):
                 continue
             _, possible_public = _principal_public_state(statement)
+            service = _service_principal_exposed(statement)
             targets = _rule_targets(graph, statement)
+            why = (
+                "Allow to Service principal without concrete "
+                "aws:SourceArn/aws:SourceAccount scoping"
+                if service and not _principal_allows_public(
+                    statement.principals
+                )
+                else "Allow with public Principal and no Condition"
+            )
             path = [
                 Hop(
                     node.id,
                     statement.file,
                     statement.line,
-                    _statement_why(
-                        statement,
-                        "Allow with public Principal and no Condition",
-                    ),
+                    _statement_why(statement, why),
                 )
             ]
             path.extend(
@@ -1578,7 +1861,9 @@ def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             )
             anchor = targets[0].id if targets else node.id
             possible = bool(
-                statement.possible or statement.effect_unknown or possible_public
+                statement.possible
+                or statement.effect_unknown
+                or possible_public
             )
             out.append(_finding(meta, anchor, path, possible=possible))
 
@@ -1680,9 +1965,44 @@ def _role_permission_hops(graph: _Graph, role: NodeRecord) -> list[Hop]:
     return hops
 
 
+def _deny_assume_action_matches(statement: iam.Statement) -> bool:
+    if statement.actions_unknown:
+        return True
+    return any(
+        _action_pattern_matches(action, "sts:assumerole")
+        for action in statement.actions
+    )
+
+
+def _deny_externalid_condition(statement: iam.Statement) -> bool:
+    if statement.conditions_unknown:
+        return False
+    for variable, operator, values in iam.normalized_conditions(statement):
+        if variable != "sts:externalid":
+            continue
+        if _base_condition_operator(operator) != "stringnotequals":
+            continue
+        if iam.non_wildcard_values(values):
+            return True
+    return False
+
+
+def _trust_deny_externalid(statement: iam.Statement) -> bool:
+    if statement.effect_unknown or statement.effect != "Deny":
+        return False
+    return (
+        _principal_allows_public(statement.principals)
+        and _deny_assume_action_matches(statement)
+        and _deny_externalid_condition(statement)
+    )
+
+
 def _rule_exp003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for role in graph.resources("aws_iam_role"):
-        for statement in graph.statements(role.id):
+        statements = graph.statements(role.id)
+        if any(_trust_deny_externalid(stmt) for stmt in statements):
+            continue
+        for statement in statements:
             allows, allows_possible = _trust_allows_assume(statement)
             if not allows:
                 continue
@@ -1888,8 +2208,16 @@ def _literal_strings(values_in: list[Any]) -> list[str]:
     return out
 
 
-def _exp004_anchor(node: NodeRecord, role: NodeRecord) -> str:
-    return node.id if node.type == "aws_iam_policy" else role.id
+def _exp004_anchor(node: NodeRecord, principal: NodeRecord) -> str:
+    return node.id if node.type == "aws_iam_policy" else principal.id
+
+
+def _principal_hop(principal: NodeRecord) -> Hop:
+    if principal.type == "aws_iam_role":
+        why = f"policy attached to role {principal.name}"
+    else:
+        why = f"policy attached to {principal.type} {principal.name}"
+    return _hop(principal, why)
 
 
 def _rule_exp004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -1899,6 +2227,8 @@ def _rule_exp004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         if node.type not in (
             ROLE_POLICY_TYPES
             | ROLE_ATTACHMENT_TYPES
+            | USER_GROUP_POLICY_TYPES
+            | USER_GROUP_ATTACHMENT_TYPES
             | {"aws_iam_policy", "aws_iam_role"}
         ):
             continue
@@ -1908,25 +2238,26 @@ def _rule_exp004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
 def _emit_exp004_node(
     graph: _Graph, meta: RuleMeta, out: list[Finding], node: NodeRecord
 ) -> None:
-    roles = graph.roles_for_policy_node(node)
+    principals = graph.principals_for_policy_node(node)
     for statement in graph.statements(node.id):
         if not _exp004_statement_matches(statement):
             continue
         first = _exp004_path_statement(statement, node.id)
         possible = bool(statement.possible or statement.effect_unknown)
-        if not roles:
+        if not principals:
             out.append(_finding(meta, node.id, [first], possible=possible))
             continue
-        for role in roles:
-            path = [first, _hop(role, f"policy attached to role {role.name}")]
-            path.extend(
-                _hop(compute, f"{compute.type} carries role {role.id}")
-                for compute in graph.compute_for_role(role)
-            )
+        for principal in principals:
+            path = [first, _principal_hop(principal)]
+            if principal.type == "aws_iam_role":
+                path.extend(
+                    _hop(compute, f"{compute.type} carries role {principal.id}")
+                    for compute in graph.compute_for_role(principal)
+                )
             out.append(
                 _finding(
                     meta,
-                    _exp004_anchor(node, role),
+                    _exp004_anchor(node, principal),
                     path,
                     possible=possible,
                 )
