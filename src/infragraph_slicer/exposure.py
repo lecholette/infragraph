@@ -411,6 +411,10 @@ class _Graph:
         ]
         self.by_id: dict[str, NodeRecord] = {node.id: node for node in self.nodes}
         self.unknowns: list[dict[str, Any]] = []
+        self._unknown_keys: set[tuple[Any, ...]] = set()
+        self._targets_memo: dict[tuple[int, tuple[str, ...]], tuple[NodeRecord, list[NodeRecord]]] = {}
+        self._literal_memo: dict[tuple[int, tuple[str, ...]], tuple[NodeRecord, list[str]]] = {}
+        self._attachments_by_policy: dict[str, list[NodeRecord]] | None = None
         self.policy_diagnostics: list[DiagnosticRecord] = []
         self.root = store.get_meta(conn, "root")
         self.ctx = iam.make_context(set(self.by_id), self.policy_diagnostics)
@@ -635,7 +639,9 @@ class _Graph:
             "line": line if line is not None else node.start_line,
             "why": why,
         }
-        if entry not in self.unknowns:
+        key = (entry["node"], entry["file"], entry["line"], entry["why"])
+        if key not in self._unknown_keys:
+            self._unknown_keys.add(key)
             self.unknowns.append(entry)
 
     def check_unresolved(self, node: NodeRecord, value: Any, attr: str) -> None:
@@ -692,6 +698,17 @@ class _Graph:
         return out
 
     def resolved_targets(
+        self, node: NodeRecord, attrs: tuple[str, ...]
+    ) -> list[NodeRecord]:
+        """Memoized per node object: the graph is read-only once rules run, and the notes it records
+        are deduplicated, so repeating the resolution could only repeat work."""
+        key = (id(node), attrs)
+        hit = self._targets_memo.get(key)
+        if hit is None:
+            hit = self._targets_memo[key] = (node, self._resolved_targets(node, attrs))
+        return list(hit[1])
+
+    def _resolved_targets(
         self, node: NodeRecord, attrs: tuple[str, ...]
     ) -> list[NodeRecord]:
         targets: list[NodeRecord] = []
@@ -1065,13 +1082,7 @@ class _Graph:
         if source.type != "aws_iam_policy":
             return []
         principals: list[NodeRecord] = []
-        for attachment in self.nodes:
-            if attachment.kind != "resource":
-                continue
-            if not self._attachment_specs(attachment):
-                continue
-            if not self._attachment_targets_policy(attachment, source):
-                continue
+        for attachment in self._policy_attachments().get(source.id, ()):
             principals.extend(
                 self._principal_specs(
                     attachment, self._attachment_specs(attachment)
@@ -1079,15 +1090,56 @@ class _Graph:
             )
         return _unique_nodes(principals)
 
-    def _attachment_targets_policy(
-        self, attachment: NodeRecord, policy: NodeRecord
-    ) -> bool:
-        policies = self.resolved_targets(attachment, ("policy_arn",))
-        if policy.id in {p.id for p in policies}:
-            return True
-        return self._literal_identifies(
-            attachment, ("policy_arn",), policy
-        )
+    def _policy_attachments(self) -> dict[str, list[NodeRecord]]:
+        """Policy id -> the attachments that name it, in node order.
+
+        One pass over the attachments: each one is resolved once and matched against every policy by
+        reference or by a literal name/ARN, instead of testing every attachment against every policy."""
+        if self._attachments_by_policy is not None:
+            return self._attachments_by_policy
+        by_known: dict[str, set[str]] = {}
+        by_name: dict[str, set[str]] = {}
+        for policy in self.nodes:
+            if policy.kind != "resource" or policy.type != "aws_iam_policy":
+                continue
+            for known in self._policy_known(policy):
+                by_known.setdefault(known, set()).add(policy.id)
+            by_name.setdefault(policy.name, set()).add(policy.id)
+        index: dict[str, list[NodeRecord]] = {}
+        for attachment in self.nodes:
+            if attachment.kind != "resource" or not self._attachment_specs(attachment):
+                continue
+            hits = {t.id for t in self.resolved_targets(attachment, ("policy_arn",))}
+            for candidate in self._literal_candidates(attachment, ("policy_arn",)):
+                hits |= by_known.get(candidate, set())
+                for pos, ch in enumerate(candidate):
+                    if ch == "/":
+                        hits |= by_name.get(candidate[pos + 1 :], set())
+            for policy_id in sorted(hits):
+                index.setdefault(policy_id, []).append(attachment)
+        self._attachments_by_policy = index
+        return index
+
+    @staticmethod
+    def _policy_known(target: NodeRecord) -> set[str]:
+        known = {target.id, target.name}
+        for attr in ("name", "name_prefix", "arn", "id"):
+            value = target.attrs.get(attr)
+            if isinstance(value, str) and "${" not in value:
+                known.add(value)
+        return known
+
+    def _literal_candidates(self, node: NodeRecord, attrs: tuple[str, ...]) -> list[str]:
+        key = (id(node), attrs)
+        hit = self._literal_memo.get(key)
+        if hit is None:
+            hit = self._literal_memo[key] = (
+                node,
+                _literal_strings(
+                    [self.resolve_value(node, node.attrs[attr]) for attr in attrs if attr in node.attrs]
+                ),
+            )
+        return hit[1]
 
     def _literal_identifies(
         self,
@@ -1095,20 +1147,10 @@ class _Graph:
         attrs: tuple[str, ...],
         target: NodeRecord,
     ) -> bool:
-        candidates = _literal_strings(
-            [
-                self.resolve_value(node, node.attrs[attr])
-                for attr in attrs
-                if attr in node.attrs
-            ]
-        )
+        candidates = self._literal_candidates(node, attrs)
         if not candidates:
             return False
-        known = {target.id, target.name}
-        for attr in ("name", "name_prefix", "arn", "id"):
-            value = target.attrs.get(attr)
-            if isinstance(value, str) and "${" not in value:
-                known.add(value)
+        known = self._policy_known(target)
         for candidate in candidates:
             if candidate in known:
                 return True

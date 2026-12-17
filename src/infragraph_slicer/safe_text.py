@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import unicodedata
@@ -27,6 +28,7 @@ _INVISIBLE_RANGES: tuple[tuple[int, int], ...] = (
 )
 
 
+@functools.lru_cache(maxsize=65536)
 def _is_invisible(code: int) -> bool:
     if any(low <= code <= high for low, high in _INVISIBLE_RANGES):
         return True
@@ -34,6 +36,8 @@ def _is_invisible(code: int) -> bool:
 
 
 def strip_invisible(value: str) -> str:
+    if value.isascii():
+        return value  # no ASCII character is in an invisible range or category
     return "".join(ch for ch in value if not _is_invisible(ord(ch)))
 
 
