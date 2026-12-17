@@ -558,6 +558,8 @@ class ValueResolver:
             return self._eval_coalesce(lower, raw_args, node, env, depth)
         if lower == "lookup":
             return self._eval_lookup(raw_args, node, env, depth)
+        if lower == "try":
+            return self._eval_try(raw_args, node, env, depth)
         args = [self._eval_expr(node, arg, env, depth + 1) for arg in raw_args]
         return _call_with_resolutions(lower, args)
 
@@ -572,6 +574,14 @@ class ValueResolver:
             if usable:
                 return failed("unknown value")
         return failed("unknown value")
+
+    def _eval_try(self, raw_args: list[str], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
+        # try(a, ...) is a when a evaluates; an unresolved a may have errored, so the
+        # fallback arguments cannot be assumed: stay UNRESOLVED rather than guess.
+        if not raw_args:
+            return failed("unknown value")
+        first = self._eval_expr(node, raw_args[0], env, depth + 1)
+        return first if not first.unresolved else failed("unknown value")
 
     def _eval_lookup(self, raw_args: list[str], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
         if len(raw_args) not in (2, 3):

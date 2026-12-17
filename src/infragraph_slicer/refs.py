@@ -38,13 +38,19 @@ REF_RE = re.compile(
 )
 
 MODULE_OUTPUT_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)")
-DYNAMIC_RE = re.compile(r"\b(?:each|count)\.")
+EACH_RE = re.compile(r"\beach\.")
+COUNT_RE = re.compile(r"\bcount\.")
+FOR_VARS_RE = re.compile(
+    r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*,\s*([A-Za-z_][A-Za-z0-9_]*))?\s+in\b"
+)
 
 
 @dataclass(frozen=True)
 class ExtractedRefs:
     refs: list[str]
     dynamic: bool
+    uses_each: bool = False
+    uses_count: bool = False
 
 
 def _strip_quotes(value: str) -> str:
@@ -119,45 +125,96 @@ def _classify_match(match: re.Match[str], expr: str) -> str | None:
     )
 
 
-def _extract_expr_text(expr: str, found: set[str], dynamic_flag: list[bool]) -> None:
-    if DYNAMIC_RE.search(expr):
-        dynamic_flag[0] = True
+def _strip_literals(expr: str) -> str:
+    """Drop string-literal text but keep the expressions interpolated inside it."""
+    out: list[str] = []
+    i, n = 0, len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch != '"':
+            out.append(ch)
+            i += 1
+            continue
+        out.append('""')
+        i += 1
+        while i < n and expr[i] != '"':
+            if expr[i] == "\\":
+                i += 2
+            elif expr.startswith("${", i) or expr.startswith("%{", i):
+                end = _find_template_end(expr, i)
+                out.append(" " + _strip_literals(expr[i + 2 : end]) + " ")
+                i = end + 1
+            else:
+                i += 1
+        i += 1
+    return "".join(out)
+
+
+def _extract_expr_text(expr: str, found: set[str], flags: list[bool]) -> None:
+    expr = _strip_literals(expr)
+    if EACH_RE.search(expr):
+        flags[0] = True
+    if COUNT_RE.search(expr):
+        flags[1] = True
     for match in REF_RE.finditer(expr):
         ref = _classify_match(match, expr)
         if ref is not None:
             found.add(ref)
 
 
-def _extract_text(text: str, found: set[str], dynamic_flag: list[bool]) -> None:
+def _extract_text(text: str, found: set[str], flags: list[bool]) -> None:
     i = 0
     n = len(text)
     while i < n:
         if text.startswith("${", i) or text.startswith("%{", i):
             end = _find_template_end(text, i)
-            _extract_expr_text(text[i + 2 : end], found, dynamic_flag)
+            _extract_expr_text(text[i + 2 : end], found, flags)
             i = end + 1
         else:
             i += 1
 
 
-def _walk_value(value: Any, found: set[str], dynamic_flag: list[bool]) -> None:
+def _walk_value(value: Any, found: set[str], flags: list[bool]) -> None:
     if isinstance(value, str):
-        _extract_text(_strip_quotes(value), found, dynamic_flag)
+        _extract_text(_strip_quotes(value), found, flags)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _walk_value(item, found, dynamic_flag)
+            _walk_value(item, found, flags)
     elif isinstance(value, dict):
         for key, val in value.items():
             if isinstance(key, str):
-                _extract_text(_strip_quotes(key), found, dynamic_flag)
-            _walk_value(val, found, dynamic_flag)
+                _extract_text(_strip_quotes(key), found, flags)
+            _walk_value(val, found, flags)
+
+
+def _bound_names(value: Any, names: set[str]) -> None:
+    """Names bound inside the value: for-expression variables and dynamic iterators."""
+    if isinstance(value, str):
+        for match in FOR_VARS_RE.finditer(_strip_literals(value)):
+            names.update(g for g in match.groups() if g)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _bound_names(item, names)
+    elif isinstance(value, dict):
+        for key, val in value.items():
+            if key == "dynamic" and isinstance(val, list):
+                for block in val:
+                    for label, body in (block.items() if isinstance(block, dict) else ()):
+                        names.add(_strip_quotes(str(label)))
+                        iterator = body.get("iterator") if isinstance(body, dict) else None
+                        if isinstance(iterator, str):
+                            names.add(_strip_quotes(iterator).strip().removeprefix("${").removesuffix("}"))
+            _bound_names(val, names)
 
 
 def extract_refs_with_meta(expr: Any) -> ExtractedRefs:
     found: set[str] = set()
-    dynamic_flag = [False]
-    _walk_value(expr, found, dynamic_flag)
-    return ExtractedRefs(refs=sorted(found), dynamic=dynamic_flag[0])
+    flags = [False, False]
+    _walk_value(expr, found, flags)
+    bound: set[str] = set()
+    _bound_names(expr, bound)
+    refs = sorted(r for r in found if r.split(".", 1)[0] not in bound)
+    return ExtractedRefs(refs, flags[0] or flags[1], flags[0], flags[1])
 
 
 def extract_refs(expr: Any) -> list[str]:

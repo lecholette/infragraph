@@ -405,3 +405,10 @@ def test_possible_finding_renderers_and_gate(tmp_path: Path) -> None:
     properties = sarif["runs"][0]["results"][0]["properties"]
     assert properties["confidence"] == "possible"
     assert exposure.has_finding_at_or_above(result, "high")
+
+
+def test_try_resolved_first_arg_wins_unresolved_first_arg_never_falls_back() -> None:
+    ok = _resolve('${try("10.0.0.0/8", "0.0.0.0/0")}')
+    assert not ok.unresolved and set(ok.values) == {"10.0.0.0/8"}
+    unknown = _resolve('${try(var.nope.cidr, "0.0.0.0/0")}')
+    assert unknown.unresolved

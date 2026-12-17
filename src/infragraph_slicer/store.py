@@ -235,6 +235,13 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
     stored = get_files(conn)
     changed: set[str] = set()
     seen: set[str] = set()
+    from infragraph_slicer import tf_extractor  # lazy: tf_extractor imports store
+
+    recorded = get_meta(conn, "modules_json")
+    if recorded is not None and recorded != tf_extractor._registry_fingerprint(
+        tf_extractor.load_registry_modules(Path(root_path).resolve())
+    ):
+        changed.add(".terraform/modules/modules.json")
     tracked_dirs = {Path(rel).parent.as_posix() for rel in stored} | {"."}
     for dirpath, dirnames, filenames in __import__("os").walk(root_path):
         dirnames[:] = [
@@ -257,8 +264,8 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
     for rel, digest in stored.items():
         if rel in seen:
             continue
-        outside = root_path / rel  # module files above root are not walked; hash them directly
-        if not (rel.startswith("../") and outside.is_file() and sha256_file(outside) == digest):
+        outside = root_path / rel  # module files above root or under .terraform are not walked; hash them directly
+        if not (outside.is_file() and sha256_file(outside) == digest):
             changed.add(rel)
     return sorted(changed)
 
