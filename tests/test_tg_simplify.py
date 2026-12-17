@@ -165,7 +165,7 @@ def test_no_mock_outputs_remote_state_config_urls_or_env_values_are_stored(tmp_p
     db = tmp_path / "g.db"
     sync_root(root, db, module_sources=[f"https://github.com/acme/mods={co}"], tg_env=["MY_TOKEN=ENVCANARY123"])
     blob = _blob(db)
-    for canary in ("ghp_SECRETTOKEN", "KEYMAT", "MOCKVALUE", "BUCKETNAME", "REMOTEKEY"):
+    for canary in ("ghp_SECRETTOKEN", "KEYMAT", "MOCKVALUE", "REMOTEKEY"):
         assert canary not in blob, canary
     con = sqlite3.connect(db)
     opts = json.loads(con.execute("select value from meta where key = 'tg_options'").fetchone()[0])
@@ -175,8 +175,10 @@ def test_no_mock_outputs_remote_state_config_urls_or_env_values_are_stored(tmp_p
         meta = show(conn, "module.stack_live__a")["stack"]
     finally:
         conn.close()
-    assert meta["remote_state"] == {"backend": "s3"}
-    assert meta["source"] == "github.com/acme/mods//inst?ref=v1"
+    assert meta["remote_state"]["backend"] == "s3"
+    assert meta["remote_state"]["config"] == {"bucket": "BUCKETNAME"}  # allowlisted keys only; access_key is dropped
+    assert meta["source"] == "git::https://<redacted>@github.com/acme/mods.git//inst?ref=v1&sshkey=<redacted>"
+    assert meta["source_normalized"] == "github.com/acme/mods//inst?ref=v1"
     assert all("mock_outputs" not in d for d in meta["dependencies"])
 
 

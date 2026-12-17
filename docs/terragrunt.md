@@ -25,7 +25,17 @@ terragrunt or terraform, never fetches a module and never calls a cloud API.
   `mock_outputs` are never evaluated, used or stored.
 - `generate` blocks are not evaluated (`TG_GENERATE` at the block). The module files a block could
   write stay parsed, but findings from them are `possible` (an UNRESOLVED path: every module file).
-  `remote_state` records the backend type only.
+  Only provider metadata is read from a block's `contents` (parsed read-only as HCL, never as module
+  code): provider name, alias, region, allowed/forbidden account ids, `assume_role.role_arn` and the keys
+  of `default_tags`; anything else is ignored and an unresolvable value is `UNRESOLVED`.
+  `remote_state` records the backend and the allowlisted keys bucket, key, region, dynamodb_table,
+  encrypt and workspace_key_prefix (resolved, `UNRESOLVED`, or `<redacted>` when the expression touches
+  `sensitive()` or a secret-looking name).
+- Provenance: `show` on a stack (and the `inputs_provenance` / `source_provenance` JSON fields on its
+  query row) says, per input and for `terraform.source`, which file and line wrote each contributing
+  literal, following includes (merge order: the winning definition), locals, `include.x.locals.y`,
+  `read_terragrunt_config(...).locals.y` and string interpolation. Resources show "value from stack
+  input X set at file:line" for attributes fed by a stack input. Locations only, never values.
 - `extra_arguments` var-files (`-var-file`, `required_var_files`, `optional_var_files`), `-var` and
   `env_vars` with `TF_VAR_` are not emulated: each is a `TG_UNSUPPORTED_OVERRIDE` and every variable
   it could set is UNRESOLVED, even when the module has a default. `read_tfvars_file` is not evaluated.
@@ -35,8 +45,9 @@ terragrunt or terraform, never fetches a module and never calls a cloud API.
   rest is UNRESOLVED.
 - A root `terragrunt.hcl` with no `terraform` source (and no `.tf` files beside it) that another stack
   includes is shared configuration, not a stack.
-- Nothing sensitive is stored: no remote_state config, no mock outputs, only host/path + subdir + ref
-  of a source (no userinfo or query), and `--tg-env` names (stacks are re-evaluated on every sync
+- Nothing sensitive is stored: no mock outputs, only allowlisted remote_state keys, the scrubbed original
+  form of a source (`git::ssh://git@github.com/acme/m.git//x?ref=v1`; the `git@` login stays, other userinfo
+  and non-plain query values are redacted; the normalized host/path form is `source_normalized`), and `--tg-env` names (stacks are re-evaluated on every sync
   while `--tg-env` is given, since its values are not recorded).
 - Rows and `show` for nodes inside a stack carry `stack` (relative path) and `stack_address` (address
   inside the stack's root module). `query --stack GLOB` filters on the stack path.

@@ -27,6 +27,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from infragraph_slicer import values
 from infragraph_slicer.refs import extract_refs_with_meta
 from infragraph_slicer.store import NodeRecord
 
@@ -97,6 +98,29 @@ def redact_keeping_refs(value: Any) -> str:
     if info.uses_count:
         parts.append("${count.index}")
     return REDACTED + "".join(parts)
+
+
+def keep_references_only(text: str) -> str:
+    """A string that references a secret, without the literal text spliced around its interpolations.
+
+    `"${var.secret}-LITERAL"` keeps `${var.secret}`: once interpolated, the text beside a secret can be a
+    value derived from it, so only the `${...}` expressions survive (references and the literals inside an
+    expression, which findings read, stay). A string that is one whole expression is unchanged."""
+    if "${" not in text:
+        return text
+    out: list[str] = []
+    index = 0
+    while True:
+        start = text.find("${", index)
+        if start < 0:
+            break
+        if start > 0 and text[start - 1] == "$":  # `$${` is an escaped literal, not an interpolation
+            index = start + 2
+            continue
+        end = values._template_end(text, start)  # pyright: ignore[reportPrivateUsage]
+        out.append(text[start : end + 1])
+        index = end + 1
+    return "".join(out)
 
 
 def _strings(value: Any) -> list[str]:
@@ -357,8 +381,9 @@ class _Scrubber:
             return [self.scrub(item) for item in value]
         if isinstance(value, str) and has_sensitive_call(value):
             return redact_keeping_refs(value)  # sensitive(...) wraps a literal: never keep the text
-        # A string that only *references* a secret holds no secret text (the value lives in the scrubbed
-        # variable, local or output), so it stays: the resolver then sees UNRESOLVED instead of nothing.
+        if isinstance(value, str) and self._secret_expr(value):
+            return keep_references_only(value)
+        # A string that references no secret holds none; one that does keeps its references (below).
         return value
 
 

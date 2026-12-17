@@ -490,7 +490,8 @@ def test_substitute_mapping_records_the_requested_ref_and_the_mapping(tmp_path: 
         conn.close()
     assert meta["ref"] == "v1.0.0" and meta["substitute"] == "substitute checkout for ref v1.0.0"
     assert meta["mapping"]["kind"] == "substitute" and meta["mapping"]["requested_ref"] == "v1.0.0"
-    assert meta["source"] == "github.com/org/infra//modules/vpc?ref=v1.0.0"
+    assert meta["source"] == "git::ssh://git@github.com/org/infra.git//modules/vpc?ref=v1.0.0"  # scrubbed original form
+    assert meta["source_normalized"] == "github.com/org/infra//modules/vpc?ref=v1.0.0"
 
 
 def test_scp_style_source_maps_through_https_prefix(tmp_path: Path) -> None:
@@ -637,7 +638,9 @@ def test_generate_block_is_a_diagnostic_and_its_contents_are_never_evaluated(tmp
     db, _ = _sync(root, tmp_path)
     assert f"{sid('live/vpc')}.provider.aws" not in _ids(db)  # the generated provider is not simulated
     assert "TG_GENERATE" in _diags(db)
-    assert "eu-west-1" not in sqlite3.connect(db).execute("select group_concat(attrs_json) from nodes").fetchone()[0]
+    # contents are never evaluated as module code; only allowlisted provider metadata is read, and only into the stack node
+    rows = sqlite3.connect(db).execute("select id from nodes where attrs_json like '%eu-west-1%'").fetchall()
+    assert rows == [(sid("live/vpc"),)]
 
 
 def test_generate_keeps_the_modules_own_file_parsed_but_possible(tmp_path: Path) -> None:

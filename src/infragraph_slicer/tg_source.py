@@ -158,6 +158,35 @@ def display_source(parts: SourceParts) -> str:
     return out
 
 
+_PLAIN_QUERY = frozenset({"ref", "depth", "archive", "rev", "branch", "tag", "version"})
+
+
+def original_source(parts: SourceParts) -> str:
+    """The source as written, scrubbed: `git::ssh://git@github.com/acme/modules.git//lambda?ref=v1.4.0`.
+
+    Kept as written: forced getter, scheme, host, path, //subdir and the plain query parameters (`ref`, `depth`,
+    `archive`, `rev`, `branch`, `tag`, `version`). The `git@` login user is not a credential and stays;
+    any other userinfo (`user:pass@`, `token@`) is redacted, and so are the values of every other query
+    parameter (a token can sit under any name) and a ref that is not a plain name."""
+    out = scrub_source(parts.raw.strip())
+    if parts.kind == "local" or "?" not in out:
+        return out
+    head, _, query = out.rpartition("?")
+    pieces: list[str] = []
+    for piece in query.split("&"):
+        key, eq, value = piece.partition("=")
+        name = unquote_plus(key)
+        if not eq or not value or value == "<redacted>":
+            pieces.append(piece)
+        elif name == "ref":
+            pieces.append(piece if _PLAIN_REF_RE.match(value) else f"{key}=<redacted>")
+        elif name in _PLAIN_QUERY and _PLAIN_REF_RE.match(value):
+            pieces.append(piece)
+        else:
+            pieces.append(f"{key}=<redacted>")
+    return head + "?" + "&".join(pieces)
+
+
 _USERINFO_RE = re.compile(r"(?<=://)([^/\s@]+)(?=@)")
 _SCP_USERINFO_RE = re.compile(r"^((?:[A-Za-z0-9]+::)?)([^/@\s]+)@(?=[A-Za-z0-9.-]+:(?!//))")
 _SECRET_QUERY_RE = re.compile(r"(?i)(pass|pwd|secret|token|key|credential|auth|sig)")

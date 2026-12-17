@@ -22,7 +22,8 @@ from typing import Any, Callable
 
 import hcl2
 
-from infragraph_slicer import confine, sensitivity, tg_source, values
+from infragraph_slicer import confine, sensitivity, tg_provenance, tg_source, values
+from infragraph_slicer.tg_provenance import FileCtx, Origin
 from infragraph_slicer.store import DiagnosticRecord, NodeRecord
 
 scrub_source = tg_source.scrub_source
@@ -391,6 +392,8 @@ class GenSpec:
     line: int
     disabled: bool = False
     if_disabled: str = "skip"
+    providers: list[dict[str, Any]] = field(default_factory=list)  # provider blocks of the contents (allowlisted fields only)
+    providers_unresolved: str = ""  # why the contents could not be read as provider blocks
 
 
 @dataclass(frozen=True)
@@ -416,6 +419,10 @@ class CfgResult:
     includes: list[dict[str, Any]] = field(default_factory=list)
     incomplete: str = ""  # reason an included parent could not be applied
     failed: str = ""  # reason this very file could not be read at all (parse error, outside the boundary)
+    fc: FileCtx | None = None  # the parsed file as the provenance tracer reads it
+    input_origin: dict[str, list[Origin]] = field(default_factory=dict)  # input -> defining expressions (merge order, last wins)
+    source_origin: Origin | None = None
+    remote_origins: list[Origin] = field(default_factory=list)
 
 
 def _line_of(text: str, pattern: str) -> int:
@@ -812,13 +819,15 @@ def _evaluate_file(
             if not key.startswith("__"):
                 locals_raw[key] = value
     ev = Evaluator(run, path, scope, locals_raw, sink, depth)
+    fc = FileCtx(path, rel, text, data, locals_raw, scope)
+    cfg.fc = fc
     for key in sorted(data):
         if key not in _KNOWN_TOP and not key.startswith("__"):
             ev.diag("TG_UNSUPPORTED", f"unsupported block or attribute `{key}` ignored", _line_of(text, rf"^\s*{re.escape(key)}\b"))
     # includes
     include_env: dict[str, Any] = {}
     merged_parents: list[tuple[CfgResult, str]] = []
-    include_dirs: dict[str, Path] = {}
+    include_dirs: dict[str, Path] = dict(scope.include_dirs)  # an included config sees the include that brought it in
     for name, body in _include_blocks(data):
         line = _body_line(body)
         ev.line = line
@@ -854,6 +863,8 @@ def _evaluate_file(
         include_dirs[name] = target.parent
         pscope = Scope(scope.cfg_path, scope.original_dir, dict(include_dirs), name)
         parent = _evaluate_file(run, target, pscope, sink, depth + 1, allow_includes=False)
+        if expose and parent.fc is not None:
+            fc.includes[name] = parent.fc
         if strategy == "no_merge":
             merged_parents.append((parent, "no_merge"))
         else:
@@ -871,6 +882,7 @@ def _evaluate_file(
                 include_env.update(obj)
     scope_for_child = Scope(scope.cfg_path, scope.original_dir, include_dirs, scope.current_include)
     ev.scope = scope_for_child
+    fc.scope = scope_for_child
     ev.line = 1
     if include_env:
         ev.resolver.base_env["include"] = include_env
@@ -915,6 +927,7 @@ def _evaluate_file(
         ev.line = line
         if "source" in block:
             cfg.source = ev.ev_str(block["source"], env, line)
+            cfg.source_origin = Origin(fc, block["source"], ("terraform", "source"))
         for label, body in _labeled(block, "extra_arguments"):
             cfg.overrides.extend(_extra_overrides(ev, label, body, env, _body_line(body, line)))
     # inputs
@@ -925,11 +938,19 @@ def _evaluate_file(
         if isinstance(value, values.Unknown):
             ev.diag("TG_INPUTS_UNRESOLVED", f"inputs is UNRESOLVED as a whole ({value.reason}); every module input is possible", line)
         cfg.inputs = value
+        raw_inputs = data["inputs"]
+        if isinstance(value, dict):
+            if isinstance(raw_inputs, dict):
+                cfg.input_origin = {
+                    str(k): [Origin(fc, v, ("inputs", str(k)))] for k, v in raw_inputs.items() if not str(k).startswith("__")
+                }
+            else:  # `inputs = merge(local.a, local.b)`: every key traces through the whole expression
+                cfg.input_origin = {str(k): [Origin(fc, raw_inputs, ("inputs",), str(k))] for k in value}
     # generate / remote_state
     for label, body in _labeled(data, "generate"):
         line = _body_line(body)
         ev.line = line
-        cfg.generates[label] = GenSpec(
+        spec = GenSpec(
             label,
             ev.ev_str(body.get("path"), env, line),
             str(ev.ev_str(body.get("if_exists", "overwrite"), env, line)),
@@ -938,6 +959,9 @@ def _evaluate_file(
             _truthy_literal(ev.ev(body.get("disable", False), env, line)),
             str(ev.ev_str(body.get("if_disabled", "skip"), env, line)),
         )
+        if not spec.disabled:
+            spec.providers, spec.providers_unresolved = _providers_of(run, ev, fc, env, label, body.get("contents"), line)
+        cfg.generates[label] = spec
     for block in _blocks(data, "remote_state"):
         line = _body_line(block)
         ev.line = line
@@ -945,6 +969,7 @@ def _evaluate_file(
             "backend": ev.ev_str(block.get("backend"), env, line),
             "config": ev.ev(block.get("config", {}), env, line),
         }
+        cfg.remote_origins = [Origin(fc, block, ("remote_state",))]
     # merge parents (in order), then the child on top
     return _merge(cfg, merged_parents, ev)
 
@@ -1112,12 +1137,27 @@ def _merge(child: CfgResult, parents: list[tuple[CfgResult, str]], ev: Evaluator
     overrides: list[Override] = []
     deps: dict[str, DepSpec] = {}
     dep_paths: list[tuple[str | None, str]] = []
+    origins: dict[str, list[Origin]] = {}
+    source_origin: Origin | None = None
+    remote_origins: list[Origin] = []
+
+    def take_origins(layer: dict[str, list[Origin]], base: Any, over: Any, deep: bool) -> None:
+        """The defining expressions of `over`'s keys, laid over those already taken (a deep merge of maps keeps both)."""
+        for key, found in layer.items():
+            both = isinstance(base, dict) and isinstance(over, dict) and isinstance(base.get(key), dict) and isinstance(over.get(key), dict)
+            origins[key] = [*origins.get(key, []), *found] if deep and both and key in origins else list(found)
+
     for parent, strategy in parents:
         if strategy == "no_merge":
             continue
         deep = strategy == "deep"
         if parent.incomplete:
             child.incomplete = child.incomplete or parent.incomplete
+        take_origins(parent.input_origin, inputs, parent.inputs, deep)
+        if parent.source is not None:
+            source_origin = parent.source_origin
+        if parent.remote_state is not None:
+            remote_origins = [*remote_origins, *parent.remote_origins] if deep and remote_state else list(parent.remote_origins)
         if parent.inputs is not None:
             if isinstance(inputs, values.Unknown) or isinstance(parent.inputs, values.Unknown):
                 inputs = parent.inputs if isinstance(parent.inputs, values.Unknown) else inputs
@@ -1132,6 +1172,12 @@ def _merge(child: CfgResult, parents: list[tuple[CfgResult, str]], ev: Evaluator
         overrides = [*overrides, *parent.overrides]
         deps.update(parent.deps)
         dep_paths = [*dep_paths, *parent.dep_paths]
+    take_origins(child.input_origin, inputs, child.inputs, "deep" in {s for _p, s in parents})
+    child.input_origin = origins
+    if child.source is None:
+        child.source_origin = source_origin
+    if child.remote_state is None:
+        child.remote_origins = remote_origins
     if child.inputs is not None:
         if isinstance(inputs, values.Unknown) or isinstance(child.inputs, values.Unknown):
             inputs = child.inputs if isinstance(child.inputs, values.Unknown) else inputs
@@ -1198,6 +1244,22 @@ _MERGED_FILE_RE = re.compile(
 )
 
 
+def _module_relative(path: str) -> str | None:
+    """A generate path as a posix path below the module directory; None when it leaves that directory."""
+    norm = posixpath.normpath(path.replace("\\", "/"))
+    while norm.startswith("./"):  # (lstrip("./") would also eat the dots of `.x.tf`)
+        norm = norm.removeprefix("./")
+    if norm in ("", ".") or norm.startswith("/") or norm == ".." or norm.startswith("../") or re.match(r"^[A-Za-z]:", norm):
+        return None
+    return norm
+
+
+def same_file(file: str, name: str) -> bool:
+    """`file` is `name` or sits below a directory ending in it; case-insensitive (macOS and Windows volumes are)."""
+    low, want = file.casefold(), name.casefold()
+    return low == want or low.endswith("/" + want)
+
+
 def _generate_names(cfg: CfgResult, sink: Sink, hcl_rel: str) -> tuple[list[dict[str, Any]], list[str]]:
     """Diagnose generate blocks and name the files they could write: (metadata, file names; "*" = any file)."""
     meta: list[dict[str, Any]] = []
@@ -1214,10 +1276,12 @@ def _generate_names(cfg: CfgResult, sink: Sink, hcl_rel: str) -> tuple[list[dict
         if path is None:
             names.add("*")
         else:
-            norm = posixpath.normpath(path.replace("\\", "/")).lstrip("./")
-            if _MERGED_FILE_RE.match(posixpath.basename(norm).lower()):
+            norm = _module_relative(path)
+            if norm is None:
+                names.add("*")  # a path that leaves the module directory could be any file of what Terraform reads
+            elif _MERGED_FILE_RE.match(posixpath.basename(norm).casefold()):
                 names.add("*")  # override and variable files change the values and blocks of OTHER files
-            elif norm.endswith((".tf", ".tf.json")):
+            elif norm.casefold().endswith((".tf", ".tf.json")):
                 names.add(norm)
         sink.diag(
             gen.file,
@@ -1228,6 +1292,212 @@ def _generate_names(cfg: CfgResult, sink: Sink, hcl_rel: str) -> tuple[list[dict
             + " are possible",
         )
     return meta, sorted(names)
+
+
+# ------------------------------------------------------------------ provenance, taint and safe metadata
+
+
+REMOTE_STATE_KEYS = ("bucket", "key", "region", "dynamodb_table", "encrypt", "workspace_key_prefix")
+PROVIDER_FIELDS = ("alias", "region", "allowed_account_ids", "forbidden_account_ids")
+MAX_GENERATE_CONTENTS = 200_000
+MAX_PROVENANCE_INPUTS = 300
+_HEREDOC_BODY_RE = re.compile(r"^<<-?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\r?\n(.*?)\r?\n?[ \t]*\1[ \t]*$", re.DOTALL)
+_REASON_CLEAN_RE = re.compile(r"[^A-Za-z0-9 _.:()=-]")
+
+
+def make_tracer(run: TgRun, deps: dict[str, DepSpec]) -> tg_provenance.Tracer:
+    def make_ev(path: Path, scope: Scope, locals_raw: dict[str, Any]) -> Evaluator:
+        return Evaluator(run, path, scope, locals_raw, Sink(run))
+
+    def load(path: Path) -> tuple[dict[str, Any], str] | None:
+        parsed = run.parse(path)
+        return (parsed.data, parsed.text) if parsed.data is not None else None
+
+    return tg_provenance.Tracer(run, make_ev, load, deps)
+
+
+def _unresolved_text(reason: str) -> str:
+    return "UNRESOLVED (" + (_REASON_CLEAN_RE.sub("", reason).strip() or "unknown value") + ")"
+
+
+def _safe_scalar(value: Any) -> Any:
+    """An evaluated value as metadata: a short scalar with credentials scrubbed, or an UNRESOLVED marker."""
+    if isinstance(value, values.Unknown):
+        return _unresolved_text(value.reason)
+    if isinstance(value, values.DepRef):
+        return _unresolved_text("dependency output")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        if "${" in value or "%{" in value:
+            return _unresolved_text("terraform expression")
+        return scrub_source(value)[:300]
+    return _unresolved_text("not a scalar value")
+
+
+def _meta_value(ev: "Evaluator", tracer: tg_provenance.Tracer, fc: FileCtx, env: dict[str, Any], raw: Any, line: int, path: tuple[str, ...], select: str | None = None) -> Any:
+    """One metadata value: evaluated, scrubbed, and redacted whenever the expression touches something secret."""
+    if tracer.trace(Origin(fc, raw, path, select), "metadata").sensitive:
+        return sensitivity.REDACTED
+    value = ev.ev(raw, env, line)
+    if select is not None and isinstance(value, dict):
+        value = value.get(select, values.Unknown(f"{select} is not set"))
+    if isinstance(value, list):
+        return [_safe_scalar(item) for item in value[:50]]
+    return _safe_scalar(value)
+
+
+def _providers_of(
+    run: TgRun, ev: "Evaluator", fc: FileCtx, env: dict[str, Any], label: str, raw: Any, line: int
+) -> tuple[list[dict[str, Any]], str]:
+    """Provider metadata from a generate block's `contents`: parsed read-only as HCL, never as a module file.
+
+    Only name, alias, region, allowed/forbidden account ids, assume_role.role_arn and the keys of default_tags
+    are read; everything else in the text is ignored. A value that cannot be evaluated is UNRESOLVED."""
+    if not isinstance(raw, str):
+        return [], "contents is not a literal string"
+    match = _HEREDOC_BODY_RE.match(raw.strip())
+    text = match.group(2) if match else raw
+    if "provider" not in text:
+        return [], ""
+    if len(text) > MAX_GENERATE_CONTENTS:
+        return [], "contents too large to read"
+    try:
+        from infragraph_slicer.tf_extractor import SERIALIZATION_OPTIONS
+
+        data = hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
+    except Exception:  # noqa: BLE001 - generated text is untrusted
+        return [], "contents did not parse as HCL"
+    tracer = make_tracer(run, {})
+    out: list[dict[str, Any]] = []
+    for block in _blocks(data, "provider"):
+        for name, body in block.items():
+            if str(name).startswith("__") or not isinstance(body, dict):
+                continue
+            entry: dict[str, Any] = {"name": str(name).strip('"'), "generate": label, "file": fc.rel, "line": line}
+            for field_name in PROVIDER_FIELDS:
+                if field_name in body:
+                    entry[field_name] = _meta_value(ev, tracer, fc, env, body[field_name], line, ("generate", field_name))
+            role = body.get("assume_role")
+            for item in role if isinstance(role, list) else [role]:
+                if isinstance(item, dict) and "role_arn" in item:
+                    entry["assume_role"] = {"role_arn": _meta_value(ev, tracer, fc, env, item["role_arn"], line, ("generate", "role_arn"))}
+                    break
+            tags = body.get("default_tags")
+            for item in tags if isinstance(tags, list) else [tags]:
+                if isinstance(item, dict) and "tags" in item:
+                    keys = item["tags"]
+                    entry["default_tags"] = (
+                        sorted(str(k) for k in keys if not str(k).startswith("__"))
+                        if isinstance(keys, dict)
+                        else _unresolved_text("tags are an expression")
+                    )
+                    break
+            out.append(entry)
+    return out, ""
+
+
+def _remote_state_meta(cfg: CfgResult, tracer: tg_provenance.Tracer) -> dict[str, Any] | None:
+    """backend plus the allowlisted, non-secret config keys, each resolved or UNRESOLVED (or redacted)."""
+    state = cfg.remote_state
+    if not state:
+        return None
+    sensitive_keys: set[str] = set()
+    backend_secret = False
+    for origin in cfg.remote_origins:
+        block = origin.raw if isinstance(origin.raw, dict) else {}
+        backend_secret = backend_secret or tracer.trace(Origin(origin.fc, block.get("backend"), ("remote_state", "backend")), "remote_state").sensitive
+        raw_cfg = block.get("config")
+        for key in REMOTE_STATE_KEYS:
+            if isinstance(raw_cfg, dict):
+                if key in raw_cfg and tracer.trace(Origin(origin.fc, raw_cfg[key], ("remote_state", "config", key)), "remote_state").sensitive:
+                    sensitive_keys.add(key)
+            elif raw_cfg is not None and tracer.trace(Origin(origin.fc, raw_cfg, ("remote_state", "config"), key), "remote_state").sensitive:
+                sensitive_keys.add(key)
+    backend = state.get("backend")
+    out: dict[str, Any] = {"backend": sensitivity.REDACTED if backend_secret else (backend if isinstance(backend, str) else "UNRESOLVED")}
+    config = state.get("config")
+    if isinstance(config, values.Unknown):
+        out["config_unresolved"] = config.reason
+    elif isinstance(config, dict):
+        shown: dict[str, Any] = {}
+        for key in REMOTE_STATE_KEYS:
+            if key in config:
+                shown[key] = sensitivity.REDACTED if key in sensitive_keys else _safe_scalar(config[key])
+        if shown:
+            out["config"] = shown
+    if cfg.remote_origins:
+        last = cfg.remote_origins[-1]
+        out.update({"file": last.fc.rel, "line": last.fc.line(last.path)})
+    return out
+
+
+def _first_unknown(value: Any) -> str:
+    if isinstance(value, values.Unknown):
+        return value.reason
+    if isinstance(value, dict):
+        for item in value.values():
+            hit = _first_unknown(item)
+            if hit:
+                return hit
+    if isinstance(value, list):
+        for item in value:
+            hit = _first_unknown(item)
+            if hit:
+                return hit
+    return ""
+
+
+def _traced(tracer: tg_provenance.Tracer, origins: list[Origin], label: str) -> tuple[dict[str, Any], bool]:
+    """(provenance entry, expression touches a secret) for a value defined by `origins` (last one wins)."""
+    entry: dict[str, Any] = {}
+    sources: list[dict[str, Any]] = []
+    unresolved = ""
+    sensitive = False
+    for origin in origins:
+        tr = tracer.trace(origin, label)
+        sensitive = sensitive or tr.sensitive
+        unresolved = unresolved or tr.unresolved
+        for src in tr.sources:
+            if src not in sources:
+                sources.append(src)
+    last = origins[-1]
+    entry["file"], entry["line"] = last.fc.rel, last.line
+    entry["sources"] = sources[: tg_provenance.MAX_SOURCES]
+    if unresolved:
+        entry["unresolved"] = unresolved
+    return entry, sensitive
+
+
+def input_provenance(
+    tracer: tg_provenance.Tracer, cfg: CfgResult, hcl_rel: str, inputs_line: int, unbound: set[str], overrides: dict[str, str]
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Per resolved stack input: where its effective value was written. Plus the inputs whose expression is secret."""
+    entries: list[dict[str, Any]] = []
+    tainted: set[str] = set()
+    inputs = cfg.inputs if isinstance(cfg.inputs, dict) else {}
+    for index, key in enumerate(sorted(inputs, key=str)):
+        name = str(key)
+        entry: dict[str, Any] = {"input": name}
+        if name in unbound:
+            entry["ignored"] = "not declared by the module"
+        origins = cfg.input_origin.get(name)
+        if index >= MAX_PROVENANCE_INPUTS:
+            entry.update({"file": hcl_rel, "line": inputs_line, "sources": [], "unresolved": f"provenance limited to {MAX_PROVENANCE_INPUTS} inputs"})
+        elif not origins:
+            entry.update({"file": hcl_rel, "line": inputs_line, "sources": [], "unresolved": "definition not located"})
+        else:
+            traced, sensitive = _traced(tracer, origins, f"inputs.{name}")
+            entry.update(traced)
+            if sensitive:
+                tainted.add(name)
+        reason = overrides.get(name) or overrides.get("*") or _first_unknown(inputs[key])
+        if reason and not entry.get("unresolved"):
+            entry["unresolved"] = reason
+        entries.append(entry)
+    return entries, tainted
 
 
 def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
@@ -1250,8 +1520,16 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
     remote = False
     source_text = ""
     registry_source = ""
+    tracer = make_tracer(run, cfg.deps)
     # -- source
     src = cfg.source
+    if cfg.source_origin is not None and isinstance(src, (str, values.Unknown)):
+        prov, secret = _traced(tracer, [cfg.source_origin], "terraform.source")
+        if isinstance(src, values.Unknown) and not prov.get("unresolved"):
+            prov["unresolved"] = src.reason
+        meta["source_provenance"] = prov
+        if secret and isinstance(src, str):
+            src = values.Unknown("source derives from a sensitive value")
     if isinstance(src, values.Unknown):
         remote = True
         source_text = f"unresolved:{src.reason}"
@@ -1259,8 +1537,12 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
         meta["source_kind"] = "unresolved"
     elif isinstance(src, str):
         parts = tg_source.parse_source(src)
-        shown = tg_source.display_source(parts)  # host/path, subdir and ref only: no userinfo, no query
-        meta.update({"source": shown, "source_kind": parts.kind, "ref": parts.shown_ref, "subdir": parts.subdir})
+        shown = tg_source.display_source(parts)  # normalized host/path, subdir and ref: what mappings and findings compare
+        original = tg_source.original_source(parts)  # as written, credentials scrubbed: what an agent quotes back
+        meta.update({
+            "source": original, "source_normalized": shown, "source_kind": parts.kind,
+            "ref": parts.shown_ref, "subdir": parts.subdir,
+        })
         if parts.kind == "local":
             module_dir = Path(os.path.normpath(stack_dir / parts.base / parts.subdir))
         else:
@@ -1281,8 +1563,8 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
                     meta["substitute"] = f"substitute checkout for ref {parts.shown_ref or '(none)'}"
             else:
                 remote = True
-                source_text = shown
-                sink.diag(hcl_rel, tf_line, "REMOTE_MODULE", f"remote module source not fetched: {shown}")
+                source_text = original
+                sink.diag(hcl_rel, tf_line, "REMOTE_MODULE", f"remote module source not fetched: {original}")
     else:
         has_tf = any(p.suffix == ".tf" for p in stack_dir.iterdir() if p.is_file())
         if has_tf:
@@ -1363,6 +1645,19 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
                 if declared is None or var in declared:
                     bound[var] = marker
             overridden.update(item.names)
+    if isinstance(inputs, dict):
+        overrides_map = {"*" if item.names is None else var: item.reason for item in cfg.overrides for var in (item.names or {"*"})}
+        prov_entries, tainted = input_provenance(
+            tracer, cfg, hcl_rel, _line_of(text, r"^\s*inputs\s*="), set(unbound), overrides_map
+        )
+        meta["inputs_provenance"] = prov_entries
+        for secret_input in tainted:
+            if secret_input in bound and secret_input not in overridden:
+                bound[secret_input] = sensitivity.REDACTED  # derived from sensitive(...) or a secret-looking name: never kept
+    else:
+        meta["inputs_provenance"] = []
+        if isinstance(inputs, values.Unknown):
+            meta["inputs_provenance_unresolved"] = inputs.reason
     attrs.update(bound)  # raw: sensitivity.compute scrubs the whole graph before anything is persisted
     attrs["remote"] = remote
     attrs["source"] = source_text
@@ -1383,9 +1678,18 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
     meta["inputs_unbound"] = sorted(unbound)
     if overridden:
         meta["var_overrides"] = sorted(overridden)
-    if cfg.remote_state:
-        backend = cfg.remote_state.get("backend")
-        meta["remote_state"] = {"backend": backend if isinstance(backend, str) else "UNRESOLVED"}
+    remote_meta = _remote_state_meta(cfg, tracer)
+    if remote_meta is not None:
+        meta["remote_state"] = remote_meta
+    providers: list[dict[str, Any]] = []
+    for gen in cfg.generates.values():
+        if gen.disabled:
+            continue
+        providers.extend(gen.providers)
+        if gen.providers_unresolved and "provider" in f"{gen.label} {gen.path}".lower():
+            providers.append({"generate": gen.label, "file": gen.file, "line": gen.line, "unresolved": gen.providers_unresolved})
+    if providers:
+        meta["providers"] = providers
     # -- generate blocks: a diagnostic each; the files they could write stay parsed but are possible
     meta["generates"], meta["generate_files"] = _generate_names(cfg, sink, hcl_rel)
     meta["overrides"] = sorted(meta.get("overlay") or [])  # module files the stack directory's own .tf files replace
@@ -1503,6 +1807,15 @@ def translate_alias(conn: sqlite3.Connection, text: str | None, *, glob: bool = 
     return text
 
 
+def stack_answers(node: NodeRecord) -> dict[str, Any] | None:
+    """What a query row of a stack node adds in JSON: source, where inputs and source were written, state and providers."""
+    meta = node.attrs.get(STACK_KEY)
+    if not isinstance(meta, dict):
+        return None
+    keys = ("source", "source_normalized", "source_provenance", "inputs_provenance", "remote_state", "providers")
+    return {k: meta[k] for k in keys if k in meta}
+
+
 def stack_summary(node: NodeRecord) -> dict[str, Any] | None:
     meta = node.attrs.get(STACK_KEY)
     if not isinstance(meta, dict):
@@ -1558,7 +1871,7 @@ class PossibleIndex:
             for n in self.by_id.values():
                 self._root_files.setdefault(n.module_path, set()).add(n.file)
         files = self._root_files.get(sid, set())
-        return [name for name in meta.get("generate_files") or [] if any(f == name or f.endswith("/" + name) for f in files)]
+        return [name for name in meta.get("generate_files") or [] if any(same_file(f, name) for f in files)]
 
     def _reason(self, sid: str, tainted: bool, _seen: frozenset[str] = frozenset()) -> str:
         """`tainted` also counts a named-file generate (what a dependent inherits); otherwise only whole-stack reasons."""
@@ -1596,7 +1909,7 @@ class PossibleIndex:
         if not meta or node.kind == "module" and node.module_path == "":
             return ""
         written = self._written(sid, meta)
-        if written and (node.module_path != sid or any(node.file == w or node.file.endswith("/" + w) for w in written)):
+        if written and (node.module_path != sid or any(same_file(node.file, w) for w in written)):
             return "a generate block could override this file"
         return ""
 

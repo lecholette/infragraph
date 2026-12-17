@@ -80,6 +80,7 @@ class Row:
     truncated: str = ""
     stack: str = ""  # relative path of the Terragrunt stack the node lives in
     stack_address: str = ""  # address relative to that stack's root module
+    stack_meta: dict[str, Any] | None = field(default=None, compare=False, hash=False)  # provenance etc. of a stack node row
 
 
 def _glob(pattern: str) -> re.Pattern[str]:
@@ -624,6 +625,7 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> Rows:
                     e.address, base.id, base.kind, base.type, base.file, base.start_line,
                     state, tuple(whys), via, depth, e.truncated,
                     stack, terragrunt.stack_address(e.address, root) if stack else "",
+                    terragrunt.stack_answers(base),
                 )
             )
     return rows
@@ -690,6 +692,7 @@ def render_query(rows: list[Row], spec: QuerySpec, fmt: str = "markdown", count:
                     **({"why": list(r.why)} if r.why else {}),
                     **({"via": r.via, "depth": r.depth} if r.depth else {}),
                     **({"stack": r.stack, "stack_address": r.stack_address} if r.stack else {}),
+                    **(r.stack_meta or {}),
                 }
                 for r in rows
             ],
@@ -706,6 +709,15 @@ def render_query(rows: list[Row], spec: QuerySpec, fmt: str = "markdown", count:
         first = group[0]
         loc = f"{first.file}:{first.line}"
         kind = first.kind if first.kind == first.type else f"{first.kind}/{first.type}"
+        if first.stack:
+            # inside a stack every instance is its own line: the stack address carries the instance key
+            for row in group:
+                rloc = f"{row.file}:{row.line}"
+                lines.append(
+                    f"{safe_inline(row.address)}  {safe_inline(kind)}  {safe_inline(rloc)}{_stack_note(row, True)}"
+                    f"{_via_note(row, spec)}{safe_inline(_where_note(row))}"
+                )
+            continue
         where = _stack_note(first, len(group) == 1)
         if len(group) == 1:
             lines.append(f"{safe_inline(first.address)}  {safe_inline(kind)}  {safe_inline(loc)}{where}{_via_note(first, spec)}{safe_inline(_where_note(first))}")
@@ -760,7 +772,48 @@ def _computed_by(graph: _Graph, e: Entity, raw: Any) -> str:
     return ""
 
 
+def _stack_input_of(graph: _Graph, module_path: str, var: str, depth: int = 0) -> dict[str, Any] | None:
+    """Provenance entry of the stack input that feeds `var.<var>` in module `module_path` (through module calls)."""
+    mod = graph.by_id.get(module_path) if module_path else None
+    if mod is None or depth > 8:
+        return None
+    meta = mod.attrs.get(terragrunt.STACK_KEY)
+    if isinstance(meta, dict):
+        for entry in meta.get("inputs_provenance") or []:
+            if isinstance(entry, dict) and entry.get("input") == var:
+                return {**entry, "stack": str(meta.get("path", ""))}
+        return None
+    raw = mod.attrs.get(var)
+    for ref in extract_refs(raw) if raw is not None else []:
+        if ref.startswith("var."):
+            hit = _stack_input_of(graph, mod.module_path, ref.split(".")[1], depth + 1)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _stack_inputs(graph: _Graph, e: Entity, raw: Any) -> list[dict[str, Any]]:
+    if not terragrunt.stack_root_id(e.base):
+        return []
+    found: dict[str, dict[str, Any]] = {}
+    for ref in extract_refs(raw):
+        if ref.startswith("var."):
+            name = ref.split(".")[1]
+            hit = _stack_input_of(graph, e.base.module_path, name)
+            if hit is not None:
+                found.setdefault(str(hit.get("input")), hit)
+    return list(found.values())
+
+
 def _attr_line(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolution) -> dict[str, Any]:
+    line = _attr_base(graph, e, path, raw, res)
+    inputs = _stack_inputs(graph, e, raw)
+    if inputs:
+        line["stack_inputs"] = inputs  # the stack inputs this value comes from, with where each was written
+    return line
+
+
+def _attr_base(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolution) -> dict[str, Any]:
     if res.unresolved:
         by = _computed_by(graph, e, raw) if res.reason == "unknown value" else ""
         reason = f"known after apply, from {by}" if by else res.reason
@@ -830,6 +883,10 @@ def show(conn: sqlite3.Connection, address: str) -> dict[str, Any]:
         if path:
             payload["stack"] = path
             payload["stack_address"] = terragrunt.stack_address(address, root)
+    if node.kind == "variable" and node.module_path:
+        fed = _stack_input_of(graph, node.module_path, node.name)
+        if fed is not None:
+            payload["stack_input"] = fed
     if ent is None:
         payload["instances"] = [e.address for e in ents]
         if ents and ents[0].truncated:
@@ -862,15 +919,35 @@ def show(conn: sqlite3.Connection, address: str) -> dict[str, Any]:
     return payload
 
 
+def _where_set(entry: dict[str, Any]) -> str:
+    """`set at file:line [via chain]` for one provenance entry (several sources: `combined from ...`)."""
+    si = safe_inline
+    sources = [x for x in entry.get("sources") or [] if isinstance(x, dict)]
+    parts = []
+    for src in sources:
+        via = src.get("via") or []
+        parts.append(f"{si(src.get('file'))}:{src.get('line')}" + (f" [via {' > '.join(si(v) for v in via)}]" if via else ""))
+    if not parts:
+        parts = [f"{si(entry.get('file'))}:{entry.get('line')}"]
+    text = ("set at " if len(parts) == 1 else f"combined from {len(parts)} places: ") + "; ".join(parts)
+    if entry.get("unresolved"):
+        text += f"  UNRESOLVED ({si(entry['unresolved'])})"
+    return text
+
+
 def _fmt_attr(a: dict[str, Any]) -> str:
     path = safe_inline(a["path"])
     if "unresolved" in a:
         refs = a.get("refs") or []
-        return f"{path} = UNRESOLVED ({safe_inline(a['unresolved'])})" + (f" via {', '.join(safe_inline(r) for r in refs)}" if refs else "")
-    if "possible_values" in a:
+        text = f"{path} = UNRESOLVED ({safe_inline(a['unresolved'])})" + (f" via {', '.join(safe_inline(r) for r in refs)}" if refs else "")
+    elif "possible_values" in a:
         vals = " | ".join(safe_inline(_fmt_value(v)) for v in a["possible_values"])
-        return f"{path} = one of: {vals}"
-    return f"{path} = {safe_inline(_fmt_value(a['value']))}" + ("  (varies by instance)" if a.get("varies") else "")
+        text = f"{path} = one of: {vals}"
+    else:
+        text = f"{path} = {safe_inline(_fmt_value(a['value']))}" + ("  (varies by instance)" if a.get("varies") else "")
+    for fed in a.get("stack_inputs") or []:
+        text += f"\n      value from stack input {safe_inline(fed.get('input'))} {_where_set(fed)}"
+    return text
 
 
 def _stack_lines(stack: dict[str, Any]) -> list[str]:
@@ -904,7 +981,36 @@ def _stack_lines(stack: dict[str, Any]) -> list[str]:
         out.append("  variables set outside inputs (UNRESOLVED): " + ", ".join(si(v) for v in stack["var_overrides"]))
     remote = stack.get("remote_state")
     if isinstance(remote, dict):
-        out.append(f"  remote_state backend: {si(remote.get('backend'))}")
+        where = f" ({si(remote.get('file'))}:{remote.get('line')})" if remote.get("file") else ""
+        out.append(f"  remote_state backend: {si(remote.get('backend'))}{where}")
+        for key, val in (remote.get("config") or {}).items():
+            out.append(f"    {si(key)} = {si(_fmt_value(val))}")
+        if remote.get("config_unresolved"):
+            out.append(f"    config UNRESOLVED ({si(remote['config_unresolved'])})")
+    for prov in stack.get("providers") or []:
+        if prov.get("unresolved"):
+            out.append(f"  provider (generate {si(prov.get('generate'))}, {si(prov.get('file'))}:{prov.get('line')}): UNRESOLVED ({si(prov['unresolved'])})")
+            continue
+        fields = [f"{k} = {si(_fmt_value(prov[k]))}" for k in ("alias", "region", "allowed_account_ids", "forbidden_account_ids") if k in prov]
+        if isinstance(prov.get("assume_role"), dict):
+            fields.append(f"assume_role.role_arn = {si(_fmt_value(prov['assume_role'].get('role_arn')))}")
+        if "default_tags" in prov:
+            fields.append(f"default_tags keys = {si(_fmt_value(prov['default_tags']))}")
+        out.append(
+            f"  provider {si(prov.get('name'))} (generate {si(prov.get('generate'))}, {si(prov.get('file'))}:{prov.get('line')})"
+            + (": " + ", ".join(fields) if fields else "")
+        )
+    sprov = stack.get("source_provenance")
+    if isinstance(sprov, dict):
+        out.append(f"  terraform.source {_where_set(sprov)}")
+    provs = [p for p in stack.get("inputs_provenance") or [] if isinstance(p, dict)]
+    if provs:
+        out.append("  inputs:")
+        for p in provs:
+            note = f"  (ignored: {si(p['ignored'])})" if p.get("ignored") else ""
+            out.append(f"    {si(p.get('input'))} {_where_set(p)}{note}")
+    elif stack.get("inputs_provenance_unresolved"):
+        out.append(f"  inputs UNRESOLVED as a whole ({si(stack['inputs_provenance_unresolved'])})")
     if stack.get("inputs_unbound"):
         out.append("  inputs not declared by the module (ignored): " + ", ".join(si(n) for n in stack["inputs_unbound"]))
     return out
@@ -924,6 +1030,9 @@ def render_show(payload: dict[str, Any], fmt: str = "markdown") -> str:
         lines.extend(_stack_lines(payload["stack"]))
     elif payload.get("stack"):
         lines.append(f"stack: {safe_inline(payload['stack'])}" + (f"  stack address: {safe_inline(payload['stack_address'])}" if payload.get("stack_address") else ""))
+    if isinstance(payload.get("stack_input"), dict):
+        fed = payload["stack_input"]
+        lines.append(f"fed by stack input {safe_inline(fed.get('input'))} {_where_set(fed)}")
     if payload["module_chain"]:
         chain = " > ".join(
             f"{safe_inline(m['id'])} ({safe_inline(m['file'])}:{m['line']}, source {safe_inline(m['source'])})"
