@@ -89,6 +89,8 @@ def normalize_remote(base: str) -> str:
 def map_remote(parts: SourceParts, mappings: tuple[tuple[str, Path], ...]) -> tuple[Path, Path] | None:
     """(checkout root, module dir) standing in for a remote source via --module-source, or None."""
     norm = normalize_remote(parts.base)
+    if ".." in norm.split("/") or "." in norm.split("/"):
+        return None  # a remote name never climbs around inside its mapping
     best: tuple[int, Path] | None = None
     for prefix, directory in mappings:
         pref = normalize_remote(prefix)
@@ -238,3 +240,29 @@ def check_ref(ref: str | None, state: GitState, where: str) -> str | None:
     if _HEX_RE.match(ref):
         return None if state.head.startswith(ref) else f"checkout {where} is at {desc}, but the source pins commit ?ref={ref}"
     return f"checkout {where} is at {desc}; ?ref={ref} is not a tag or branch known to the checkout"
+
+
+def is_mismatch(problem: str) -> bool:
+    """True when check_ref found a checkout at a different version; False when it merely could not verify."""
+    return not problem.startswith("cannot verify")
+
+
+_USERINFO_RE = re.compile(r"(?<=://)([^/\s@]+)(?=@)")
+
+
+def _userinfo(match: "re.Match[str]") -> str:
+    return match.group(1) if match.group(1) == "git" else "<redacted>"
+_SECRET_QUERY_RE = re.compile(r"(?i)(pass|pwd|secret|token|key|credential|auth|sig)")
+
+
+def scrub_source(text: str) -> str:
+    """A source or connection URL with its embedded credentials removed (userinfo and secret-looking query values)."""
+    out = _USERINFO_RE.sub(_userinfo, text) if "://" in text else text
+    if "?" not in out or "://" not in out and "::" not in out:
+        return out
+    head, _, query = out.partition("?")
+    parts = []
+    for piece in query.split("&"):
+        key, eq, value = piece.partition("=")
+        parts.append(f"{key}=<redacted>" if eq and value and _SECRET_QUERY_RE.search(key) and key != "ref" else piece)
+    return head + "?" + "&".join(parts)

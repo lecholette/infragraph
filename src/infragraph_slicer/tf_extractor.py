@@ -32,7 +32,10 @@ NON_INPUT_ATTRS = frozenset(
     {"source", "version", "providers", "count", "for_each", "depends_on", "__stack__"}
 )
 SKIP_DIRS = frozenset({".terraform", ".infragraph", "__pycache__"})
-SENSITIVE_KEY_RE = re.compile(r"(password|secret|token|private_key)", re.IGNORECASE)
+SENSITIVE_KEY_RE = re.compile(
+    r"(password|passwd|secret|token|private_key|access_key|api_?key|credential|connection_string|(?:^|[_-])(?:pass|pwd)(?:$|[_-]))",
+    re.IGNORECASE,
+)
 NON_SECRET_KEYS = frozenset({"http_tokens"})
 REDACTED = "<redacted>"
 SERIALIZATION_OPTIONS = hcl2.utils.SerializationOptions(

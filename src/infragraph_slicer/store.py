@@ -306,7 +306,9 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
         tf_extractor.load_registry_modules(Path(root_path).resolve())
     ):
         changed.add(".terraform/modules/modules.json")
-    tracked_dirs = {Path(rel).parent.as_posix() for rel in stored if rel.endswith(".tf")} | {"."}
+    tracked_dirs = {
+        Path(rel).parent.as_posix() for rel in stored if not rel.endswith((".hcl", ".tfvars", ".json"))
+    } | {"."}
     for dirpath, dirnames, filenames in __import__("os").walk(root_path):
         dirnames[:] = [
             d
