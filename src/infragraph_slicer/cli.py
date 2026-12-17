@@ -15,6 +15,7 @@ from infragraph_slicer.exposure import (
     has_finding_at_or_above,
     render_exposure,
 )
+from infragraph_slicer import coverage as coverage_mod
 from infragraph_slicer.impact import impact, render_impact
 from infragraph_slicer.mapper import render_map
 from infragraph_slicer import query as query_mod
@@ -34,7 +35,7 @@ from infragraph_slicer.slicer import (
 )
 from infragraph_slicer.tf_extractor import sync_root
 
-IMPLEMENTED = ("sync", "map", "slice", "route", "exposure", "impact", "delta", "query", "show")
+IMPLEMENTED = ("sync", "map", "slice", "route", "exposure", "impact", "delta", "query", "show", "coverage")
 
 SUBCOMMANDS = ("sync", "map", "route", "slice", "impact", "exposure", "delta", "verify")
 
@@ -83,6 +84,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--format", choices=("markdown", "json"), default="markdown"
     )
     map_parser.add_argument("--max-tokens", type=int, default=None)
+    map_parser.add_argument(
+        "--stacks", action="store_true",
+        help="one row per Terragrunt stack: account, region, state backend bucket/region, resources, unresolved %%",
+    )
+    map_parser.add_argument("--stack", default=None, metavar="GLOB", help="with --stacks: only stacks whose path matches GLOB")
+    _add_coverage_parser(subparsers)
     _add_slice_parser(subparsers)
     _add_route_parser(subparsers)
     _add_exposure_parser(subparsers)
@@ -123,8 +130,8 @@ Examples:
 
 SHOW_EPILOG = """\
 Prints kind/type, file:line, module call chain, instance addresses, resolved
-attributes (UNRESOLVED ones carry the reason and the references involved, never the
-expression text), and direct
+attributes (UNRESOLVED ones carry the reason, the references involved, file:line and the
+stored expression text, cut at 250 characters unless --full-raw), and direct
 references in and out with the attribute that carries each. ADDRESS may be a
 base id or an instance address such as aws_x.y["k"]."""
 
@@ -201,6 +208,43 @@ def _cmd_show(args: argparse.Namespace) -> int:
         return 0
     except query_mod.QueryError as exc:
         return _query_error(exc)
+    finally:
+        conn.close()
+
+
+COVERAGE_EPILOG = """\
+What the graph could not resolve, by stack and by root cause, and the single action that fixes the most.
+Every diagnostic is counted in exactly one cause. Reads the snapshot only: no files, no network, no AWS calls.
+Account and region are the static answer from provider blocks (allowed_account_ids, assume_role); sync never
+verifies them against a live account."""
+
+
+def _add_coverage_parser(subparsers: argparse._SubParsersAction) -> None:
+    c = subparsers.add_parser(
+        "coverage",
+        help="unresolved values and diagnostics by stack and root cause",
+        description="Coverage gaps by stack and root cause, with the one action that fixes the most.",
+        epilog=COVERAGE_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    c.add_argument("--db", required=True)
+    c.add_argument("--format", choices=("markdown", "json", "text"), default="markdown")
+    c.add_argument("--stack", default=None, metavar="GLOB", help="only stacks whose relative path matches GLOB in the per-stack table")
+    c.add_argument("--top", type=int, default=10, help="causes shown in detail (markdown/text)")
+    c.add_argument("--stacks-shown", dest="stacks_shown", type=int, default=20, help="stacks listed in markdown/text (json lists all)")
+
+
+def _cmd_coverage(args: argparse.Namespace) -> int:
+    conn, _root = _load_snapshot(args)
+    if conn is None:
+        return 2
+    try:
+        payload = coverage_mod.build_coverage(conn, args.stack)
+        if args.format == "json":
+            print(coverage_mod.render_coverage_json(payload), end="")
+        else:
+            print(coverage_mod.render_coverage_markdown(payload, args.top, args.stacks_shown), end="")
+        return 0
     finally:
         conn.close()
 
@@ -328,6 +372,9 @@ def _cmd_map(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        if args.stacks:
+            print(coverage_mod.render_stack_table(coverage_mod.stack_table(conn, args.stack), args.format), end="")
+            return 0
         print(render_map(conn, args.format, args.max_tokens), end="")
         return 0
     finally:
@@ -629,5 +676,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_query(args)
     if args.command == "show":
         return _cmd_show(args)
+    if args.command == "coverage":
+        return _cmd_coverage(args)
     print("not implemented yet", file=sys.stderr)
     return 2

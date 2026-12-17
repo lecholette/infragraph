@@ -268,7 +268,7 @@ def test_provider_metadata_is_an_allowlist_read_never_as_a_module(tmp_path: Path
     assert prov["allowed_account_ids"] == ["111111111111"] and prov["forbidden_account_ids"] == ["222222222222"]
     assert prov["assume_role"] == {"role_arn": "arn:aws:iam::111111111111:role/deploy"}
     assert prov["default_tags"] == ["Env", "Team"]
-    assert set(prov) <= {"name", "generate", "file", "line", "alias", "region", "allowed_account_ids", "forbidden_account_ids", "assume_role", "default_tags"}
+    assert set(prov) <= {"name", "generate", "file", "line", "alias", "region", "allowed_account_ids", "forbidden_account_ids", "assume_role", "default_tags", "where"}
     blob = _blob(db)
     for canary in ("CANARYak", "CANARYsk", "CANARYext", "CANARYtok", "CANARYbucket"):
         assert canary not in blob

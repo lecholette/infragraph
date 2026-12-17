@@ -9,7 +9,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from infragraph_slicer import terragrunt
+from infragraph_slicer import deploy, terragrunt
 from infragraph_slicer import store, values
 from infragraph_slicer.exposure import _Graph
 from infragraph_slicer.refs import extract_refs
@@ -586,6 +586,7 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> Rows:
     name_rx = _glob(spec.name) if spec.name else None
     stack_rx = _glob(spec.stack) if spec.stack else None
     stack_of = {sid: path for path, sid in terragrunt.stack_paths(conn).items()}
+    deployments: dict[str, dict[str, Any]] | None = None
     rows = Rows()
     incomplete = store.incomplete_codes(conn)
     if incomplete:
@@ -613,6 +614,15 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> Rows:
             state, whys = evaluate_where(graph, e, conds) if conds else (YES, [])
             if state == NO:
                 continue
+            meta = terragrunt.stack_answers(base)
+            if meta is not None:
+                if deployments is None:
+                    from infragraph_slicer import coverage  # lazy: coverage reads through this module
+
+                    deployments = coverage.stack_deployments(conn, graph)
+                meta = {**meta, "deployment": deployments.get(base.id)}
+            elif stack and base.kind == "resource" and (scope := deploy.resource_scope(base.type, base.attrs)):
+                meta = {"scope": scope}
             depth, via, rstate, rwhy = reach[base.id] if reach is not None else (0, "", YES, "")
             if rstate == POSSIBLE:
                 state, whys = POSSIBLE, [rwhy, *whys]
@@ -625,7 +635,7 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> Rows:
                     e.address, base.id, base.kind, base.type, base.file, base.start_line,
                     state, tuple(whys), via, depth, e.truncated,
                     stack, terragrunt.stack_address(e.address, root) if stack else "",
-                    terragrunt.stack_answers(base),
+                    meta,
                 )
             )
     return rows
@@ -896,14 +906,27 @@ def show(conn: sqlite3.Connection, address: str, full_raw: bool = False) -> dict
         "module_chain": _module_chain(graph, node),
     }
     stack = terragrunt.stack_summary(node)
+    from infragraph_slicer import coverage  # lazy: coverage reads through this module
+
     if stack is not None:
         payload["stack"] = stack  # the stack node itself: its Terragrunt summary
+        payload["deployment"] = coverage.stack_deployments(conn, graph, only=node.id).get(node.id)
     else:
         root = terragrunt.stack_root_id(node)
         path = {sid: p for p, sid in terragrunt.stack_paths(conn).items()}.get(root, "") if root else ""
         if path:
             payload["stack"] = path
             payload["stack_address"] = terragrunt.stack_address(address, root)
+            scope = deploy.resource_scope(node.type, node.attrs) if node.kind == "resource" else ""
+            if scope:
+                payload["scope"] = scope
+                dep = coverage.stack_deployments(conn, graph, only=root).get(root) or {}
+                payload["deployment"] = {
+                    "account": dep.get("account"),
+                    "region": {"value": "global"} if scope == deploy.GLOBAL else dep.get("region"),
+                    **({"region_note": "S3 bucket names are global; the bucket itself lives in the provider region"} if scope == deploy.GLOBAL_NAME else {}),
+                    "verification": dep.get("verification"),
+                }
     if node.kind == "variable" and node.module_path:
         fed = _stack_input_of(graph, node.module_path, node.name)
         if fed is not None:
@@ -929,7 +952,16 @@ def show(conn: sqlite3.Connection, address: str, full_raw: bool = False) -> dict
             payload["truncated"] = ent.truncated
     out: list[dict[str, Any]] = []
     inc: list[dict[str, Any]] = []
-    for edge in store.load_edges(conn):
+    edges = store.load_edges(conn)
+    line_of: dict[str, int] = {}
+    for edge in edges:
+        if edge["src"] == node.id and int(edge["line"]):
+            line_of[str(edge["attr"])] = min(int(edge["line"]), line_of.get(str(edge["attr"]), 1 << 30))
+    for a in payload["attributes"]:
+        if "unresolved" in a:  # where the expression sits, next to its stored text: the attribute's own line when a reference gave one
+            a["file"] = node.file
+            a["line"] = line_of.get(re.split(r"[.\[]", str(a["path"]), maxsplit=1)[0], node.start_line)
+    for edge in edges:
         item = {"attr": str(edge["attr"]), "kind": str(edge["kind"]), "line": int(edge["line"])}
         if edge["src"] == node.id:
             out.append({**item, "node": str(edge["dst"])})
@@ -960,7 +992,7 @@ def _fmt_attr(a: dict[str, Any]) -> str:
     path = safe_inline(a["path"])
     if "unresolved" in a:
         refs = a.get("refs") or []
-        text = f"{path} = UNRESOLVED ({safe_inline(a['unresolved'])})" + (f": {safe_inline(a['raw'], limit=1 << 30)}" if "raw" in a else "")  # already bounded when it was cut
+        text = f"{path} = UNRESOLVED ({safe_inline(a['unresolved'])})" + (f" at {safe_inline(a['file'])}:{a['line']}" if "file" in a else "") + (f": {safe_inline(a['raw'], limit=1 << 30)}" if "raw" in a else "")  # already bounded when it was cut
         if refs:
             text += f"  [via {', '.join(safe_inline(r) for r in refs)}]"
     elif "possible_values" in a:
@@ -1039,6 +1071,31 @@ def _stack_lines(stack: dict[str, Any]) -> list[str]:
     return out
 
 
+def _fact_text(fact: Any) -> str:
+    if not isinstance(fact, dict):
+        return "?"
+    where = f" (written at {safe_inline(fact['file'])}:{fact['line']}" if fact.get("file") else ""
+    srcs = [f"{safe_inline(x.get('file'))}:{x.get('line')}" for x in (fact.get("sources") or [])[:3]]
+    if where and srcs:
+        where += "; from " + ", ".join(srcs)
+    return safe_inline(deploy.short(fact)) + (where + ")" if where else "")
+
+
+def _deployment_lines(dep: dict[str, Any]) -> list[str]:
+    out = [f"  account: {_fact_text(dep.get('account'))}", f"  region: {_fact_text(dep.get('region'))}"]
+    backend = dep.get("state_backend")
+    if isinstance(backend, dict):
+        if backend.get("unresolved"):
+            out.append(f"  state backend: UNRESOLVED ({safe_inline(backend['unresolved'])})")
+        else:
+            out.append(f"  state backend: {safe_inline(backend.get('backend'))} bucket {_fact_text(backend.get('bucket'))}, region {_fact_text(backend.get('region'))} (where state lives, not where resources deploy)")
+    for alias in dep.get("aliases") or []:
+        out.append(f"  provider alias {safe_inline(alias['alias'])}: account {_fact_text(alias.get('account'))}, region {_fact_text(alias.get('region'))}")
+    if isinstance(dep.get("verification"), dict):
+        out.append(f"  not live-verified: {safe_inline(dep['verification'].get('note'))}")
+    return out
+
+
 def render_show(payload: dict[str, Any], fmt: str = "markdown") -> str:
     if fmt == "json":
         return safe_json_dumps(payload, indent=2, default=str) + "\n"
@@ -1051,8 +1108,14 @@ def render_show(payload: dict[str, Any], fmt: str = "markdown") -> str:
         return "\n".join(lines) + "\n"
     if isinstance(payload.get("stack"), dict):
         lines.extend(_stack_lines(payload["stack"]))
+        if isinstance(payload.get("deployment"), dict):
+            lines.append("deployment (static):")
+            lines.extend(_deployment_lines(payload["deployment"]))
     elif payload.get("stack"):
         lines.append(f"stack: {safe_inline(payload['stack'])}" + (f"  stack address: {safe_inline(payload['stack_address'])}" if payload.get("stack_address") else ""))
+    if payload.get("scope"):
+        dep = payload.get("deployment") or {}
+        lines.append(f"scope: {safe_inline(payload['scope'])}; account {_fact_text(dep.get('account'))}, region {_fact_text(dep.get('region'))}")
     if isinstance(payload.get("stack_input"), dict):
         fed = payload["stack_input"]
         lines.append(f"fed by stack input {safe_inline(fed.get('input'))} {_where_set(fed)}")
