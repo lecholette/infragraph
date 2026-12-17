@@ -146,6 +146,7 @@ class Finding:
     anchor: str
     path: list[Hop]
     remediation: str
+    contributing_rules: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,6 +156,7 @@ class Finding:
             "anchor": self.anchor,
             "path": [hop.to_dict() for hop in self.path],
             "remediation": self.remediation,
+            "contributing_rules": list(self.contributing_rules),
         }
 
 
@@ -446,6 +448,11 @@ class _Graph:
     ) -> Any:
         return self.resolver.resolve(node, value, env)
 
+    def resolve_choices(
+        self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None
+    ) -> list[Any]:
+        return self.resolver.resolve_choices(node, value, env)
+
     def instance_nodes(self, node: NodeRecord) -> list[tuple[str, NodeRecord]]:
         variants = self._instance_nodes.get(node.id)
         if variants:
@@ -702,13 +709,11 @@ class _Graph:
         roles = [t for t in targets if t.type == "aws_iam_role"]
         if roles:
             return roles
-        raw_role = source.attrs.get("role")
-        if raw_role is None:
-            return []
         return [
-            r
-            for r in self.resources("aws_iam_role")
-            if r.module_path == source.module_path and raw_role in (r.name, r.id)
+            role
+            for role in self.resources("aws_iam_role")
+            if role.module_path == source.module_path
+            and self._literal_identifies(source, ("role", "roles"), role)
         ]
 
     def attached_policy_roles(self, source: NodeRecord) -> list[NodeRecord]:
@@ -720,12 +725,60 @@ class _Graph:
                 continue
             if attachment.type not in ROLE_ATTACHMENT_TYPES:
                 continue
-            policies = self.resolved_targets(attachment, ("policy_arn",))
-            if source.id not in {p.id for p in policies}:
+            if not self._attachment_targets_policy(attachment, source):
                 continue
             targets = self.resolved_targets(attachment, ("role", "roles"))
-            roles.extend(t for t in targets if t.type == "aws_iam_role")
+            matched = [t for t in targets if t.type == "aws_iam_role"]
+            if not matched:
+                matched = [
+                    role
+                    for role in self.resources("aws_iam_role")
+                    if self._literal_identifies(
+                        attachment, ("role", "roles"), role
+                    )
+                ]
+            roles.extend(matched)
         return roles
+
+    def _attachment_targets_policy(
+        self, attachment: NodeRecord, policy: NodeRecord
+    ) -> bool:
+        policies = self.resolved_targets(attachment, ("policy_arn",))
+        if policy.id in {p.id for p in policies}:
+            return True
+        return self._literal_identifies(
+            attachment, ("policy_arn",), policy
+        )
+
+    def _literal_identifies(
+        self,
+        node: NodeRecord,
+        attrs: tuple[str, ...],
+        target: NodeRecord,
+    ) -> bool:
+        candidates = _literal_strings(
+            [
+                self.resolve_value(node, node.attrs[attr])
+                for attr in attrs
+                if attr in node.attrs
+            ]
+        )
+        if not candidates:
+            return False
+        known = {target.id, target.name}
+        for attr in ("name", "name_prefix", "arn", "id"):
+            value = target.attrs.get(attr)
+            if isinstance(value, str) and "${" not in value:
+                known.add(value)
+        for candidate in candidates:
+            if candidate in known:
+                return True
+            if target.type == "aws_iam_policy" and (
+                candidate.endswith(f":policy/{target.name}")
+                or candidate.endswith(f"/{target.name}")
+            ):
+                return True
+        return False
 
     def roles_for_policy_node(self, source: NodeRecord) -> list[NodeRecord]:
         roles = self.direct_roles(source) + self.attached_policy_roles(source)
@@ -774,7 +827,11 @@ def _hop(node: NodeRecord, why: str, line: int | None = None) -> Hop:
 
 
 def _finding(
-    meta: RuleMeta, anchor: str, path: list[Hop], severity: str | None = None
+    meta: RuleMeta,
+    anchor: str,
+    path: list[Hop],
+    severity: str | None = None,
+    contributing_rules: list[str] | None = None,
 ) -> Finding:
     return Finding(
         rule_id=meta.id,
@@ -783,6 +840,7 @@ def _finding(
         anchor=anchor,
         path=path,
         remediation=meta.remediation,
+        contributing_rules=list(contributing_rules or []),
     )
 
 
@@ -801,11 +859,9 @@ def _group_cidrs(group: list[IngressRule]) -> tuple[str, ...]:
     return tuple(ordered)
 
 
-def _ranked_ingress_groups(
+def _ingress_groups(
     rules: list[IngressRule],
-) -> dict[
-    IngressGroupKey, tuple[IngressRule, str, tuple[str, ...], int]
-]:
+) -> dict[IngressGroupKey, list[IngressRule]]:
     groups: dict[IngressGroupKey, list[IngressRule]] = {}
     for rule in rules:
         key: IngressGroupKey = (
@@ -815,24 +871,39 @@ def _ranked_ingress_groups(
             rule.to_port,
         )
         groups.setdefault(key, []).append(rule)
+    return groups
+
+
+def _group_kind(group: list[IngressRule]) -> str:
+    cidrs = _group_cidrs(group)
+    internet = netcheck.union_is_internet(cidrs) or any(
+        rule.cls == "internet" for rule in group
+    )
+    broad_public = any(netcheck.is_broad_public(cidr) for cidr in cidrs)
+    if not internet and not broad_public:
+        return ""
+    return "internet" if internet else "public"
+
+
+def _ranked_ingress_groups(
+    rules: list[IngressRule],
+) -> dict[
+    IngressGroupKey, tuple[IngressRule, str, tuple[str, ...], int]
+]:
     ranked: dict[
         IngressGroupKey, tuple[IngressRule, str, tuple[str, ...], int]
     ] = {}
-    for key, group in groups.items():
-        cidrs = _group_cidrs(group)
-        internet = netcheck.union_is_internet(cidrs) or any(
-            rule.cls == "internet" for rule in group
-        )
-        broad_public = any(netcheck.is_broad_public(cidr) for cidr in cidrs)
-        if not internet and not broad_public:
+    for key, group in _ingress_groups(rules).items():
+        kind = _group_kind(group)
+        if not kind:
             continue
         chosen = min(
             group, key=lambda rule: (rule.line, rule.source, rule.file)
         )
         ranked[key] = (
             chosen,
-            "internet" if internet else "public",
-            cidrs,
+            kind,
+            _group_cidrs(group),
             len(group),
         )
     return ranked
@@ -863,12 +934,26 @@ def _select_ingress_rule(
     return best[5], best[4], best[6]
 
 
+def _instance_address(node_id: str, label: str) -> str:
+    if not label:
+        return node_id
+    if label.isdigit():
+        return f"{node_id}[{label}]"
+    escaped = label.replace("\\", "\\\\").replace('"', '\\"')
+    return f'{node_id}["{escaped}"]'
+
+
+def _rule_address(graph: _Graph, rule: IngressRule) -> str:
+    source = graph.by_id.get(rule.source)
+    node_id = source.id if source is not None else rule.source
+    return _instance_address(node_id, rule.instance)
+
+
 def _ingress_hop(
-    graph: _Graph, source_id: str, rule: IngressRule, why: str
+    graph: _Graph, rule: IngressRule, why: str
 ) -> Hop:
-    source = graph.by_id.get(source_id)
     return Hop(
-        source.id if source is not None else source_id,
+        _rule_address(graph, rule),
         rule.file,
         rule.line,
         why,
@@ -991,6 +1076,8 @@ def _exp001_why(rule: IngressRule) -> str:
 
 
 def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    """Emit one EXP001 per (sink, security group, port range) with every
+    contributing ingress rule as its own hop."""
     rules = netcheck.ingress_rules(graph)
     _note_unresolved_cidrs(graph, rules)
     _note_instance_disagreements(graph, rules)
@@ -1001,20 +1088,70 @@ def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         if sink.kind != "resource" or not _is_sink(sink):
             continue
         for sg in _sink_security_groups(graph, sink):
-            rule, kind, _cidrs = _select_ingress_rule(by_sg.get(sg.id, []))
-            if rule is None:
-                continue
-            severity = _exp001_severity(graph, sink, kind, meta)
-            why = _exp001_why(rule)
-            path = [_ingress_hop(graph, rule.source, rule, why)]
-            if rule.source != sg.id:
-                path.append(
-                    _hop(sg, f"security group {sg.name} allows ingress")
-                )
-            path.append(
-                _hop(sink, f"{sink.type} attaches security group {sg.id}")
-            )
-            out.append(_finding(meta, sink.id, path, severity))
+            _emit_exp001_sg(graph, meta, out, sink, sg, by_sg.get(sg.id, []))
+
+
+def _emit_exp001_sg(
+    graph: _Graph,
+    meta: RuleMeta,
+    out: list[Finding],
+    sink: NodeRecord,
+    sg: NodeRecord,
+    rules: list[IngressRule],
+) -> None:
+    groups = _ingress_groups(rules)
+    ordered = sorted(
+        groups,
+        key=lambda key: (
+            _group_kind(groups[key]) != "internet",
+            key[0],
+            key[1],
+            key[2] if key[2] is not None else -1,
+            key[3] if key[3] is not None else -1,
+        ),
+    )
+    for key in ordered:
+        group = groups[key]
+        kind = _group_kind(group)
+        if not kind:
+            continue
+        _emit_exp001_group(graph, meta, out, sink, sg, kind, group)
+
+
+def _rule_contributes(rule: IngressRule) -> bool:
+    return rule.cls == "internet" or any(
+        netcheck.is_broad_public(cidr) for cidr in rule.cidrs
+    )
+
+
+def _emit_exp001_group(
+    graph: _Graph,
+    meta: RuleMeta,
+    out: list[Finding],
+    sink: NodeRecord,
+    sg: NodeRecord,
+    kind: str,
+    group: list[IngressRule],
+) -> None:
+    severity = _exp001_severity(graph, sink, kind, meta)
+    ordered_rules = sorted(
+        (rule for rule in group if _rule_contributes(rule)),
+        key=lambda rule: (rule.line, rule.source, rule.file),
+    )
+    if not ordered_rules:
+        return
+    path = [
+        _ingress_hop(graph, rule, _exp001_why(rule))
+        for rule in ordered_rules
+    ]
+    addresses = [_rule_address(graph, rule) for rule in ordered_rules]
+    if any(rule.source != sg.id for rule in ordered_rules):
+        path.append(_hop(sg, f"security group {sg.name} allows ingress"))
+    path.append(_hop(sink, f"{sink.type} attaches security group {sg.id}"))
+    unique_addresses = list(dict.fromkeys(addresses))
+    out.append(
+        _finding(meta, sink.id, path, severity, unique_addresses)
+    )
 
 
 def _exp001_severity(
@@ -1265,6 +1402,21 @@ def _exp004_path_statement(
     return Hop(source_node, statement.file, statement.line, why)
 
 
+def _literal_strings(values_in: list[Any]) -> list[str]:
+    out: list[str] = []
+    for value in values_in:
+        if isinstance(value, str):
+            if "${" not in value:
+                out.append(value)
+        elif isinstance(value, list):
+            out.extend(_literal_strings(value))
+    return out
+
+
+def _exp004_anchor(node: NodeRecord, role: NodeRecord) -> str:
+    return node.id if node.type == "aws_iam_policy" else role.id
+
+
 def _rule_exp004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for node in graph.nodes:
         if node.kind != "resource":
@@ -1275,21 +1427,27 @@ def _rule_exp004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             | {"aws_iam_policy", "aws_iam_role"}
         ):
             continue
-        roles = graph.roles_for_policy_node(node)
-        for statement in graph.statements(node.id):
-            if not _exp004_statement_matches(statement):
-                continue
-            first = _exp004_path_statement(statement, node.id)
-            if not roles:
-                out.append(_finding(meta, node.id, [first]))
-                continue
-            for role in roles:
-                path = [first, _hop(role, f"policy attached to role {role.name}")]
-                path.extend(
-                    _hop(compute, f"{compute.type} carries role {role.id}")
-                    for compute in graph.compute_for_role(role)
-                )
-                out.append(_finding(meta, role.id, path))
+        _emit_exp004_node(graph, meta, out, node)
+
+
+def _emit_exp004_node(
+    graph: _Graph, meta: RuleMeta, out: list[Finding], node: NodeRecord
+) -> None:
+    roles = graph.roles_for_policy_node(node)
+    for statement in graph.statements(node.id):
+        if not _exp004_statement_matches(statement):
+            continue
+        first = _exp004_path_statement(statement, node.id)
+        if not roles:
+            out.append(_finding(meta, node.id, [first]))
+            continue
+        for role in roles:
+            path = [first, _hop(role, f"policy attached to role {role.name}")]
+            path.extend(
+                _hop(compute, f"{compute.type} carries role {role.id}")
+                for compute in graph.compute_for_role(role)
+            )
+            out.append(_finding(meta, _exp004_anchor(node, role), path))
 
 
 def _rule_exp005(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -1364,31 +1522,94 @@ def _rule_hrd001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     )
 
 
+WORST_CASE_NOTE = "(value unresolved; assumed worst case)"
+
+
+def _choice_unresolved(value: Any) -> bool:
+    if value is values.UNRESOLVED or value is None:
+        return True
+    return isinstance(value, str) and "${" in value
+
+
+def _bool_choice_unresolved(value: Any) -> bool:
+    if _choice_unresolved(value):
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in ("true", "false")
+    return not isinstance(value, bool)
+
+
+def _choice_true(value: Any) -> bool:
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().lower() == "true"
+
+
+def _uncertain_choices(
+    choices: list[Any], *, boolean: bool = False
+) -> bool:
+    probe = _bool_choice_unresolved if boolean else _choice_unresolved
+    return (
+        not choices
+        or len(choices) > 1
+        or any(probe(choice) for choice in choices)
+    )
+
+
 def _rule_hrd002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for rds in graph.nodes:
         if rds.kind != "resource" or rds.type not in RDS_TYPES:
             continue
-        value = rds.attrs.get("storage_encrypted")
-        if value is True:
+        if "storage_encrypted" not in rds.attrs:
+            out.append(
+                _finding(
+                    meta,
+                    rds.id,
+                    [_hop(rds, "storage_encrypted is false or missing")],
+                )
+            )
             continue
-        if value not in (False, None):
+        choices = graph.resolve_choices(rds, rds.attrs["storage_encrypted"])
+        risky = any(not _choice_true(choice) for choice in choices)
+        uncertain = _uncertain_choices(choices)
+        if not risky and not uncertain:
             continue
-        line = rds.start_line
-        if "storage_encrypted" in rds.attrs:
-            line = graph.line_for_attr(rds, "storage_encrypted")
+        if uncertain:
+            graph.note_unknown(rds, "storage_encrypted unresolved")
+        why = "storage_encrypted is false or missing"
+        if uncertain:
+            why = f"{why} {WORST_CASE_NOTE}"
         out.append(
             _finding(
                 meta,
                 rds.id,
-                [_hop(rds, "storage_encrypted is false or missing", line)],
+                [
+                    _hop(
+                        rds,
+                        why,
+                        graph.line_for_attr(rds, "storage_encrypted"),
+                    )
+                ],
             )
         )
 
 
 def _rule_hrd003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for node in graph.nodes:
-        if node.kind != "resource" or node.attrs.get("publicly_accessible") is not True:
+        if node.kind != "resource" or "publicly_accessible" not in node.attrs:
             continue
+        choices = graph.resolve_choices(
+            node, node.attrs["publicly_accessible"]
+        )
+        risky = any(_choice_true(choice) for choice in choices)
+        uncertain = _uncertain_choices(choices)
+        if not risky and not uncertain:
+            continue
+        if uncertain:
+            graph.note_unknown(node, "publicly_accessible unresolved")
+        why = "publicly_accessible = true"
+        if uncertain:
+            why = f"publicly_accessible may be true {WORST_CASE_NOTE}"
         out.append(
             _finding(
                 meta,
@@ -1396,7 +1617,7 @@ def _rule_hrd003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                 [
                     _hop(
                         node,
-                        "publicly_accessible = true",
+                        why,
                         graph.line_for_attr(node, "publicly_accessible"),
                     )
                 ],
@@ -1445,42 +1666,45 @@ def _tls_policy_allowed(
     return any(pattern.match(policy) for pattern in patterns)
 
 
+def _protocol_requires_tls(choices: list[Any]) -> bool:
+    for choice in choices:
+        if choice is values.UNRESOLVED or not isinstance(choice, str):
+            return True
+        if "${" in choice:
+            return True
+        if choice.upper() in ("HTTPS", "TLS"):
+            return True
+    return False
+
+
 def _check_lb_listener(
     graph: _Graph, node: NodeRecord, meta: RuleMeta, out: list[Finding]
 ) -> None:
     raw_policy = node.attrs.get("ssl_policy")
-    policy = (
-        graph.resolve_value(node, raw_policy)
-        if raw_policy is not None
-        else None
-    )
-    protocol = graph.resolve_value(node, node.attrs.get("protocol"))
-    if policy is None:
-        if protocol in ("HTTPS", "TLS"):
-            out.append(
-                _finding(
-                    meta,
-                    node.id,
-                    [
-                        _hop(
-                            node,
-                            "HTTPS/TLS listener has no ssl_policy",
-                            graph.line_for_attr(node, "ssl_policy"),
-                        )
-                    ],
-                )
-            )
+    if raw_policy is None:
+        _check_missing_lb_policy(graph, node, meta, out)
         return
-    if policy is values.UNRESOLVED:
+    choices = graph.resolve_choices(node, raw_policy)
+    unsafe = [
+        choice
+        for choice in choices
+        if isinstance(choice, str)
+        and not _choice_unresolved(choice)
+        and not _tls_policy_allowed(choice, TLS_POLICY_PATTERNS)
+    ]
+    unresolved = any(_choice_unresolved(choice) for choice in choices)
+    uncertain = unresolved or len(choices) > 1
+    if unsafe:
+        policy = unsafe[0]
+        why = f"ssl_policy {policy} is outside the TLS 1.2+ allowlist"
+        if uncertain:
+            why = f"{why} {WORST_CASE_NOTE}"
+    elif uncertain:
+        why = f"ssl_policy could not be verified as TLS 1.2+ {WORST_CASE_NOTE}"
+    else:
+        return
+    if uncertain:
         graph.note_unknown(node, "ssl_policy unresolved")
-        return
-    if isinstance(policy, str) and "${" in policy:
-        graph.note_unknown(node, "ssl_policy unresolved")
-        return
-    if not isinstance(policy, str):
-        return
-    if _tls_policy_allowed(policy, TLS_POLICY_PATTERNS):
-        return
     out.append(
         _finding(
             meta,
@@ -1488,10 +1712,32 @@ def _check_lb_listener(
             [
                 _hop(
                     node,
-                    f"ssl_policy {policy} is outside the TLS 1.2+ allowlist",
+                    why,
                     graph.line_for_attr(node, "ssl_policy"),
                 )
             ],
+        )
+    )
+
+
+def _check_missing_lb_policy(
+    graph: _Graph, node: NodeRecord, meta: RuleMeta, out: list[Finding]
+) -> None:
+    choices = graph.resolve_choices(node, node.attrs.get("protocol"))
+    if not _protocol_requires_tls(choices):
+        return
+    uncertain = _uncertain_choices(choices) or any(
+        not isinstance(choice, str) for choice in choices
+    )
+    why = "HTTPS/TLS listener has no ssl_policy"
+    if uncertain:
+        why = f"{why} {WORST_CASE_NOTE}"
+        graph.note_unknown(node, "protocol unresolved")
+    out.append(
+        _finding(
+            meta,
+            node.id,
+            [_hop(node, why, graph.line_for_attr(node, "ssl_policy"))],
         )
     )
 

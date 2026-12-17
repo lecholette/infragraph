@@ -142,10 +142,10 @@ def test_g_iam_interpolation_and_policy_attachment(tmp_path: Path) -> None:
     assert trust
     assert "222233334444" in " ".join(hop.why for hop in trust[0].path)
     exp004 = _by_rule(result, "EXP004")
-    attached = [f for f in exp004 if f.anchor == "aws_iam_role.worker"]
+    attached = [f for f in exp004 if f.anchor == "aws_iam_policy.admin"]
     assert attached
     assert any(
-        "aws_iam_policy.admin" in {hop.node for hop in f.path}
+        "aws_iam_role.worker" in {hop.node for hop in f.path}
         for f in attached
     )
 
@@ -190,3 +190,147 @@ def test_i_cli_allowlisted_flag_does_not_swallow_flag_value(
         out = capsys.readouterr().out
         for secret in CLI_SECRETS:
             assert secret not in out
+
+
+def test_j_cidr_conditional_lookup_and_comprehension(tmp_path: Path) -> None:
+    result = _evaluate("j_phase9b_cidrs", tmp_path)
+    exp001 = _by_rule(result, "EXP001")
+    anchors = {finding.anchor for finding in exp001}
+    assert {
+        "aws_db_instance.cond_db",
+        "aws_db_instance.lookup_db",
+        "aws_db_instance.comprehension_db",
+    } <= anchors
+    for finding in exp001:
+        why = " ".join(hop.why for hop in finding.path)
+        assert "${" not in why
+        assert "0.0.0.0/0" in why
+
+
+def test_k_module_tls_conditional_lookup_foreach_and_unknown(
+    tmp_path: Path,
+) -> None:
+    result = _evaluate("k_module_tls_variants", tmp_path)
+    hrd005 = _by_rule(result, "HRD005")
+    by_anchor = {finding.anchor: finding for finding in hrd005}
+    assert {
+        "module.listener.aws_lb_listener.https",
+        "module.foreach_listener.aws_lb_listener.https",
+        "module.unknown_listener.aws_lb_listener.https",
+    } <= set(by_anchor)
+    unknown = " ".join(
+        hop.why
+        for hop in by_anchor["module.unknown_listener.aws_lb_listener.https"].path
+    )
+    assert "(value unresolved; assumed worst case)" in unknown
+
+
+def test_l_eks_foreach_ingress_reports_instance_address(
+    tmp_path: Path,
+) -> None:
+    result = _evaluate("l_eks_foreach_ingress", tmp_path)
+    findings = [
+        finding
+        for finding in _by_rule(result, "EXP001")
+        if finding.anchor == "aws_eks_cluster.eks"
+    ]
+    assert len(findings) == 1
+    address = 'aws_vpc_security_group_ingress_rule.api["probes"]'
+    path_nodes = {hop.node for hop in findings[0].path}
+    assert address in path_nodes
+    assert address in findings[0].to_dict()["contributing_rules"]
+    assert all("metrics" not in node for node in path_nodes)
+
+
+def test_m_redis_cidrsubnet_format_and_positional_format(
+    tmp_path: Path,
+) -> None:
+    result = _evaluate("m_redis_cidrsubnet", tmp_path)
+    anchors = {finding.anchor for finding in _by_rule(result, "EXP001")}
+    assert {
+        "aws_elasticache_cluster.redis",
+        "aws_elasticache_replication_group.redis",
+    } <= anchors
+    for finding in _by_rule(result, "EXP001"):
+        why = " ".join(hop.why for hop in finding.path)
+        assert "${" not in why
+        assert "0.0.0.0/0" in why
+
+
+def test_n_exp001_lists_every_contributing_rule_and_port_group(
+    tmp_path: Path,
+) -> None:
+    result = _evaluate("n_exp001_multi_rules", tmp_path)
+    exp001 = _by_rule(result, "EXP001")
+    db_findings = [f for f in exp001 if f.anchor == "aws_db_instance.db"]
+    assert len(db_findings) == 1
+    db_finding = db_findings[0]
+    rule_nodes = [
+        hop.node for hop in db_finding.path if "ingress_rule" in hop.node
+    ]
+    assert rule_nodes == [
+        "aws_vpc_security_group_ingress_rule.alpha",
+        "aws_vpc_security_group_ingress_rule.beta",
+        "aws_vpc_security_group_ingress_rule.gamma",
+    ]
+    payload = db_finding.to_dict()
+    assert payload["contributing_rules"] == rule_nodes
+    assert all(1 <= hop.line for hop in db_finding.path)
+
+    v6_findings = [f for f in exp001 if f.anchor == "aws_db_instance.v6_db"]
+    assert len(v6_findings) == 1
+    v6_finding = v6_findings[0]
+    v6_nodes = {
+        hop.node for hop in v6_finding.path if "ingress_rule" in hop.node
+    }
+    assert v6_nodes == {
+        "aws_vpc_security_group_ingress_rule.v6_lo",
+        "aws_vpc_security_group_ingress_rule.v6_hi",
+    }
+    assert set(v6_finding.to_dict()["contributing_rules"]) == v6_nodes
+    assert v6_finding.severity == "high"
+
+    port_findings = [f for f in exp001 if f.anchor == "aws_eks_cluster.ports"]
+    assert len(port_findings) == 3
+    port_rules = {
+        rule
+        for finding in port_findings
+        for rule in finding.to_dict()["contributing_rules"]
+    }
+    assert port_rules == {
+        "aws_vpc_security_group_ingress_rule.p22",
+        "aws_vpc_security_group_ingress_rule.p80",
+        "aws_vpc_security_group_ingress_rule.p443",
+    }
+
+
+def test_p_customer_policy_attachment_anchors_policy_node(
+    tmp_path: Path,
+) -> None:
+    result = _evaluate("p_customer_policy_attachment", tmp_path)
+    exp004 = _by_rule(result, "EXP004")
+    policy_findings = [
+        f for f in exp004 if f.anchor == "aws_iam_policy.archive"
+    ]
+    assert policy_findings
+    path_nodes = {hop.node for hop in policy_findings[0].path}
+    assert "aws_iam_role.archive" in path_nodes
+    assert all(f.anchor == "aws_iam_policy.archive" for f in exp004)
+
+
+def test_q_rds_cluster_local_selection_and_unknown_worst_case(
+    tmp_path: Path,
+) -> None:
+    result = _evaluate("q_rds_cluster_locals", tmp_path)
+    hrd002 = {f.anchor: f for f in _by_rule(result, "HRD002")}
+    hrd003 = {f.anchor: f for f in _by_rule(result, "HRD003")}
+    assert "aws_rds_cluster.database" in hrd002
+    assert "aws_rds_cluster.database" in hrd003
+    assert "aws_rds_cluster.unknown_values" in hrd002
+    assert "aws_rds_cluster.unknown_values" in hrd003
+    for rule_map, anchor in (
+        (hrd002, "aws_rds_cluster.unknown_values"),
+        (hrd003, "aws_rds_cluster.unknown_values"),
+    ):
+        why = " ".join(hop.why for hop in rule_map[anchor].path)
+        assert "(value unresolved; assumed worst case)" in why
