@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.store import NodeRecord
 
 
@@ -283,13 +284,17 @@ def _combine_resolution_lists(items: list[Resolution]) -> Resolution:
 
 
 class ValueResolver:
-    def __init__(self, by_id: dict[str, NodeRecord]) -> None:
+    def __init__(
+        self, by_id: dict[str, NodeRecord], root_tfvars: dict[str, Any] | None = None
+    ) -> None:
         self.by_id = by_id
+        self.root_tfvars = root_tfvars or {}
         self._steps = 0
         self._limit_reason = ""
         self._local_cache: dict[tuple[str, str], Resolution] = {}
         self._var_cache: dict[tuple[str, str], Resolution] = {}
         self._output_cache: dict[tuple[str, str], Resolution] = {}
+        self._module_env_stack: list[tuple[str, dict[str, Any]]] = []
 
     def resolve(self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None) -> Resolution:
         self._steps, self._limit_reason = 0, ""
@@ -602,10 +607,47 @@ class ValueResolver:
         return resolved(AccountIdHole(f"data.aws_caller_identity.{data_name}.account_id"))
 
     def _eval_module_output(self, node: NodeRecord, steps: list[tuple[str, str]], env: dict[str, Any], depth: int) -> Resolution:
-        if len(steps) < 2 or (steps[0][0], steps[1][0]) != ("attr", "attr"):
-            return failed("unknown value")
-        value = self._lookup_output(node, steps[0][1], steps[1][1], depth + 1)
-        return self._apply_chain(value, steps[2:], node, env, depth)
+        if len(steps) < 2 or steps[0][0] != "attr": return failed("unknown value")
+        plan = self._module_index_plan(node, steps, env, depth + 1)
+        if isinstance(plan, Resolution): return plan
+        extra_env, index = plan
+        if index >= len(steps) or steps[index][0] != "attr": return failed("unknown value")
+        value = self._module_output_value(node, steps[0][1], steps[index][1], extra_env, depth + 1)
+        return self._apply_chain(value, steps[index + 1:], node, env, depth)
+
+    def _module_index_plan(self, node: NodeRecord, steps: list[tuple[str, str]], env: dict[str, Any], depth: int) -> tuple[dict[str, Any] | None, int] | Resolution:
+        if steps[1][0] != "index": return None, 1
+        raw_index = steps[1][1]
+        result = self._eval_expr(node, raw_index, env, depth) if raw_index else failed("unknown value")
+        if result.unresolved: return failed(result.reason)
+        if len(result.values) != 1: return failed("unknown module instance")
+        module_id = join_id(node.module_path, f"module.{steps[0][1]}")
+        extra_env, reason = self._select_module_env(self.by_id.get(module_id), str(result.values[0]), depth)
+        return failed(reason) if reason else (extra_env, 2)
+
+    def _module_output_value(self, node: NodeRecord, module_name: str, output_name: str, extra_env: dict[str, Any] | None, depth: int) -> Resolution:
+        if extra_env is None: return self._lookup_output(node, module_name, output_name, depth)
+        module_id = join_id(node.module_path, f"module.{module_name}")
+        self._module_env_stack.append((module_id, extra_env))
+        try: return self._lookup_output_instance(node, module_name, output_name, depth)
+        finally: self._module_env_stack.pop()
+
+    def _select_module_env(self, module: NodeRecord | None, label: str, depth: int) -> tuple[dict[str, Any], str]:
+        if module is None: return {}, "unknown module instance"
+        if module.attrs.get("for_each") is None and module.attrs.get("count") is None: return {}, ""
+        envs, reason = self._module_envs(module, depth + 1)
+        if reason: return {}, reason
+        for candidate in envs:
+            if self._env_label(candidate) == label: return candidate, ""
+        return {}, "unknown module instance"
+
+    def _env_label(self, env: dict[str, Any]) -> str | None:
+        each, count = env.get("each"), env.get("count")
+        if isinstance(each, dict) and "key" in each: return str(each["key"])
+        return str(count["index"]) if isinstance(count, dict) and "index" in count else None
+
+    def _active_module_env(self, module_path: str) -> dict[str, Any] | None:
+        return next((env for module_id, env in reversed(self._module_env_stack) if module_id == module_path), None)
 
     def _apply_chain(self, value: Resolution, steps: list[tuple[str, str]], node: NodeRecord, env: dict[str, Any], depth: int) -> Resolution:
         current = value
@@ -665,18 +707,25 @@ class ValueResolver:
 
     def _lookup_var(self, node: NodeRecord, name: str, depth: int) -> Resolution:
         target = self.by_id.get(join_id(node.module_path, f"var.{name}"))
-        if target is None or target.kind != "variable":
-            return failed("unknown value")
+        if target is None or target.kind != "variable": return failed("unknown value")
+        active_env = self._active_module_env(target.module_path) if target.module_path else None
+        if active_env is not None: return self._module_input_var(target, name, active_env, depth + 1)
         key = (target.module_path, name)
         cached = self._var_cache.get(key)
-        if cached is not None:
-            return cached
+        if cached is not None: return cached
+        return self._store_memo(self._var_cache, key, self._resolve_var_target(target, name, depth + 1))
+
+    def _module_input_var(self, target: NodeRecord, name: str, env: dict[str, Any], depth: int) -> Resolution:
+        module = self.by_id.get(target.module_path)
+        if module is None or name not in module.attrs: return self._variable_default(target, depth + 1)
+        return self._resolve_value(module, module.attrs[name], env, depth + 1)
+
+    def _resolve_var_target(self, target: NodeRecord, name: str, depth: int) -> Resolution:
         module = self.by_id.get(target.module_path) if target.module_path else None
-        if module is not None and name in module.attrs:
-            result = self._module_variable(module, name, depth)
-        else:
-            result = self._variable_default(target, depth + 1)
-        return self._store_memo(self._var_cache, key, result)
+        if module is not None and name in module.attrs: return self._module_variable(module, name, depth)
+        if not target.module_path and name in self.root_tfvars:
+            return self._resolve_value(target, self.root_tfvars[name], {}, depth + 1)
+        return self._variable_default(target, depth + 1)
 
     def _module_variable(self, module: NodeRecord, name: str, depth: int) -> Resolution:
         envs, reason = self._module_envs(module, depth + 1)
@@ -700,7 +749,9 @@ class ValueResolver:
         return [{}], ""
 
     def _expansion_envs(self, module: NodeRecord, raw: Any, builder: Callable[[Any], list[dict[str, Any]]], depth: int, fallback: str) -> tuple[list[dict[str, Any]], str]:
-        result = self._resolve_value(module, raw, {}, depth + 1)
+        result = self._resolve_value(
+            module, raw, self._active_module_env(module.module_path) or {}, depth + 1
+        )
         if result.unresolved:
             return [], result.reason
         envs: list[dict[str, Any]] = []
@@ -718,14 +769,13 @@ class ValueResolver:
 
     def _lookup_local(self, node: NodeRecord, name: str, depth: int) -> Resolution:
         target = self.by_id.get(join_id(node.module_path, f"local.{name}"))
-        if target is None or target.kind != "local" or "value" not in target.attrs:
-            return failed("unknown local")
+        if target is None or target.kind != "local" or "value" not in target.attrs: return failed("unknown local")
+        active_env = self._active_module_env(target.module_path) if target.module_path else None
         key = (target.module_path, name)
-        cached = self._local_cache.get(key)
-        if cached is not None:
-            return cached
-        result = self._resolve_value(target, target.attrs["value"], {}, depth + 1)
-        return self._store_memo(self._local_cache, key, result)
+        cached = None if active_env is not None else self._local_cache.get(key)
+        if cached is not None: return cached
+        result = self._resolve_value(target, target.attrs["value"], active_env or {}, depth + 1)
+        return result if active_env is not None else self._store_memo(self._local_cache, key, result)
 
     def _lookup_output(self, node: NodeRecord, module_name: str, output_name: str, depth: int) -> Resolution:
         ident = f"module.{module_name}.output.{output_name}"
@@ -738,6 +788,24 @@ class ValueResolver:
             return cached
         result = self._resolve_value(target, target.attrs["value"], {}, depth + 1)
         return self._store_memo(self._output_cache, key, result)
+
+    def _lookup_output_instance(self, node: NodeRecord, module_name: str, output_name: str, depth: int) -> Resolution:
+        ident = f"module.{module_name}.output.{output_name}"
+        target = self.by_id.get(join_id(node.module_path, ident))
+        if target is None or target.kind != "output" or "value" not in target.attrs: return failed("unknown output")
+        return self._resolve_value(target, target.attrs["value"], self._active_module_env(target.module_path) or {}, depth + 1)
+
+    def zero_is_literal(self, node: NodeRecord, raw: Any) -> bool:
+        stack, seen = extract_refs(raw), set()
+        while stack:
+            ref = stack.pop()
+            if ref in seen: continue
+            seen.add(ref)
+            if not ref.startswith("local."): return False
+            target = self.by_id.get(join_id(node.module_path, f"local.{ref[6:]}"))
+            if target is None or "value" not in target.attrs: return False
+            stack.extend(extract_refs(target.attrs["value"]))
+        return True
 
 
 MAX_STATIC_INSTANCES = 512
@@ -806,19 +874,32 @@ def _iteration_zero(kind: str, candidate: Any) -> bool:
     return isinstance(candidate, (dict, list)) and not for_each_items(candidate)
 
 
+def _zero_expansion(
+    node: NodeRecord, raw: Any, result: Resolution, kind: str, resolver: ValueResolver
+) -> InstanceExpansion | None:
+    if not result.values or not all(_iteration_zero(kind, c) for c in result.values): return None
+    if resolver.zero_is_literal(node, raw): return InstanceExpansion(kind=kind, zero=True)
+    env = unknown_iter_env(kind, "value depends on a variable")
+    return InstanceExpansion(kind=kind, envs=(("", env),), unresolved=True, possible="value depends on a variable")
+
+
 def expand_instances(
     node: NodeRecord, resolver: ValueResolver
 ) -> InstanceExpansion:
     kind = _instance_kind(node)
     if not kind:
         return InstanceExpansion(envs=(("", {}),))
-    result = resolver.resolve(node, node.attrs.get(kind))
+    raw = node.attrs.get(kind)
+    result = resolver.resolve(node, raw)
     if result.unresolved:
         env = unknown_iter_env(kind, result.reason)
         return InstanceExpansion(
             kind=kind, envs=(("", env),), unresolved=True,
             possible="value unresolved",
         )
+    zero = _zero_expansion(node, raw, result, kind, resolver)
+    if zero is not None:
+        return zero
     envs: list[tuple[str, dict[str, Any]]] = []
     labels: list[str] = []
     total = 0
@@ -837,8 +918,6 @@ def expand_instances(
     return InstanceExpansion(
         kind=kind, labels=tuple(labels), envs=tuple(envs), total=total,
         possible="multiple candidates" if len(result.values) > 1 else "",
-        zero=bool(result.values)
-        and all(_iteration_zero(kind, c) for c in result.values),
     )
 
 

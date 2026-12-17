@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import hcl2
+from lark.exceptions import LarkError
 
 from infragraph_slicer import __version__
 from infragraph_slicer import cli_extractor, plan_ingest, store
@@ -660,6 +661,21 @@ def _reset_if_outdated(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _root_tfvars(root_path: Path) -> dict[str, Any]:
+    files = [root_path / n for n in ("terraform.tfvars", "terraform.tfvars.json") if (root_path / n).is_file()]
+    files += sorted(p for p in root_path.glob("*.auto.tfvars*") if p.name.endswith((".auto.tfvars", ".auto.tfvars.json")))
+    merged: dict[str, Any] = {}
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8")
+            data = json.loads(text) if path.suffix == ".json" else hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
+        except (OSError, json.JSONDecodeError, ValueError, LarkError):
+            continue
+        if isinstance(data, dict):
+            merged.update(_clean_dict(data))
+    return merged
+
+
 def sync_root(
     root: str | Path,
     db_path: str | Path,
@@ -690,6 +706,11 @@ def sync_root(
             plan_ingest.ingest_state(conn, state_path)
         store.set_meta(conn, "schema_version", str(store.SCHEMA_VERSION))
         store.set_meta(conn, "root", str(root_path))
+        store.set_meta(
+            conn,
+            "root_tfvars",
+            json.dumps(_root_tfvars(root_path), sort_keys=True),
+        )
         store.set_meta(
             conn, "synced_at", datetime.now(timezone.utc).isoformat(timespec="seconds")
         )

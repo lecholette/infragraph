@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import ipaddress
 import json
 import re
 import sqlite3
@@ -390,6 +391,15 @@ def _unique_nodes(nodes: list[NodeRecord]) -> list[NodeRecord]:
     return out
 
 
+def _load_root_tfvars(conn: sqlite3.Connection) -> dict[str, Any]:
+    raw = store.get_meta(conn, "root_tfvars")
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 class _Graph:
     def __init__(
         self, conn: sqlite3.Connection, accounts: Iterable[str] | None = None
@@ -414,7 +424,7 @@ class _Graph:
         self.plan_actions: dict[str, list[str]] = {}
         self.invokes = _invokes_map(conn)
         self._apply_plan_data(conn)
-        self.resolver = values.ValueResolver(self.by_id)
+        self.resolver = values.ValueResolver(self.by_id, _load_root_tfvars(conn))
         self._prune_zero_instances()
 
     def _prune_zero_instances(self) -> None:
@@ -1243,20 +1253,19 @@ class _Graph:
     def policy_statements(self, node: NodeRecord) -> list[iam.Statement]:
         return [s for _label, statements in self.instance_statement_sets(node) for s in statements]
 
-    def boundary_statements(self, principal: NodeRecord) -> list[iam.Statement] | None:
+    def boundary_policy(self, principal: NodeRecord) -> NodeRecord | None:
         if principal.type not in ("aws_iam_role", "aws_iam_user") or "permissions_boundary" not in principal.attrs: return None
         policies = [t for t in self.resolved_targets(principal, ("permissions_boundary",)) if t.type == "aws_iam_policy"]
-        return self.policy_statements(policies[0]) if len(policies) == 1 else None
+        return policies[0] if len(policies) == 1 else None
+
+    def boundary_statements(self, principal: NodeRecord) -> list[iam.Statement] | None:
+        policy = self.boundary_policy(principal)
+        return self.policy_statements(policy) if policy is not None else None
 
     def effective_state(self, principal: NodeRecord, owner: NodeRecord, actions: list[str], resource: str) -> str:
         nodes = _unique_nodes(self._policy_nodes_for_principal(principal) + self._policy_nodes_for_principal(owner))
         denies = [s for node in nodes for s in self.policy_statements(node) if s.effect == "Deny" or s.effect_unknown]
-        boundary = self.boundary_statements(owner)
-        if boundary is not None: denies.extend(s for s in boundary if s.effect == "Deny" or s.effect_unknown)
-        deny_state = _deny_statements_state(self, denies, actions, resource)
-        allow_state = "yes" if boundary is None else _boundary_state(boundary, actions, resource)
-        if "no" in (deny_state, allow_state): return "no"
-        return "maybe" if "maybe" in (deny_state, allow_state) else "yes"
+        return _deny_statements_state(self, denies, actions, resource)
 
     def principal_states(self, principal: NodeRecord, actions: list[str], resource: str) -> list[str]:
         return [self.effective_state(principal, owner, actions, resource) for owner in self.owner_principals(principal)]
@@ -1706,28 +1715,64 @@ def _sink_subnets(graph: _Graph, sink: NodeRecord) -> tuple[list[NodeRecord], bo
         _append_unique(subnets, targets)
     return subnets, unknown
 
-def _eip_public_state(graph: _Graph, sink: NodeRecord) -> str:
-    unknown = False
-    for node in graph.nodes:
-        attr = {"aws_eip": "instance", "aws_eip_association": "instance_id"}.get(node.type) if node.kind == "resource" else None
-        raw = node.attrs.get(attr) if attr else None
+def _eni_ids_from_sink(graph: _Graph, sink: NodeRecord) -> tuple[set[str], bool]:
+    ids, unknown = set(), False
+    for block in _as_dicts(sink.attrs.get("network_interface")):
+        raw = block.get("network_interface_id")
+        targets = [t for t in graph.resolved_refs(sink, raw) if t.type == "aws_network_interface"] if raw is not None else []
+        unknown = unknown or (raw is not None and not targets)
+        ids.update(t.id for t in targets)
+    return ids, unknown
+def _eni_ids_from_attachments(graph: _Graph, sink: NodeRecord) -> tuple[set[str], bool]:
+    ids, unknown = set(), False
+    for attach in graph.resources("aws_network_interface_attachment"):
+        raw_instance = attach.attrs.get("instance_id")
+        targets = graph.resolved_refs(attach, raw_instance) if raw_instance is not None else []
+        if raw_instance is not None and not targets: unknown = True
+        if not any(t.id == sink.id for t in targets): continue
+        raw_eni = attach.attrs.get("network_interface_id")
+        enis = [t for t in graph.resolved_refs(attach, raw_eni) if t.type == "aws_network_interface"] if raw_eni is not None else []
+        unknown = unknown or not enis
+        ids.update(t.id for t in enis)
+    return ids, unknown
+def _eip_matches_sink(graph: _Graph, node: NodeRecord, sink: NodeRecord, eni_ids: set[str]) -> tuple[bool, bool]:
+    attrs = ("instance", "network_interface") if node.type == "aws_eip" else ("instance_id", "network_interface_id")
+    matched = uncertain = False
+    for attr in attrs:
+        raw = node.attrs.get(attr)
         if raw is None: continue
         targets = graph.resolved_refs(node, raw)
-        if any(t.id == sink.id for t in targets): return "true"
-        if not targets: unknown = True
+        if not targets: uncertain = True; continue
+        if any(t.id == sink.id or (t.type == "aws_network_interface" and t.id in eni_ids) for t in targets): matched = True
+        elif any(t.type == "aws_network_interface" for t in targets): uncertain = True
+    return matched, uncertain
+def _eip_public_state(graph: _Graph, sink: NodeRecord) -> str:
+    sink_ids, sink_unknown = _eni_ids_from_sink(graph, sink)
+    attach_ids, attach_unknown = _eni_ids_from_attachments(graph, sink)
+    eni_ids, unknown = sink_ids | attach_ids, sink_unknown or attach_unknown
+    for node in graph.nodes:
+        if node.kind != "resource" or node.type not in ("aws_eip", "aws_eip_association"): continue
+        matched, uncertain = _eip_matches_sink(graph, node, sink, eni_ids)
+        if matched: return "true"
+        unknown = unknown or uncertain
     return "unknown" if unknown else "false"
-
 def _ipv6_present(attr: str, value: Any) -> bool:
     return (isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0) if attr == "ipv6_address_count" else bool(value.strip()) if isinstance(value, str) else isinstance(value, list) and any(value)
 
-def _ipv6_state(graph: _Graph, sink: NodeRecord) -> str:
+def _instance_ipv6_states(graph: _Graph, sink: NodeRecord) -> list[str]:
     states: list[str] = []
     for attr in ("ipv6_address_count", "ipv6_addresses"):
         raw = sink.attrs.get(attr)
         if raw is None: continue
         result = graph.resolve_value(sink, raw)
-        if result.unresolved or len(result.values) != 1: states.append("unknown"); continue
-        states.append("true" if _ipv6_present(attr, result.values[0]) else "false")
+        states.append("unknown" if result.unresolved or len(result.values) != 1 else "true" if _ipv6_present(attr, result.values[0]) else "false")
+    return states
+def _subnet_ipv6_states(graph: _Graph, subnet: NodeRecord) -> list[str]:
+    return [_bool_state(graph, subnet, subnet.attrs[a], False) for a in ("assign_ipv6_address_on_creation", "ipv6_native") if subnet.attrs.get(a) is not None]
+def _ipv6_state(graph: _Graph, sink: NodeRecord, subnets: list[NodeRecord], unknown: bool) -> str:
+    states = _instance_ipv6_states(graph, sink)
+    for subnet in subnets: states.extend(_subnet_ipv6_states(graph, subnet))
+    if unknown or not subnets: states.append("unknown")
     return _any_state(states) if states else "false"
 def _route_tables(graph: _Graph, assoc: NodeRecord) -> list[NodeRecord]:
     raw = assoc.attrs.get("route_table_id")
@@ -1773,18 +1818,58 @@ def _effective_route_tables(graph: _Graph, subnet: NodeRecord) -> tuple[list[Nod
     main_unknown = _any_unresolved(graph, graph.resources("aws_main_route_table_association"), "vpc_id")
     return _unique_nodes(tables), unknown or assoc_unknown or main_unknown
 
+def _parse_networks(raw_values: list[Any]) -> tuple[list[Any], bool]:
+    networks, unknown = [], False
+    for value in raw_values:
+        try: networks.append(ipaddress.ip_network(str(value).strip(), strict=False))
+        except ValueError: unknown = True
+    return networks, unknown
+def _vpc_cidr_raws(graph: _Graph, vpc: NodeRecord, ipv6: bool) -> list[Any]:
+    cidr_attr = "ipv6_cidr_block" if ipv6 else "cidr_block"
+    raws = [vpc.attrs[cidr_attr]] if vpc.attrs.get(cidr_attr) is not None else []
+    if not ipv6: return raws
+    return raws + [a.attrs["ipv6_cidr_block"] for a in graph.resources("aws_vpc_ipv6_cidr_block_association") if _refs_to(graph, a, "vpc_id", vpc) and a.attrs.get("ipv6_cidr_block") is not None]
+def _resolved_network_list(graph: _Graph, node: NodeRecord, raws: list[Any]) -> tuple[list[Any], bool]:
+    networks, unknown = [], False
+    for raw in raws:
+        result = graph.resolve_value(node, raw)
+        if result.unresolved: unknown = True; continue
+        parsed, bad = _parse_networks(list(result.values))
+        networks.extend(parsed); unknown = unknown or bad
+    return networks, unknown
+def _route_owner_tables(graph: _Graph, owner: NodeRecord) -> list[NodeRecord]:
+    if owner.type in ("aws_route_table", "aws_default_route_table"): return [owner]
+    raw = owner.attrs.get("route_table_id")
+    return [t for t in graph.resolved_refs(owner, raw) if t.type in ("aws_route_table", "aws_default_route_table")] if owner.type == "aws_route" and raw is not None else []
+def _route_vpc_networks(graph: _Graph, owner: NodeRecord, ipv6: bool) -> tuple[list[Any], bool]:
+    tables = _route_owner_tables(graph, owner)
+    if not tables: return [], True
+    networks, unknown = [], False
+    for table in tables:
+        raw = table.attrs.get("vpc_id")
+        vpcs = [t for t in graph.resolved_refs(table, raw) if t.type == "aws_vpc"] if raw is not None else []
+        if not vpcs: unknown = True; continue
+        for vpc in vpcs:
+            raws = _vpc_cidr_raws(graph, vpc, ipv6)
+            vpc_networks, vpc_unknown = _resolved_network_list(graph, vpc, raws) if raws else ([], not ipv6)
+            networks.extend(vpc_networks); unknown = unknown or vpc_unknown
+    return networks, unknown
+def _destination_state(value: Any, vpc_networks: list[Any], vpc_unknown: bool) -> str:
+    try: network = ipaddress.ip_network(str(value).strip(), strict=False)
+    except ValueError: return "unknown"
+    if any(network.version == v.version and network.subnet_of(v) for v in vpc_networks): return "false"
+    return "unknown" if vpc_unknown else "true"
 def _route_default_state(graph: _Graph, owner: NodeRecord, route: Mapping[str, Any], ipv6: bool) -> str:
     keys = ("destination_ipv6_cidr_block", "ipv6_cidr_block") if ipv6 else ("destination_cidr_block", "cidr_block")
     raw = next((route.get(k) for k in keys if route.get(k) is not None), None)
-    if raw is None: return "false"
+    if raw is None or route.get("gateway_id") is None: return "false"
+    targets = graph.resolved_refs(owner, route["gateway_id"])
+    if not targets: return "unknown"
+    if not any(t.type == "aws_internet_gateway" for t in targets): return "false"
     result = graph.resolve_value(owner, raw)
     if result.unresolved: return "unknown"
-    prefix = "::/0" if ipv6 else "0.0.0.0/0"
-    if not any(str(v).strip() == prefix for v in result.values): return "false"
-    if route.get("gateway_id") is None: return "false"
-    targets = graph.resolved_refs(owner, route["gateway_id"])
-    if any(t.type == "aws_internet_gateway" for t in targets): return "true"
-    return "false" if targets else "unknown"
+    vpc_networks, vpc_unknown = _route_vpc_networks(graph, owner, ipv6)
+    return _any_state([_destination_state(v, vpc_networks, vpc_unknown) for v in result.values])
 
 def _route_table_state(graph: _Graph, table: NodeRecord, ipv6: bool) -> str:
     entries = [(table, r) for r in _as_dicts(table.attrs.get("route")) if isinstance(r, dict)] + [(n, n.attrs) for n in graph.resources("aws_route") if _refs_to(graph, n, "route_table_id", table)]
@@ -1809,7 +1894,7 @@ def _instance_path_state(graph: _Graph, sink: NodeRecord) -> str:
         _bool_state(graph, sink, sink.attrs.get("associate_public_ip_address"), False),
         _eip_public_state(graph, sink), _any_state(public),
     ])
-    v6 = _ipv6_state(graph, sink)
+    v6 = _ipv6_state(graph, sink, subnets, unknown)
     return _any_state([
         _all_state([v4, _sink_route_state(graph, subnets, unknown, False)]),
         _all_state([v6, _sink_route_state(graph, subnets, unknown, True)]),
@@ -2696,6 +2781,27 @@ def _principal_effective_state(
     return "maybe" if "maybe" in states else "no"
 
 
+def _owner_boundary_policy(graph: _Graph, owner: NodeRecord, actions: list[str], resource: str) -> NodeRecord | None:
+    policy = graph.boundary_policy(owner)
+    if policy is None: return None
+    statements = graph.policy_statements(policy)
+    denies = [s for s in statements if s.effect == "Deny" or s.effect_unknown]
+    if _boundary_state(statements, actions, resource) != "no" and _deny_statements_state(graph, denies, actions, resource) != "no":
+        return None
+    return policy
+def _boundary_limit_hops(graph: _Graph, principals: list[NodeRecord], actions: list[str], resource: str) -> list[Hop]:
+    if not principals: return []
+    policies: dict[str, NodeRecord] = {}
+    for principal in principals:
+        owners = graph.owner_principals(principal)
+        if not owners: return []
+        for owner in owners:
+            policy = _owner_boundary_policy(graph, owner, actions, resource)
+            if policy is None: return []
+            policies[policy.id] = policy
+    return [Hop(p.id, p.file, p.start_line, f"effective access limited by permissions boundary {p.id}") for p in policies.values()]
+
+
 def _rule_exp004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for node in graph.nodes:
         if node.kind != "resource":
@@ -2735,6 +2841,7 @@ def _emit_exp004_statement(
         out.append(_finding(meta, anchor, [first], possible=possible))
         return
     actions = _risky_actions(statement)
+    boundary_hops = _boundary_limit_hops(graph, principals, actions, "*")
     for principal in principals:
         state = _principal_effective_state(graph, principal, actions, "*")
         if state == "no":
@@ -2745,6 +2852,7 @@ def _emit_exp004_statement(
                 _hop(compute, f"{compute.type} carries role {principal.id}")
                 for compute in graph.compute_for_role(principal)
             )
+        path.extend(boundary_hops)
         anchor = _exp004_anchor(node, principal)
         if label:
             anchor = _instance_address(anchor, label)
@@ -2803,8 +2911,10 @@ def _emit_exp005(
         node.id, statement.file, statement.line,
         _statement_why(statement, "Allow iam:PassRole on Resource '*'"),
     )
+    path = [hop]
+    path.extend(_boundary_limit_hops(graph, principals, ["iam:PassRole"], "*"))
     anchor = _instance_address(node.id, label) if label else node.id
-    out.append(_finding(meta, anchor, [hop], possible=possible))
+    out.append(_finding(meta, anchor, path, possible=possible))
 
 
 # --- hardening rules ------------------------------------------------------

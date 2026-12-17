@@ -34,19 +34,28 @@ def _anchors(result: ExposureResult, rule_id: str) -> set[str]:
 
 def test_zero_instance_resources_produce_no_findings(tmp_path: Path) -> None:
     result = _evaluate_fixture("p8b_zero_instances_pos", tmp_path)
-    assert not (
-        _rule_ids(result)
-        & {
-            "EXP001",
-            "EXP002",
-            "EXP003",
-            "EXP004",
-            "EXP005",
-            "EXP007",
-            "HRD001",
-            "HRD006",
-        }
-    )
+    tracked = {
+        "EXP001",
+        "EXP002",
+        "EXP003",
+        "EXP004",
+        "EXP005",
+        "EXP007",
+        "HRD001",
+        "HRD006",
+    }
+    conditional = [
+        finding
+        for finding in result.findings
+        if finding.rule_id in tracked and finding.anchor == "aws_s3_bucket.conditional"
+    ]
+    assert {finding.rule_id for finding in conditional} == {"HRD001", "HRD006"}
+    assert {finding.confidence for finding in conditional} == {"possible"}
+    assert {
+        finding.anchor
+        for finding in result.findings
+        if finding.rule_id in tracked
+    } == {"aws_s3_bucket.conditional"}
 
 
 def test_unresolved_count_and_for_each_keep_possible_findings(

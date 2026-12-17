@@ -57,8 +57,11 @@ def test_item2_notprincipal_foreign_keeps_finding(tmp_path: Path) -> None:
 
 def test_item3_boundary_narrows_role_permissions(tmp_path: Path) -> None:
     result = _evaluate_fixture("p8c_item3_pos", tmp_path)
-    assert _by_rule(result, "EXP004") == []
-    assert _by_rule(result, "EXP005") == []
+    exp004 = _by_rule(result, "EXP004")
+    exp005 = _by_rule(result, "EXP005")
+    assert {finding.confidence for finding in exp004 + exp005} == {"confirmed"}
+    expected_why = "effective access limited by permissions boundary aws_iam_policy.boundary"
+    assert {hop.why for finding in exp004 + exp005 for hop in finding.path} >= {expected_why}
 
 
 def test_item3_unresolved_managed_boundary_keeps_findings(
