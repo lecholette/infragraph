@@ -234,21 +234,33 @@ def _collect_providers(
     return nodes
 
 
-def load_registry_modules(root_path: Path) -> dict[str, Path]:
-    """Map modules.json Key -> absolute Dir (written by terraform/tofu init)."""
+def _normalize_source(source: str) -> str:
+    """Canonical form for comparing a .tf module source with a modules.json Source."""
+    s = source.strip()
+    for host in ("registry.terraform.io/", "registry.opentofu.org/"):
+        if s.startswith(host):
+            s = s[len(host) :]
+    return s
+
+
+def load_registry_modules(root_path: Path) -> dict[str, tuple[Path, str]]:
+    """Map modules.json Key -> (absolute Dir, Source) (written by terraform/tofu init).
+
+    Only entries whose Dir stays inside <root>/.terraform/modules are trusted."""
     manifest = root_path / ".terraform" / "modules" / "modules.json"
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     entries = data.get("Modules") if isinstance(data, dict) else None
-    out: dict[str, Path] = {}
+    allowed = (root_path / ".terraform" / "modules").resolve()
+    out: dict[str, tuple[Path, str]] = {}
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict) or not entry.get("Key") or not entry.get("Dir"):
             continue
         target = (root_path / str(entry["Dir"])).resolve()
-        if target.is_dir():
-            out[str(entry["Key"])] = target
+        if target.is_dir() and target.is_relative_to(allowed):
+            out[str(entry["Key"])] = (target, str(entry.get("Source") or ""))
     return out
 
 
@@ -262,7 +274,7 @@ def _collect_modules(
     rel_path: str,
     base_dir: Path,
     diagnostics: list[DiagnosticRecord],
-    registry: dict[str, Path] | None = None,
+    registry: dict[str, tuple[Path, str]] | None = None,
 ) -> list[NodeRecord]:
     nodes: list[NodeRecord] = []
     for block in blocks or []:
@@ -276,9 +288,13 @@ def _collect_modules(
             attrs["source"] = source_str
             remote = _is_remote_source(source_str)
             mapped = (registry or {}).get(_module_key(_join(prefix, f"module.{name}")))
-            if remote and mapped is not None:
+            if (
+                remote
+                and mapped is not None
+                and _normalize_source(mapped[1]) == _normalize_source(source_str)
+            ):
                 attrs["registry_source"] = source_str
-                rel_dir = os.path.relpath(mapped, base_dir)
+                rel_dir = os.path.relpath(mapped[0], base_dir)
                 source_str = rel_dir if rel_dir.startswith("..") else f"./{rel_dir}"
                 attrs["source"] = source_str
                 remote = False
@@ -303,6 +319,15 @@ def _collect_modules(
                         f"remote module source not fetched: {source_str}",
                     )
                 )
+            elif _outside_repo(base_dir, base_dir / source_str):
+                diagnostics.append(
+                    DiagnosticRecord(
+                        rel_path,
+                        node.start_line,
+                        "MODULE_OUTSIDE_REPO",
+                        f"module source outside the enclosing repository, not followed: {source_str}",
+                    )
+                )
             elif not (base_dir / source_str).resolve().is_dir():
                 diagnostics.append(
                     DiagnosticRecord(
@@ -319,7 +344,7 @@ def parse_tf_file(
     path: Path,
     rel_path: str,
     module_prefix: str,
-    registry: dict[str, Path] | None = None,
+    registry: dict[str, tuple[Path, str]] | None = None,
 ) -> tuple[list[NodeRecord], list[DiagnosticRecord]]:
     """Parse one .tf file into nodes and structural diagnostics."""
     try:
@@ -611,7 +636,7 @@ def _process_file(
     path: Path,
     prefix: str,
     stored_sha: dict[str, str],
-    registry: dict[str, Path],
+    registry: dict[str, tuple[Path, str]],
 ) -> tuple[bool, list[tuple[str, str, bool]]]:
     rel = Path(os.path.relpath(path, root_path)).as_posix()  # modules may live above root (source = "../..")
     sha = sha256_file(path)
@@ -629,6 +654,14 @@ def _tf_files_in(dir_path: Path) -> list[Path]:
     return sorted(p for p in dir_path.iterdir() if p.is_file() and p.suffix == ".tf")
 
 
+def _outside_repo(base_dir: Path, target: Path) -> bool:
+    """Local module sources may climb above the synced root (examples/x -> ../..),
+    but never out of the git repository that contains the calling module."""
+    base = base_dir.resolve()
+    repo = next((d for d in (base, *base.parents) if (d / ".git").exists()), None)
+    return repo is not None and not target.resolve().is_relative_to(repo)
+
+
 def _child_targets(
     dir_path: Path, stack: tuple[Path, ...], modules: list[tuple[str, str, bool]]
 ) -> list[tuple[Path, str]]:
@@ -637,7 +670,7 @@ def _child_targets(
         if remote:
             continue
         target = (dir_path / source).resolve()
-        if target.is_dir() and target not in stack:
+        if target.is_dir() and target not in stack and not _outside_repo(dir_path, target):
             targets.append((target, module_id))
     return targets
 
@@ -651,7 +684,7 @@ def _scan_dir(
     stored_sha: dict[str, str],
     seen: set[str],
     parsed: set[str],
-    registry: dict[str, Path],
+    registry: dict[str, tuple[Path, str]],
 ) -> list[tuple[Path, str, tuple[Path, ...]]]:
     items: list[tuple[Path, str, tuple[Path, ...]]] = []
     for path in _tf_files_in(dir_path):
@@ -668,7 +701,7 @@ def _scan_dir(
 
 
 def _discover_and_parse(
-    conn: sqlite3.Connection, root_path: Path, registry: dict[str, Path]
+    conn: sqlite3.Connection, root_path: Path, registry: dict[str, tuple[Path, str]]
 ) -> tuple[set[str], int, int]:
     stored_sha = store.get_files(conn)
     if store.get_meta(conn, "modules_json") != _registry_fingerprint(registry):
@@ -691,8 +724,8 @@ def _discover_and_parse(
     return seen, len(parsed), len(seen - parsed)
 
 
-def _registry_fingerprint(registry: dict[str, Path]) -> str:
-    return json.dumps({k: str(v) for k, v in sorted(registry.items())})
+def _registry_fingerprint(registry: dict[str, tuple[Path, str]]) -> str:
+    return json.dumps({k: [str(v[0]), v[1]] for k, v in sorted(registry.items())})
 
 
 def _reset_if_outdated(conn: sqlite3.Connection) -> None:

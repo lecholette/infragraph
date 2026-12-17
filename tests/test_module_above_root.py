@@ -46,3 +46,22 @@ def test_new_tf_file_in_parsed_dir_is_still_stale(tmp_path: Path) -> None:
         assert store.is_stale(conn, root) == ["extra.tf"]
     finally:
         conn.close()
+
+
+def test_module_source_outside_git_repo_is_not_followed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "main.tf").write_text('module "x" {\n  source = "../outside"\n}\n')
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "main.tf").write_text('resource "aws_sqs_queue" "leak" {}\n')
+    db = tmp_path / "g.db"
+    sync_root(repo, db)
+    conn = store.connect(db)
+    try:
+        ids = {row["id"] for row in store.load_nodes(conn)}
+        codes = {row["code"] for row in store.load_diagnostics(conn)}
+        assert "module.x.aws_sqs_queue.leak" not in ids
+        assert "MODULE_OUTSIDE_REPO" in codes
+    finally:
+        conn.close()
