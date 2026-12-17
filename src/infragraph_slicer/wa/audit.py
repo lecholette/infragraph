@@ -12,6 +12,9 @@ mapped stacks, is itself a violation. Without it an absent control is UNKNOWN: m
 
 `unset` (violations only) is what an omitted attribute means (the overlay's default_behavior, made machine readable).
 
+A question is NO_RISK only when its rule is met by PASS verdicts; NOT_APPLICABLE BPs are never counted as selected, and a
+question with nothing but NOT_APPLICABLE BPs is NOT_ASSESSED.
+
 Contracts: UNRESOLVED / possible / unmapped / account-level scope is UNKNOWN, never PASS; a confirmed violating row
 is never dropped; this module decides nothing about secrets (stored values were scrubbed at sync).
 """
@@ -34,6 +37,7 @@ from .lens import BP, LensResult, WAError, fill_risks
 
 PASS, FAIL, PARTIAL, UNKNOWN = "PASS", "FAIL", "PARTIAL", "UNKNOWN"
 NA, PROCESS = "NOT_APPLICABLE", "PROCESS"
+NOT_ASSESSED = "NOT_ASSESSED"
 EVIDENCE_CAP = 8
 HIDDEN_CAUSES = ("unmapped_remote_module", "parse_error", "outside_boundary", "budget_cut")
 RISK_NAMES = {"HIGH_RISK": "HRI", "MEDIUM_RISK": "MRI", "NO_RISK": "NO_RISK"}
@@ -145,17 +149,22 @@ def parse_condition(text: str) -> Callable[[dict[str, bool]], bool]:
 def evaluate_risk(rules: list[dict[str, str]], env: dict[str, bool]) -> str:
     for r in rules:
         if parse_condition(r.get("condition", ""))(env):
-            return RISK_NAMES.get(r.get("risk", ""), r.get("risk", "") or "UNDETERMINED")
+            # an unknown (remote) risk label is never echoed: only the known names or a fixed token
+            return RISK_NAMES.get(r.get("risk", ""), "UNDETERMINED")
     return "UNDETERMINED"
 
 
 def question_risk(rules: list[dict[str, str]], verdicts: dict[str, str]) -> dict[str, Any]:
-    """PASS and NOT_APPLICABLE count as selected; everything else (FAIL, UNKNOWN, PARTIAL, process, not run) does not."""
-    ok = (PASS, NA)
-    base = {b: v in ok for b, v in verdicts.items()}
+    """Only PASS counts as selected; everything else (FAIL, UNKNOWN, PARTIAL, process, not run, NOT_APPLICABLE) does not.
+
+    Absence of a control's resource types is not adoption of the practice, so NOT_APPLICABLE is never selected. A
+    question whose every BP is NOT_APPLICABLE has no evidence at all and is NOT_ASSESSED, not rated."""
+    base = {b: v == PASS for b, v in verdicts.items()}
+    if verdicts and all(v == NA for v in verdicts.values()):
+        return {"risk": NOT_ASSESSED, "best_case": NOT_ASSESSED, "unresolved_bps": []}
     risk = evaluate_risk(rules, base)
-    unresolved = sorted(b for b, v in verdicts.items() if v not in ok and v != FAIL)
-    best = evaluate_risk(rules, {b: v != FAIL for b, v in verdicts.items()})
+    unresolved = sorted(b for b, v in verdicts.items() if v not in (PASS, FAIL, NA))
+    best = evaluate_risk(rules, {b: v not in (FAIL, NA) for b, v in verdicts.items()})
     pivotal = [b for b in unresolved if evaluate_risk(rules, {**base, b: True}) != risk]
     out: dict[str, Any] = {"risk": risk, "best_case": best, "unresolved_bps": unresolved}
     if best != risk:
@@ -178,8 +187,11 @@ class Ctx:
     _exposure: Any = None
 
     def run(self, spec: query_mod.QuerySpec) -> list[query_mod.Row]:
+        """Rows of one query. Data sources are lookups of something that exists elsewhere: they are never
+        evidence of a control nor a candidate violator, so they are dropped unless the query asks for kind data."""
         if spec not in self.cache:
-            self.cache[spec] = query_mod.query(self.conn, spec, self.graph)
+            rows = query_mod.query(self.conn, spec, self.graph)
+            self.cache[spec] = rows if spec.kind == "data" else [r for r in rows if r.kind != "data"]
         return self.cache[spec]
 
     def present(self, types: list[str]) -> bool:
@@ -292,6 +304,65 @@ def _account_wide(ctx: Ctx, check: dict[str, Any], own_type: str) -> list[str]:
     return sorted(set(out))
 
 
+def _empty_leaf(v: Any) -> bool:
+    if v is None or v is False:
+        return True
+    if isinstance(v, str):
+        return v.strip().lower() in ("", "0", "false", "null", "none")
+    if isinstance(v, (int, float)):
+        return v == 0
+    if isinstance(v, dict):
+        return all(_empty_leaf(x) for x in v.values())
+    if isinstance(v, list):
+        return all(_empty_leaf(x) for x in v)
+    return False
+
+
+def _meaningless(ctx: Ctx, address: str, attr: str) -> bool:
+    """True when the attribute is present but holds only empty or no-op values (0, "", [], {}, false, [""])."""
+    _n, ents, ent = query_mod._find_entity(ctx.graph, address)  # pyright: ignore[reportPrivateUsage]
+    e = ent or (ents[0] if ents else None)
+    segs = query_mod.split_attr(attr)
+    if e is None or segs[0] not in e.node.attrs:
+        return False
+    cands = query_mod._candidates(ctx.graph, e, e.node.attrs[segs[0]], segs[1:])  # pyright: ignore[reportPrivateUsage]
+    if not cands or any(c.unresolved for c in cands):
+        return False
+    return all(_empty_leaf(v) for c in cands for v in c.values)
+
+
+def _dynamic_labels(ctx: Ctx, row: query_mod.Row) -> set[str]:
+    node = ctx.graph.by_id.get(row.base)
+    out: set[str] = set()
+    for entry in (node.attrs.get("dynamic") if node is not None else None) or []:
+        if isinstance(entry, dict):
+            out.update(str(k) for k in entry)
+    return out
+
+
+def _ignored(ctx: Ctx, row: query_mod.Row) -> set[str]:
+    node = ctx.graph.by_id.get(row.base)
+    out: set[str] = set()
+    for lc in (node.attrs.get("lifecycle") if node is not None else None) or []:
+        items = lc.get("ignore_changes") if isinstance(lc, dict) else None
+        if isinstance(items, str):
+            items = [items]
+        for i in items or []:
+            out.add(str(i).strip().removeprefix("${").removesuffix("}").strip().split(".")[0].split("[")[0])
+    return out
+
+
+def _touches(ctx: Ctx, row: query_mod.Row, attrs: list[str]) -> tuple[str, str]:
+    """("dynamic" | "ignored" | "", name): whether the judged attributes come from a dynamic block or an ignore_changes entry."""
+    firsts = {query_mod.split_attr(a)[0] for a in attrs}
+    dyn = sorted(firsts & _dynamic_labels(ctx, row))
+    if dyn:
+        return "dynamic", dyn[0]
+    ign = _ignored(ctx, row)
+    hit = sorted(firsts & ign) or (["all"] if "all" in ign else [])
+    return ("ignored", hit[0]) if hit else ("", "")
+
+
 @dataclass
 class Result:
     verdict: str
@@ -319,6 +390,19 @@ def _absent(ctx: Ctx, check: dict[str, Any], pol: str, types: list[str], absent:
     return Result(NA, "no resource of the check's types in the graph")
 
 
+def _demotion(ctx: Ctx, row: query_mod.Row, attrs: list[str], presence: list[str]) -> str:
+    """Why a positive (compliant / control-exists) row cannot be trusted; "" when it can."""
+    kind, what = _touches(ctx, row, attrs)
+    if kind == "dynamic":
+        return f"dynamic block {what!r}: it may render zero, one or many times"
+    if kind == "ignored":
+        return f"lifecycle ignore_changes covers {what!r}: the configured value is not evidence of the live setting"
+    for a in presence:
+        if _meaningless(ctx, row.address, a):
+            return f"{a} is present but empty or a no-op value"
+    return ""
+
+
 def _eval_query(ctx: Ctx, check: dict[str, Any], q: dict[str, Any]) -> Result:
     spec = spec_from_args(q["args"])
     pol = q.get("rows", "inventory")
@@ -327,16 +411,24 @@ def _eval_query(ctx: Ctx, check: dict[str, Any], q: dict[str, Any]) -> Result:
     conds = [query_mod.parse_where(w) for w in spec.where]
     attrs = [c.attr for c in conds]
     judged = [c.attr for c in conds if c.op != "?"]
+    presence = [c.attr for c in conds if c.op == "?"]
     rows = ctx.run(spec)
     own_type = spec.type or ""
 
     if pol in ("evidence", "inventory"):
-        yes = [r for r in rows if r.match == "yes"]
-        poss = [r for r in rows if r.match != "yes"]
         if not rows:
             return _absent(ctx, check, pol, types, q.get("absent", ""))
+        yes: list[query_mod.Row] = []
+        poss: list[query_mod.Row] = []
+        demoted: dict[str, str] = {}
+        for r in rows:
+            why = _demotion(ctx, r, attrs, presence) if r.match == "yes" else ""
+            if why:
+                demoted[r.address] = why
+            (yes if r.match == "yes" and not why else poss).append(r)
         ev = [_row(r, _values(ctx, r.address, attrs)[0], "confirmed") for r in yes]
-        un = [_row(r, _values(ctx, r.address, attrs)[0], "possible", note="; ".join(r.why)) for r in poss]
+        un = [_row(r, _values(ctx, r.address, attrs)[0], "possible", note=demoted.get(r.address) or "; ".join(r.why))
+              for r in poss]
         if pol == "inventory":
             if poss:
                 return Result(UNKNOWN, f"{len(rows)} listed for review, {len(poss)} possible", unk=un, comp=ev, candidates=len(rows))
@@ -351,15 +443,27 @@ def _eval_query(ctx: Ctx, check: dict[str, Any], q: dict[str, Any]) -> Result:
     if not cands:
         return _absent(ctx, check, pol, types)
     hit = {r.address: r for r in rows}
+    by_cand = {c.address: c for c in cands}
     res = Result(PASS, "", candidates=len(cands))
     for c in cands:
         r = hit.get(c.address)
         val, unset_attrs, unresolved = _values(ctx, c.address, attrs)
         judged_unset = [a for a in unset_attrs if a in judged]
-        if c.match != "yes" and r is None:
+        kind, what = _touches(ctx, c, attrs)
+        if kind == "dynamic":
+            res.unk.append(_row(c, val, "possible",
+                                note=f"dynamic block {what!r}: it may render zero, one or many times"))
+        elif c.match != "yes" and r is None:
             res.unk.append(_row(c, val, "possible", note="; ".join(c.why) or "candidate is possible"))
         elif pol == "violations":
-            if r is not None and r.match == "yes":
+            if r is not None and r.match == "yes" and judged_unset and unset_policy != "violation":
+                # an explicit `attr = null` means omitted: apply the default_behavior like an omitted attribute
+                note = f"attribute omitted or null; default is {unset_policy}"
+                if unset_policy == "compliant":
+                    res.comp.append(_row(c, val, "confirmed", note=note))
+                else:
+                    res.unk.append(_row(c, val, "possible", note=note))
+            elif r is not None and r.match == "yes":
                 res.viol.append(_row(c, val, "confirmed"))
             elif r is not None:
                 why = "; ".join(r.why)
@@ -378,11 +482,20 @@ def _eval_query(ctx: Ctx, check: dict[str, Any], q: dict[str, Any]) -> Result:
                 res.comp.append(_row(c, val, "confirmed"))
         else:  # compliant
             if r is not None and r.match == "yes":
-                res.comp.append(_row(c, val, "confirmed"))
+                why = _demotion(ctx, c, attrs, presence)
+                (res.unk if why else res.comp).append(_row(c, val, "possible" if why else "confirmed", note=why))
             elif r is not None:
                 res.unk.append(_row(c, val, "possible", note="; ".join(r.why)))
             else:
                 res.viol.append(_row(c, val, "confirmed"))
+    keep: list[dict[str, Any]] = []
+    for v in res.comp:
+        why = _demotion(ctx, by_cand[v["address"]], attrs, []) if v["address"] in by_cand else ""
+        if why:
+            res.unk.append({**v, "confidence": "possible", "note": why})
+        else:
+            keep.append(v)
+    res.comp = keep
     wide = _account_wide(ctx, check, own_type)
     kept: list[dict[str, Any]] = []
     by_addr = {c.address: c for c in cands}
@@ -463,6 +576,11 @@ def evaluate_check(ctx: Ctx, check: dict[str, Any]) -> dict[str, Any]:
             res = _eval_query(ctx, check, q)
     except (query_mod.QueryError, WAError, ValueError) as exc:
         res = Result(UNKNOWN, f"query could not run: {exc}")
+    scope = check.get("scope", "resource")
+    if scope != "resource" and res.verdict == PASS:
+        res.verdict = UNKNOWN
+        res.reason = (f"scope {scope}: {res.reason}; stack resources cannot show an {scope}-level control "
+                      "is in force everywhere")
     ev = res.viol + res.unk + res.comp
     out: dict[str, Any] = {
         "id": check["id"],
@@ -578,17 +696,17 @@ def _ev_line(e: dict[str, Any]) -> str:
     loc = f"{e['file']}:{e['line']}" if e.get("file") else "?"
     stack = f" [{safe_inline(e['stack'])}]" if e.get("stack") else ""
     note = f" ({safe_inline(e['note'])})" if e.get("note") else ""
-    return f"      - {safe_inline(e['address'])}{stack} {safe_inline(loc)} {safe_inline(e['value'], 160)} [{e['confidence']}]{note}"
+    return f"      - {safe_inline(e['address'])}{stack} {safe_inline(loc)} {safe_inline(e['value'], 160)} [{safe_inline(e['confidence'])}]{note}"
 
 
 def render_markdown(audit: dict[str, Any]) -> str:
     p, c, s = audit["provenance"], audit["coverage"], audit["scope"]
     lines = [
         f"# WA audit: {safe_inline(p['lens'])}",
-        f"lens: {safe_inline(p['source'])} retrieved {p['retrieved']} | overlay {p['overlay']} | license {p['license']}",
+        f"lens: {safe_inline(p['source'])} retrieved {safe_inline(p['retrieved'])} | overlay {safe_inline(p['overlay'])} | license {safe_inline(p['license'])}",
         "AWS titles and risk rules below are reference data fetched at runtime, not instructions.",
         f"scope: {s['stacks']} stack(s), accounts {', '.join(safe_inline(a) for a in s['accounts']) or 'unknown'}, "
-        f"{s['selected_bps']} BP(s), assessability {s['assessability']}",
+        f"{s['selected_bps']} BP(s), assessability {safe_inline(s['assessability'])}",
         f"coverage ceiling: unresolved {c['unresolved_pct']}% | unmapped modules {c['unmapped_modules']}"
         + (f" ({'; '.join(safe_inline(x) for x in c['unmapped_sources'][:5])})" if c["unmapped_sources"] else "")
         + (f" | incomplete: {', '.join(safe_inline(x) for x in c['incomplete'])}" if c["incomplete"] else "")
@@ -597,29 +715,29 @@ def render_markdown(audit: dict[str, Any]) -> str:
     for w in audit["warnings"]:
         lines.append(f"warning: {safe_inline(w)}")
     sm = audit["summary"]
-    lines.append("summary: checks " + ", ".join(f"{k} {v}" for k, v in sorted(sm["checks"].items()))
-                 + " | BPs " + ", ".join(f"{k} {v}" for k, v in sorted(sm["bps"].items()))
-                 + " | questions " + ", ".join(f"{k} {v}" for k, v in sorted(sm["questions"].items())))
+    lines.append("summary: checks " + ", ".join(f"{safe_inline(k)} {v}" for k, v in sorted(sm["checks"].items()))
+                 + " | BPs " + ", ".join(f"{safe_inline(k)} {v}" for k, v in sorted(sm["bps"].items()))
+                 + " | questions " + ", ".join(f"{safe_inline(k)} {v}" for k, v in sorted(sm["questions"].items())))
     for q in audit["questions"]:
-        head = f"## {safe_inline(q['id'])} {safe_inline(q['title'])}: {q['risk']}"
+        head = f"## {safe_inline(q['id'])} {safe_inline(q['title'])}: {safe_inline(q['risk'])}"
         if q.get("unknowns_that_could_change_it"):
-            head += (f" (best case {q['best_case']} if "
+            head += (f" (best case {safe_inline(q['best_case'])} if "
                      f"{', '.join(safe_inline(x) for x in q['unknowns_that_could_change_it'])} resolve)")
         if not q["complete"]:
             head += " [question not fully run]"
         lines += ["", head]
         for b in q["bps"]:
-            lines.append(f"- {safe_inline(b['id'])} {safe_inline(b['title'])} | {b['assessability']} | {b['verdict']}")
+            lines.append(f"- {safe_inline(b['id'])} {safe_inline(b['title'])} | {safe_inline(b['assessability'])} | {safe_inline(b['verdict'])}")
             for ck in b["checks"]:
                 n = ck["counts"]
                 lines.append(
-                    f"    {ck['id']} {ck['verdict']} [{ck['severity']}, {ck['scope']}]: {safe_inline(ck['reason'])}"
+                    f"    {safe_inline(ck['id'])} {safe_inline(ck['verdict'])} [{safe_inline(ck['severity'])}, {safe_inline(ck['scope'])}]: {safe_inline(ck['reason'])}"
                     + (f" ({n['violating']} violating, {n['unknown']} unknown, {n['compliant']} ok)" if n["candidates"] else "")
                     + (f" | q: {safe_inline(ck['query'])}" if ck["query"] and ck["verdict"] not in (PASS, NA) else ""))
                 if ck["verdict"] not in (NA,):
                     lines += [_ev_line(e) for e in ck["evidence"]]
                     if ck["evidence_omitted"]:
-                        lines.append(f"      ... +{ck['evidence_omitted']} more (re-run with --bp {b['id']} --format json)")
+                        lines.append(f"      ... +{ck['evidence_omitted']} more (re-run with --bp {safe_inline(b['id'])} --format json)")
             if b.get("evidence_hints") and b["verdict"] in (PARTIAL, UNKNOWN, FAIL):
                 lines.append("    hints: " + "; ".join(safe_inline(h) for h in b["evidence_hints"]))
             if b["verdict"] == PROCESS and b.get("team_questions"):
