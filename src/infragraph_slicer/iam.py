@@ -110,6 +110,9 @@ class Statement:
     line: int
     source_node: str = ""
     not_resources: list[str] = field(default_factory=list)
+    not_principals: list[tuple[str, str]] = field(default_factory=list)
+    not_principal_arns: list[Any] = field(default_factory=list)
+    not_principals_unknown: bool = False
     resolved_nodes: list[str] = field(default_factory=list)
     unresolved_reason: str = ""
     actions_unknown: bool = False
@@ -140,6 +143,7 @@ class _RawStatement:
     resources: tuple[str, ...] = ()
     not_resources: tuple[str, ...] = ()
     principals: tuple[tuple[str, str], ...] = ()
+    not_principals: tuple[tuple[str, str], ...] = ()
     conditions: tuple[tuple[str, Any], ...] = ()
 
 
@@ -283,9 +287,11 @@ def restricting_conditions(
     return out
 
 
-def _document_principals(block: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+def _document_principals(
+    block: dict[str, Any], key: str = "principals"
+) -> tuple[tuple[str, str], ...]:
     out: list[tuple[str, str]] = []
-    for principal in _as_dicts(block.get("principals")):
+    for principal in _as_dicts(block.get(key)):
         ptype = str(principal.get("type", "*"))
         for ident in _as_list(principal.get("identifiers")):
             out.append((ptype, ident))
@@ -312,6 +318,7 @@ def _policy_document_raws(attrs: dict[str, Any]) -> list[_RawStatement]:
             resources=tuple(_as_list(block.get("resources"))),
             not_resources=tuple(_as_list(block.get("not_resources"))),
             principals=_document_principals(block),
+            not_principals=_document_principals(block, "not_principals"),
             conditions=_document_conditions(block),
         )
         for block in _as_dicts(attrs.get("statement"))
@@ -326,6 +333,9 @@ def _raw_statement(mapping: dict[str, Any]) -> _RawStatement:
         resources=tuple(_as_list(_pick(mapping, "Resource", "resource"))),
         not_resources=tuple(_as_list(_pick(mapping, "NotResource", "not_resource"))),
         principals=tuple(_normalize_principals(_pick(mapping, "Principal", "principal"))),
+        not_principals=tuple(
+            _normalize_principals(_pick(mapping, "NotPrincipal", "not_principal"))
+        ),
         conditions=tuple(_conditions(_pick(mapping, "Condition", "condition")).items()),
     )
 
@@ -494,6 +504,7 @@ def _statement_from_raw(
         resources=resources,
         not_resources=not_resources,
         principals=list(raw.principals),
+        not_principals=list(raw.not_principals),
         conditions=dict(raw.conditions),
         file=file,
         line=line,

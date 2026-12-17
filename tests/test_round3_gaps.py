@@ -238,7 +238,7 @@ def test_round3d_bypassable_externalid_deny_reports_exp003(
     result = _evaluate_tf(tmp_path, "bypassable_externalid", text)
     findings = _by_rule(result, "EXP003")
     assert _anchors(result, "EXP003") == {"aws_iam_role.r"}
-    assert findings[0].confidence == "confirmed"
+    assert findings[0].confidence == "possible"
 
 
 def test_round3d_single_condition_externalid_deny_mitigates(
