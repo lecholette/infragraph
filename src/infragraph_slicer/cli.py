@@ -1,5 +1,6 @@
 import argparse
 import json
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -89,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_impact_parser(subparsers)
     _add_delta_parser(subparsers)
     _add_query_parser(subparsers)
+    _add_batch_parser(subparsers)
     for name in SUBCOMMANDS:
         if name not in IMPLEMENTED:
             subparsers.add_parser(name)
@@ -317,7 +319,7 @@ def _cmd_map(args: argparse.Namespace) -> int:
             print("error: database has no snapshot metadata", file=sys.stderr)
             return 2
         try:
-            changed = store.is_stale(conn, root)
+            changed = [] if str(db_path.resolve()) in _VERIFIED_DBS else store.is_stale(conn, root)
             if changed:
                 raise store.StaleSnapshotError(changed, root)
         except store.StaleSnapshotError as exc:
@@ -332,6 +334,11 @@ def _cmd_map(args: argparse.Namespace) -> int:
         return 0
     finally:
         conn.close()
+
+
+# Databases whose freshness this process has already verified (only `batch` fills it, and only for
+# its own duration), so one check serves every query of a batch.
+_VERIFIED_DBS: set[str] = set()
 
 
 def _load_db(
@@ -350,7 +357,7 @@ def _load_db(
         print("error: database has no snapshot metadata", file=sys.stderr)
         conn.close()
         return None, None
-    changed = store.is_stale(conn, root)
+    changed = [] if str(db_path.resolve()) in _VERIFIED_DBS else store.is_stale(conn, root)
     if changed:
         print(
             "StaleSnapshotError: "
@@ -390,6 +397,68 @@ def _print_budget_overflow(args: argparse.Namespace, exc: BudgetOverflow) -> Non
         f"--max-tokens {exc.needed}",
         file=sys.stderr,
     )
+
+
+BATCH_COMMANDS = ("query", "show", "slice", "route", "exposure", "impact", "map")
+
+
+def _add_batch_parser(subparsers: argparse._SubParsersAction) -> None:
+    b = subparsers.add_parser(
+        "batch",
+        help="run many read-only commands in one process after one freshness check",
+        description=(
+            "Read one command per line (query, show, slice, route, exposure, impact, map; blank lines and "
+            "# comments are skipped) from FILE or stdin, without --db. The snapshot is checked for staleness "
+            "once; a stale snapshot stops the batch before any command runs. Each command's output sits between "
+            "'=== [n] <line>' and '=== [n] rc=N' markers; the exit status is the highest command status."
+        ),
+    )
+    b.add_argument("--db", required=True)
+    b.add_argument("file", nargs="?", default="-", help="file of command lines (default: stdin)")
+
+
+def _cmd_batch(args: argparse.Namespace) -> int:
+    try:
+        text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"error: {safe_inline(exc)}", file=sys.stderr)
+        return 2
+    lines = [ln.strip() for ln in text.splitlines()]
+    lines = [ln for ln in lines if ln and not ln.startswith("#")]
+    conn, _root = _load_db(args.db)  # the one freshness check
+    if conn is None:
+        return 2
+    conn.close()
+    key = str(Path(args.db).resolve())
+    worst = 0
+    _VERIFIED_DBS.add(key)
+    try:
+        for number, line in enumerate(lines, 1):
+            try:
+                words = shlex.split(line)
+            except ValueError as exc:
+                print(f"=== [{number}] {safe_inline(line)}\n=== [{number}] rc=2")
+                print(f"error: {safe_inline(exc)}", file=sys.stderr)
+                worst = max(worst, 2)
+                continue
+            if not words or words[0] not in BATCH_COMMANDS or "--db" in words:
+                print(f"=== [{number}] {safe_inline(line)}\n=== [{number}] rc=2")
+                print(
+                    f"error: batch lines must start with one of {', '.join(BATCH_COMMANDS)} and must not name --db",
+                    file=sys.stderr,
+                )
+                worst = max(worst, 2)
+                continue
+            print(f"=== [{number}] {safe_inline(line)}", flush=True)
+            try:
+                rc = main([words[0], "--db", args.db, *words[1:]])
+            except SystemExit as exc:  # argparse rejected the line
+                rc = exc.code if isinstance(exc.code, int) else 2
+            print(f"=== [{number}] rc={rc}", flush=True)
+            worst = max(worst, rc)
+    finally:
+        _VERIFIED_DBS.discard(key)
+    return worst
 
 
 def _cmd_slice(args: argparse.Namespace) -> int:
@@ -629,5 +698,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_query(args)
     if args.command == "show":
         return _cmd_show(args)
+    if args.command == "batch":
+        return _cmd_batch(args)
     print("not implemented yet", file=sys.stderr)
     return 2

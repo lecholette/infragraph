@@ -242,11 +242,11 @@ class TgRun:
     # -- boundary
     def inside(self, path: Path) -> bool:
         try:
-            resolved = path.resolve()
+            resolved = confine.real_path(path)
         except OSError:
             return False
         bases = [self.boundary, *self.allowed, *confine.extra_roots()]
-        return any(resolved == base or resolved.is_relative_to(base) for base in bases)
+        return any(confine.inside_real(resolved, confine.real_path(base)) for base in bases)
 
     def read(self, path: Path) -> confine.ConfinedRead:
         """The one read of repository content: confined, budgeted, once per file per sync.
@@ -315,8 +315,12 @@ class TgRun:
             # never touch a path beyond the sync boundary; same marker the staleness check computes
             value = f"{confine.REJECTED_PREFIX}{confine.FILE_OUTSIDE_BOUNDARY}" if kind == "f" else "outside"
         elif kind == "f":
-            read = self.read(target)
-            value = "missing" if read.code == confine.FILE_UNREADABLE and not os.path.lexists(target) else read.digest()
+            fast = confine.digest_trusted(target)
+            if fast is not None:
+                value = fast
+            else:
+                read = self.read(target)
+                value = "missing" if read.code == confine.FILE_UNREADABLE and not os.path.lexists(target) else read.digest()
         elif kind == "x":
             value = "1" if target.exists() else "0"
         elif kind == "d":
@@ -331,7 +335,8 @@ class TgRun:
         except OSError:
             return "missing"
         for name in names:
-            digest = self.read(directory / name).digest()
+            fast = confine.digest_trusted(directory / name)
+            digest = fast if fast is not None else self.read(directory / name).digest()
             if digest == BUDGET_MARKER:
                 return BUDGET_MARKER  # the sync-wide budget ended before this directory was read
             parts.append(f"{name}:{digest}")

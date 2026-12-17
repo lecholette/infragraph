@@ -911,7 +911,11 @@ def tfvars_files(root_path: Path) -> list[Path]:
 def tfvars_digests(root_path: Path) -> dict[str, str]:
     """Confined content digest of every root tfvars file, through the shared sync reader."""
     boundary = confine.sync_boundary(root_path)
-    return {path.name: confine.read_sync(path, boundary).digest() for path in tfvars_files(root_path)}
+    def one(path: Path) -> str:
+        fast = confine.digest_trusted(path)
+        return fast if fast is not None else confine.read_sync(path, boundary).digest()
+
+    return {path.name: one(path) for path in tfvars_files(root_path)}
 
 
 def _root_tfvars(root_path: Path) -> dict[str, Any]:
@@ -1076,6 +1080,7 @@ def sync_root(
             store.set_meta(conn, "root_tfvars", json.dumps(closure.tfvars, sort_keys=True))
             store.set_meta(conn, "tfvars_digests", json.dumps(tfvars_digests(root_path), sort_keys=True))
             _record_confinement(conn, ctx)
+            store.write_file_stats(conn, ctx.reads)
             store.set_meta(conn, "synced_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
             store.set_meta(conn, "tool_version", __version__)
             conn.commit()

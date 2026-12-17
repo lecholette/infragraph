@@ -8,7 +8,10 @@ import os
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Sequence
+
+if TYPE_CHECKING:
+    from infragraph_slicer import confine
 
 SCHEMA_VERSION = 6
 SCRIPT_SUFFIXES = frozenset({".sh", ".bash", ".mk", ".yml", ".yaml"})
@@ -72,6 +75,14 @@ CREATE TABLE IF NOT EXISTS file_prefixes (
     module_path TEXT NOT NULL,
     sha256 TEXT NOT NULL,
     PRIMARY KEY (path, module_path)
+);
+CREATE TABLE IF NOT EXISTS file_stats (
+    path TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    ino INTEGER NOT NULL,
+    at_ns INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file);
 CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
@@ -236,6 +247,34 @@ def write_snapshot(
     conn.commit()
 
 
+def write_file_stats(conn: sqlite3.Connection, reads: dict[Path, Any]) -> None:
+    """Record the stat fingerprint of every file this sync read, so a later freshness check can skip
+    hashing files whose size, mtime and inode are unchanged."""
+    rows = [
+        (str(path), read.digest(), read.seen.size, read.seen.mtime_ns, read.seen.ino, read.seen.at_ns)
+        for path, read in reads.items()
+        if read.data is not None and read.seen is not None
+    ]
+    conn.execute("DELETE FROM file_stats")
+    conn.executemany(
+        "INSERT OR REPLACE INTO file_stats(path, sha256, size, mtime_ns, ino, at_ns) VALUES(?, ?, ?, ?, ?, ?)", rows
+    )
+
+
+def load_trusted_stats(conn: sqlite3.Connection, boundary: Path, extra: Sequence[Path]) -> "confine.TrustedStats":
+    from infragraph_slicer import confine  # lazy: confine is independent of the store
+
+    try:
+        rows = conn.execute("SELECT path, sha256, size, mtime_ns, ino, at_ns FROM file_stats").fetchall()
+    except sqlite3.Error:
+        rows = []
+    return confine.TrustedStats(
+        boundary,
+        tuple(extra),
+        {str(r[0]): (str(r[1]), confine.FileSeen(int(r[2]), int(r[3]), int(r[4]), int(r[5]))) for r in rows},
+    )
+
+
 def replace_file(
     conn: sqlite3.Connection,
     file_record: FileRecord,
@@ -383,20 +422,30 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
     """Compare file hashes on disk against the snapshot; return changed paths.
 
     Every read goes through the same confinement helper as sync, so a symlink or special file
-    hashes to the same refusal marker it was stored with."""
+    hashes to the same refusal marker it was stored with. A file whose size, mtime and inode still
+    match what sync recorded is not read again (any mismatch hashes it); each path is resolved
+    once per check."""
     from infragraph_slicer import confine, tf_extractor  # lazy: tf_extractor imports store
 
-    root_path = Path(root).resolve()
-    boundary = confine.sync_boundary(root_path)
+    with confine.realpath_cache():
+        root_path = Path(root).resolve()
+        boundary = confine.sync_boundary(root_path)
+        extra = _mapped_checkouts(get_meta(conn, "tg_options"))
+        with confine.trust_stats(load_trusted_stats(conn, boundary, extra)):
+            return _is_stale(conn, root_path, boundary, extra)
+
+
+def _is_stale(conn: sqlite3.Connection, root_path: Path, boundary: Path, extra: list[Path]) -> list[str]:
+    from infragraph_slicer import confine, tf_extractor
+
     budget_marker = f"{confine.REJECTED_PREFIX}{confine.SYNC_BUDGET_EXCEEDED}"
     stored = get_files(conn)
     changed: set[str] = set()
     seen: set[str] = set()
 
-    extra = _mapped_checkouts(get_meta(conn, "tg_options"))
-
     def digest(path: Path) -> str:
-        return confine.read_confined(path, boundary, None, extra).digest()
+        fast = confine.digest_trusted(path)
+        return fast if fast is not None else confine.read_confined(path, boundary, None, extra).digest()
 
     recorded = get_meta(conn, "modules_json")
     if recorded is not None and recorded != tf_extractor._registry_fingerprint(
