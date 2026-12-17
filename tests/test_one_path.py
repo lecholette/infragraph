@@ -127,19 +127,29 @@ def test_the_closure_taints_consumers_of_secret_keys_in_graph_nodes() -> None:
     out = sensitivity.compute([cfg, nested, res]).nodes
     got = next(n for n in out if n.kind == "resource").attrs
     for key in ("idx", "look", "try", "path", "whole"):
-        assert "LIT" not in got[key] and got[key].startswith("${"), key
-    assert "pre-" not in got["nest"] and "-post" not in got["nest"] and "${local.cfg.api_token}" in got["nest"]
+        assert "LIT" not in got[key] and got[key].startswith("<redacted>${"), key
+    assert "pre-" not in got["nest"] and "-post" not in got["nest"] and "${local.cfg}" in got["nest"] and got["nest"].startswith("<redacted>")
     assert got["plain"] == consumers["plain"] and got["plain2"] == consumers["plain2"]  # an ordinary key is not over-redacted
     blob = json.dumps([n.attrs for n in out])
     assert not any(c in blob for c in CANARIES[:3])
 
 
-def test_keep_references_only_reduces_only_nested_literals_that_interpolate_a_secret() -> None:
-    text = '${jsonencode({a = "pre-${var.s}-post", b = "keep-${var.pub}-this", c = "plain"})}'
-    out = sensitivity.keep_references_only(text, lambda body: "var.s" in body)
-    assert '"${var.s}"' in out and "pre-" not in out and "-post" not in out
-    assert '"keep-${var.pub}-this"' in out and '"plain"' in out
-    assert "pre-" not in sensitivity.keep_references_only(text)  # without a predicate every nested template is reduced
+def test_raw_text_is_kept_verbatim_only_when_nothing_in_it_looks_secret_or_tainted() -> None:
+    sec = NodeRecord("var.pw", "variable", "variable", "pw", "", "main.tf", 1, 1, {"default": "x", "sensitive": True})
+    ok = NodeRecord("var.pub", "variable", "variable", "pub", "", "main.tf", 1, 1, {"default": "y"})
+    attrs = {
+        "keep": '${jsonencode({a = "pre-${var.pub}-post", c = "plain"})}',
+        "tainted": '${format("LIT %s", var.pw)}',
+        "fallback": '${try(var.pw, "LIT")}',
+        "keyword": '${jsonencode({db = {password = "LIT"}})}',
+        "sens": '${sensitive("LIT")}',
+    }
+    out = sensitivity.compute([sec, ok, _node("resource", "r", attrs)]).nodes
+    got = next(n for n in out if n.kind == "resource").attrs
+    assert got["keep"] == attrs["keep"]
+    for key in ("tainted", "fallback", "keyword", "sens"):
+        assert got[key].startswith("<redacted>") and "LIT" not in got[key], key
+    assert "${var.pw}" in got["tainted"] and "${var.pw}" in got["fallback"]  # the edge survives
 
 
 # ------------------------------------------------------------------ provenance: locations only, no tracer decisions
@@ -244,7 +254,8 @@ def test_a_policy_that_references_a_sensitive_var_shows_the_reference_and_no_der
     capsys.readouterr()
     assert main(["show", "--db", str(db), "aws_iam_role.guarded"]) == 0
     out = capsys.readouterr().out
-    assert "sts:ExternalId" in out and "${var.ext}" in out and "arn:aws:iam::${var.acct}:root" in out
+    assert "UNRESOLVED" in out and "var.ext" in out and "var.acct" in out  # the edges stay, the text is withheld
+    assert "sts:ExternalId" not in out and "arn:aws:iam::" not in out
     assert "pre-" not in out and "-post" not in out and "CANARY_FIVE" not in out
     assert "CANARY_FIVE" not in _db_bytes(db)
 
@@ -277,7 +288,7 @@ def test_disabling_the_closure_on_raw_text_leaks_a_canary(tmp_path: Path, capsys
     clean = tmp_path / "clean.db"
     sync_root(root, clean)
     assert "CANARY_TAIL" not in shown(clean)
-    monkeypatch.setattr(sensitivity, "keep_references_only", lambda text, secret=None: text)
+    monkeypatch.setattr(sensitivity._Scrubber, "_redact_raw", lambda self, text: False)  # pyright: ignore[reportPrivateUsage]
     leaky = tmp_path / "leaky.db"
     sync_root(root, leaky)
     assert "CANARY_TAIL" in shown(leaky)  # the closure is what keeps raw text clean: remove it and the canary shows
@@ -346,7 +357,6 @@ def test_adjacent_templates_keep_their_source_text_in_slice_and_show(tmp_path: P
     main(["slice", "--db", str(db), "aws_s3_bucket.m", "--format", "json"])
     body = json.loads(capsys.readouterr().out)["targets"][0]["source"]
     assert 'bucket = "${var.p}-${var.n}"' in body
-    assert sensitivity.redact_secret_keyed_literals('${merge(x, {a = 1})}') == '${merge(x, {a = 1})}'
     from infragraph_slicer import values
 
     assert values.whole_template_body("${var.p}-${var.n}") is None

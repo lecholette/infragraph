@@ -592,9 +592,9 @@ def test_sensitive_dependency_output_taints_the_consuming_stack(tmp_path: Path, 
     conn = sqlite3.connect(db)
     rows = {r[0]: json.loads(r[1]) for r in conn.execute("SELECT id, attrs_json FROM nodes")}
     conn.close()
-    # downstream of a sensitive dependency output: the text is only the reference (no secret), kept so the
+    # downstream of a sensitive dependency output: the whole text is withheld, the reference kept so the
     # resolver reports UNRESOLVED instead of losing the attribute; the secret itself lives in the scrubbed variable
-    assert rows["module.stack_live__a.aws_ssm_parameter.p"]["value"] == "${var.plain}"
+    assert rows["module.stack_live__a.aws_ssm_parameter.p"]["value"] == "<redacted>${var.plain}"
     assert rows["module.stack_live__a.var.plain"]["sensitive"] is True
     assert rows["module.stack_live__a.aws_ssm_parameter.p"]["name"] == "${var.other}"  # the public output stays ordinary
 

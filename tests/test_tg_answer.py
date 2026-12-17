@@ -416,9 +416,9 @@ def test_raw_text_referencing_a_secret_keeps_references_not_literals() -> None:
     scrubbed = {n.id: n.attrs for n in sensitivity.compute(nodes).nodes}["aws_ssm_parameter.p"]
     for key in "abc":
         assert "CANARY" not in scrubbed[key], key
-        assert "${var.secret}" in scrubbed[key]
-    assert scrubbed["c"] == "${var.secret}${local.x}${var.other}"
-    assert "sts:AssumeRole" in scrubbed["d"]  # literals inside one expression feed findings and stay
+        assert scrubbed[key].startswith("<redacted>") and "${var.secret}" in scrubbed[key]
+    assert sorted(scrubbed["c"].removeprefix("<redacted>").replace("}${", "} ${").split()) == sorted(["${var.secret}", "${local.x}", "${var.other}"])
+    assert scrubbed["d"].startswith("<redacted>") and "sts:AssumeRole" not in scrubbed["d"] and "${var.secret}" in scrubbed["d"]
     assert scrubbed["e"] == "plain-CANARYplain"  # no secret involved
 
 

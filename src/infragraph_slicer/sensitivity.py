@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, cast
+from typing import Any, cast
 
 from infragraph_slicer import values
 from infragraph_slicer.refs import extract_refs_with_meta
@@ -98,163 +98,6 @@ def redact_keeping_refs(value: Any) -> str:
     if info.uses_count:
         parts.append("${count.index}")
     return REDACTED + "".join(parts)
-
-
-def _template_pieces(text: str) -> list[tuple[int, int]]:
-    """(start, end) of every top-level `${...}` of `text`, end inclusive of the closing brace."""
-    found: list[tuple[int, int]] = []
-    index = 0
-    while True:
-        start = text.find("${", index)
-        if start < 0:
-            return found
-        if start > 0 and text[start - 1] == "$":  # `$${` is an escaped literal, not an interpolation
-            index = start + 2
-            continue
-        end = values._template_end(text, start)  # pyright: ignore[reportPrivateUsage]
-        found.append((start, end))
-        index = end + 1
-
-
-def _reduce_nested(body: str, secret: Callable[[str], bool] | None) -> str:
-    """An expression body with every string literal that holds an interpolation cut down to its interpolations.
-
-    `jsonencode({a = "pre-${var.s}-post"})` becomes `jsonencode({a = "${var.s}"})`: the text around a nested
-    template can be derived from the secret it interpolates, exactly as at the top level. When `secret` is
-    given, a literal whose interpolations are all non-secret keeps its text."""
-    out: list[str] = []
-    i, n = 0, len(body)
-    while i < n:
-        if body[i] != '"':
-            out.append(body[i])
-            i += 1
-            continue
-        j = i + 1
-        while j < n and body[j] != '"':
-            if body[j] == "\\":
-                j += 2
-            elif body[j] in "$%" and body.startswith("{", j + 1):
-                j = values._template_end(body, j) + 1  # pyright: ignore[reportPrivateUsage]
-            else:
-                j += 1
-        literal = body[i + 1 : j]
-        reduce = "${" in literal and (secret is None or any(secret(inner) for inner in expression_bodies(literal)))
-        out.append('"' + (keep_references_only(literal, secret) if reduce else literal) + '"')
-        i = j + 1
-    return "".join(out)
-
-
-def keep_references_only(text: str, secret: Callable[[str], bool] | None = None) -> str:
-    """A string that references a secret, without the literal text spliced around its interpolations.
-
-    `"${var.secret}-LITERAL"` keeps `${var.secret}`: once interpolated, the text beside a secret can be a
-    value derived from it, so only the `${...}` expressions survive. Inside an expression the same rule
-    applies to nested templates (`jsonencode`, `format`, `join` arguments); the references and the
-    non-secret structure around them stay."""
-    if "${" not in text:
-        return text
-    return "".join("${" + _reduce_nested(text[start + 2 : end], secret) + "}" for start, end in _template_pieces(text))
-
-
-_KEY_TOKEN_RE = re.compile(r'(?:"([^"\\\n]*)"|([A-Za-z_][A-Za-z0-9_-]*))[ \t]*(?:=(?![=>])|:)')
-
-
-def _string_end(body: str, i: int) -> int:
-    """Index of the quote closing the string literal that opens at `body[i]` (templates and escapes skipped)."""
-    j, n = i + 1, len(body)
-    while j < n and body[j] != '"':
-        if body[j] == "\\":
-            j += 2
-        elif body[j] in "$%" and body.startswith("{", j + 1):
-            j = values._template_end(body, j) + 1  # pyright: ignore[reportPrivateUsage]
-        else:
-            j += 1
-    return j
-
-
-def _value_end(body: str, i: int) -> int:
-    """Where the object-constructor value that starts at `body[i]` ends: the next `,`, newline or closer at depth 0."""
-    depth, n = 0, len(body)
-    while i < n:
-        c = body[i]
-        if c == '"':
-            i = _string_end(body, i) + 1
-            continue
-        if c in "{[(":
-            depth += 1
-        elif c in "}])":
-            if depth == 0:
-                return i
-            depth -= 1
-        elif depth == 0 and c in ",\n":
-            return i
-        i += 1
-    return n
-
-
-def _rewrite_body(body: str, secret_keys: bool, all_literals: bool) -> str:
-    """An expression body with the literals a secret could hide in cut out.
-
-    `secret_keys`: the value of every secret-named object-constructor key (`{password = "x"}`, `{"api_key" = "x"}`)
-    becomes a marker. `all_literals`: every plain string literal (not an index selector) becomes a marker, for
-    an expression that references a secret (`format("LIT %s", var.pw)`, `try(local.c.db_password, "LIT")`).
-    Strings that hold interpolations are rewritten inside; their references stay."""
-    out: list[str] = []
-    i, n = 0, len(body)
-    prev, newline = "", True
-    while i < n:
-        c = body[i]
-        if c in " \t\r":
-            out.append(c)
-            i += 1
-            continue
-        if c == "\n":
-            newline = True
-            out.append(c)
-            i += 1
-            continue
-        key = _KEY_TOKEN_RE.match(body, i) if (c == '"' or c.isalpha() or c == "_") and (prev in "{," or newline) else None
-        if key is not None:
-            name = key.group(1) if key.group(1) is not None else key.group(2)
-            end = _value_end(body, key.end())
-            value = body[key.end() : end]
-            if secret_keys and name not in NON_SECRET_KEYS and SENSITIVE_KEY_RE.search(name) and not is_plain_flag(value.strip()):
-                out.append(body[i : key.end()] + ' "' + redact_keeping_refs(value) + '"')
-                i, prev, newline = end, '"', False
-                continue
-        if c == '"':
-            j = _string_end(body, i)
-            literal = body[i + 1 : j]
-            if "${" in literal:
-                text = _rewrite_template_text(literal, secret_keys, all_literals)
-            elif all_literals and literal and prev != "[":
-                text = REDACTED
-            else:
-                text = literal
-            out.append('"' + text + '"')
-            i, prev, newline = j + 1, '"', False
-            continue
-        out.append(c)
-        prev, newline = c, False
-        i += 1
-    return "".join(out)
-
-
-def _rewrite_template_text(text: str, secret_keys: bool, all_literals: bool) -> str:
-    """`text` with the body of every top-level `${...}` rewritten by `_rewrite_body`."""
-    out: list[str] = []
-    last = 0
-    for start, end in _template_pieces(text):
-        out.append(text[last:start])
-        out.append("${" + _rewrite_body(text[start + 2 : end], secret_keys, all_literals) + "}")
-        last = end + 1
-    out.append(text[last:])
-    return "".join(out)
-
-
-def redact_secret_keyed_literals(text: str) -> str:
-    """`text` with the value of every secret-named object key inside its expressions cut to a marker."""
-    return _rewrite_template_text(text, True, False) if "${" in text else text
 
 
 def _strings(value: Any) -> list[str]:
@@ -751,6 +594,12 @@ class _Scrubber:
             if r
         )
 
+    def _redact_raw(self, text: str) -> bool:
+        """Fail-closed gate for stored raw expression text: kept verbatim only when nothing in it, string
+        literals, heredoc bodies and object keys included, looks secret, it references nothing secret and it
+        has no sensitive() call. No parsing: a substring match on the whole text, erring toward redacting."""
+        return SENSITIVE_KEY_RE.search(text) is not None or self._secret_expr(text)
+
     def scrub(self, value: Any) -> Any:
         if isinstance(value, dict):
             out: dict[str, Any] = {}
@@ -765,13 +614,8 @@ class _Scrubber:
             return out
         if isinstance(value, list):
             return [self.scrub(item) for item in value]
-        if isinstance(value, str) and has_sensitive_call(value):
-            return redact_keeping_refs(value)  # sensitive(...) wraps a literal: never keep the text
-        if isinstance(value, str) and self._secret_expr(value):
-            reduced = keep_references_only(value, lambda body: self._secret_expr("${" + body + "}"))
-            return redact_secret_keyed_literals(reduced)
-        if isinstance(value, str):
-            return redact_secret_keyed_literals(value)  # `{password = "x"}` inside an expression holds a secret
+        if isinstance(value, str) and ("${" in value or "\n" in value) and self._redact_raw(value):  # expression or heredoc text
+            return redact_keeping_refs(value)
         return value
 
 

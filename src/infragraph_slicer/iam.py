@@ -163,6 +163,8 @@ def make_context(
         source_node=source_node,
     )
 
+REDACTED_MARK = "<redacted>"
+
 
 def _as_list(value: Any) -> list[Any]:
     if value is None:
@@ -551,6 +553,20 @@ def _context_fields(ctx: Any) -> tuple[IamContext, str, int, str]:
 def parse_policy(value: Any, ctx: Any) -> list[Statement]:
     """Parse a policy value into normalized statements, never raising."""
     state, node_file, node_line, node_id = _context_fields(ctx)
+    if isinstance(value, str) and value.startswith(REDACTED_MARK):
+        # the policy text was withheld (it names or references a secret): the statement cannot be read, so it
+        # stands as an unresolved allow from an unresolved principal, never as no statement at all
+        refs = value[len(REDACTED_MARK):]
+        mark = REDACTED_MARK + refs
+        return [
+            _statement_from_raw(
+                _RawStatement(
+                    effect="Allow", actions=(mark,), not_actions=(), resources=(mark,), not_resources=(),
+                    principals=(("AWS", mark),), not_principals=(), conditions=(),
+                ),
+                state, node_file, node_line, node_id,
+            )
+        ]
     try:
         raws = _parse_value(value)
     except PARSE_ERRORS as exc:
