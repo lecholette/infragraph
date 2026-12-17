@@ -25,27 +25,26 @@ FORMS = [
     "https://github.com:443/acme/infra-modules.git/",
     "github.com/acme/infra-modules",
     "GITHUB.COM/acme/infra-modules.git",
-    "https://user:tok@github.com/acme/infra-modules.git",
 ]
 
 
 def test_every_spelling_of_a_repository_normalizes_to_one_identity() -> None:
-    assert {tg_source.normalize_remote(f) for f in FORMS} == {"github.com/acme/infra-modules"}
-    assert tg_source.normalize_remote("https://github.com:8443/acme/x") == "github.com:8443/acme/x"  # a real port stays
-    assert tg_source.normalize_remote("github.com/acme/other") != tg_source.normalize_remote(FORMS[0])
+    assert {tg_source.identity_of(f) for f in FORMS} == {"github.com/acme/infra-modules"}
+    assert tg_source.identity_of("https://github.com:8443/acme/x") == "github.com:8443/acme/x"  # a real port stays
+    assert tg_source.identity_of("github.com/acme/other") != tg_source.identity_of(FORMS[0])
 
 
 @pytest.mark.parametrize("spelling", FORMS)
 def test_one_mapping_matches_a_source_in_every_form(spelling: str) -> None:
     mappings = (("github.com/acme/infra-modules@v1.0.0", Path("/m/v1")),)
-    parts = tg_source.parse_source(f"{spelling}//modules/m001?ref=v1.0.0")
+    parts = tg_source.require_source(f"{spelling}//modules/m001?ref=v1.0.0")
     found = tg_source.map_remote(parts, mappings)
     assert found is not None and found.exact and found.module_dir == Path("/m/v1/modules/m001")
     # and the mapping may itself be written in any form
     for form in FORMS:
         found = tg_source.map_remote(parts, ((f"{form}@v1.0.0", Path("/m/v1")),))
         assert found is not None, form
-    other = tg_source.parse_source(f"{spelling}//modules/m001?ref=v1.1.0")
+    other = tg_source.require_source(f"{spelling}//modules/m001?ref=v1.1.0")
     assert tg_source.map_remote(other, mappings) is None  # an exact mapping is for its own ref only
 
 
@@ -326,30 +325,33 @@ def test_source_spellings_and_refs_are_scrubbed_everywhere(tmp_path: Path, capsy
     ):
         assert "CANARY" not in text, label
     report = _report(out)
-    assert sum(r["forms_withheld"] for r in report["repos"]) == report["discovery"]["forms_withheld"]
+    assert report["discovery"]["withheld"] == 1  # the user:CANARY@ source; its stack is never mapped
     lines = args_file.read_text().splitlines()
     assert any(line.startswith("--module-source=github.com/acme/infra-modules@v1.0.0=") for line in lines)
     # the mapping still resolves the stacks whose spelling or query was sensitive
     db = tmp_path / "g.db"
     assert main(["sync", str(live), "--db", str(db), *args_file.read_text().split()]) == 0
     conn = sqlite3.connect(db)
-    for name in ("userinfo", "token", "encoded"):
+    for name in ("token", "encoded"):
         left = conn.execute(
             "select count(*) from diagnostics where code = 'REMOTE_MODULE' and file like ?", (f"%/canary/{name}/%",)
         ).fetchone()[0]
         assert left == 0, name
 
 
-def test_spellings_with_credentials_are_withheld_and_refs_shown_plain() -> None:
+def test_spellings_with_credentials_do_not_parse_and_refs_are_plain() -> None:
     need = modules_prep.Need("github.com/acme/infra-modules", "v1")
     for raw in (
-        "https://user:CANARY@github.com/acme/infra-modules.git", "git::https://tok@github.com/acme/infra-modules.git",
         "git@github.com:acme/infra-modules.git", "git::ssh://git@github.com/acme/infra-modules.git",
         "github.com/acme/infra-modules",
     ):
-        need.add_form(raw)
-    assert need.forms_withheld == 2 and len(need.forms) == 3
-    assert not any("CANARY" in f or "tok@" in f for f in need.forms)
-    assert modules_prep._shown("v1.2.3") == "v1.2.3" and modules_prep._shown(None) is None
-    assert modules_prep._shown("v1/CANARY?x&y") == "<redacted>"
-    assert modules_prep._shown_joined("a,v1/CANARY?x") == "a,<redacted>"
+        parts = tg_source.require_source(raw)
+        assert parts is not None
+        need.add_form(parts)
+    assert len(need.forms) == 3
+    for raw in ("https://user:CANARY@github.com/acme/infra-modules.git", "git::https://tok@github.com/acme/infra-modules.git"):
+        assert tg_source.safe_source(raw) is None
+    # a ref is plain or the parameter is dropped: there is no way to get a non-plain ref out
+    for raw in ("github.com/a/m?ref=v1/CANARY%3Fx", "github.com/a/m?ref=v1%26CANARY", "github.com/a/m?ref=a b"):
+        got = tg_source.require_source(raw)
+        assert got is not None and got.ref is None and got.withheld

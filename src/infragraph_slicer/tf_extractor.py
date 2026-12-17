@@ -334,14 +334,14 @@ def _collect_modules(
                 and mapped is not None
                 and _normalize_source(mapped[1]) == _normalize_source(source_str)
             ):
-                attrs["registry_source"] = source_str
+                attrs["registry_source"] = tg_source.display_of(source_str)
                 rel_dir = os.path.relpath(mapped[0], base_dir)
                 source_str = rel_dir if rel_dir.startswith("..") else f"./{rel_dir}"
                 attrs["source"] = source_str
                 remote = False
             attrs["remote"] = remote
             if remote:
-                source_str = tg_source.scrub_source(source_str)  # no credentials in a persisted or printed URL
+                source_str = tg_source.display_of(source_str)  # only allowlisted source text is persisted or printed
                 attrs["source"] = source_str
             node = _make_node(
                 _join(prefix, f"module.{name}"),

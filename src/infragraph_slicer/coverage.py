@@ -93,10 +93,10 @@ def classify_reason(reason: str, by: str = "") -> tuple[str, str]:
 def _source_of(message: str) -> tuple[str, str]:
     """(repository as host/path, ref) of a REMOTE_MODULE message; ("", "") when the source cannot be read."""
     text = message.split("remote module source not fetched:", 1)[-1].strip()
-    parts = tg_source.parse_source(text)
-    if parts.kind not in ("git", "remote", "tfr"):
+    parts = tg_source.safe_source(text)
+    if parts is None or parts.kind not in ("git", "remote", "tfr"):
         return "", ""
-    return tg_source.normalize_remote(parts.base), parts.shown_ref or ""
+    return parts.identity(), parts.ref or ""
 
 
 class Cause:

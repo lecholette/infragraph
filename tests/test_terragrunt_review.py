@@ -200,10 +200,10 @@ def test_symlinked_stack_file_outside_the_boundary_is_not_read(tmp_path: Path) -
 
 
 def test_remote_name_with_dotdot_is_not_mapped(tmp_path: Path) -> None:
-    parts = tg_source.parse_source("github.com/acme/mods/../../../x")
+    parts = tg_source.require_source("github.com/acme/mods/../../../x")
     assert tg_source.map_remote(parts, (("github.com/acme/mods", tmp_path),)) is None
-    assert tg_source.map_remote(tg_source.parse_source("github.com/acme/mods//sub"), (("github.com/acme/mods", tmp_path),)) is not None
-    assert tg_source.map_remote(tg_source.parse_source("github.com/acme/mods//../../x"), (("github.com/acme/mods", tmp_path),)) is None
+    assert tg_source.map_remote(tg_source.require_source("github.com/acme/mods//sub"), (("github.com/acme/mods", tmp_path),)) is not None
+    assert tg_source.map_remote(tg_source.require_source("github.com/acme/mods//../../x"), (("github.com/acme/mods", tmp_path),)) is None
 
 
 # ------------------------------------------------------------ generate
@@ -352,7 +352,7 @@ def test_credentials_in_sources_and_values_never_reach_sqlite(tmp_path: Path) ->
 
 
 def test_scrub_source_keeps_plain_ssh_user() -> None:
-    assert tg_source.scrub_source("git::ssh://git@github.com/o/r.git?ref=v1") == "git::ssh://git@github.com/o/r.git?ref=v1"
+    assert tg_source.display_of("git::ssh://git@github.com/o/r.git?ref=v1") == "git::ssh://git@github.com/o/r.git?ref=v1"
 
 
 # ------------------------------------------------------------ staleness

@@ -177,8 +177,8 @@ def test_no_mock_outputs_remote_state_config_urls_or_env_values_are_stored(tmp_p
         conn.close()
     assert meta["remote_state"]["backend"] == "s3"
     assert meta["remote_state"]["config"] == {"bucket": "BUCKETNAME"}  # allowlisted keys only; access_key is dropped
-    assert meta["source"] == "git::https://<redacted>@github.com/acme/mods.git//inst?ref=v1&sshkey=<redacted>"
-    assert meta["source_normalized"] == "github.com/acme/mods//inst?ref=v1"
+    assert meta["source"] == "<source withheld>"  # userinfo other than git@ is outside the allowlist grammar
+    assert meta["source_normalized"] == "<source withheld>"
     assert all("mock_outputs" not in d for d in meta["dependencies"])
 
 

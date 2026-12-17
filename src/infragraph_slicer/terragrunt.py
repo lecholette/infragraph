@@ -26,7 +26,7 @@ from infragraph_slicer import confine, sensitivity, tg_provenance, tg_source, va
 from infragraph_slicer.tg_provenance import FileCtx, Origin
 from infragraph_slicer.store import DiagnosticRecord, NodeRecord
 
-scrub_source = tg_source.scrub_source
+scrub_source = tg_source.safe_text
 
 STACK_FILE = "terragrunt.hcl"
 STACK_KEY = "__stack__"
@@ -133,7 +133,9 @@ def parse_module_sources(items: list[str] | None) -> tuple[tuple[str, Path], ...
     for item in items or []:
         prefix, sep, directory = item.rpartition("=")
         if not sep or not prefix or not directory:
-            raise ValueError(f"--module-source expects PREFIX=LOCAL_DIR or PREFIX@REF=LOCAL_DIR, got {item!r}")
+            raise ValueError("--module-source expects PREFIX=LOCAL_DIR or PREFIX@REF=LOCAL_DIR")
+        if tg_source.identity_of(tg_source.split_mapping(prefix)[0]) is None:
+            raise ValueError("--module-source PREFIX is not a plain source (host/path, optional git@ login; no other userinfo)")
         out.append((prefix, Path(directory).expanduser().resolve()))
     return tuple(out)
 
@@ -1583,35 +1585,44 @@ def build_stack(run: TgRun, stack_dir: Path) -> StackBuild:
         sink.diag(hcl_rel, tf_line, "TG_SOURCE_UNRESOLVED", f"terraform.source is UNRESOLVED ({src.reason}); the module is unknown")
         meta["source_kind"] = "unresolved"
     elif isinstance(src, str):
-        parts = tg_source.parse_source(src)
-        shown = tg_source.display_source(parts)  # normalized host/path, subdir and ref: what mappings and findings compare
-        original = tg_source.original_source(parts)  # as written, credentials scrubbed: what an agent quotes back
-        meta.update({
-            "source": original, "source_normalized": shown, "source_kind": parts.kind,
-            "ref": parts.shown_ref, "subdir": parts.subdir,
-        })
-        if parts.kind == "local":
-            module_dir = Path(os.path.normpath(stack_dir / parts.base / parts.subdir))
+        parts = tg_source.safe_source(src)
+        if parts is None:
+            # not in the allowlist grammar: nothing of the text is kept, and the module is never fetched or mapped
+            remote = True
+            source_text = tg_source.WITHHELD
+            meta.update({"source": tg_source.WITHHELD, "source_normalized": tg_source.WITHHELD, "source_kind": "remote", "ref": None, "subdir": ""})
+            sink.diag(hcl_rel, tf_line, "REMOTE_MODULE", f"remote module source not fetched: {tg_source.WITHHELD}")
         else:
-            registry_source = shown
-            mapped = tg_source.map_remote(parts, run.options.module_sources)
-            if mapped is not None:
-                checkout, module_dir = mapped.checkout, mapped.module_dir
-                mapping_root = mapped.root
-                meta["mapped_checkout"] = rel_posix(checkout, run.root)
-                meta["mapping"] = {
-                    "kind": "exact" if mapped.exact else "substitute",
-                    "prefix": mapped.prefix,
-                    "ref": mapped.ref,
-                    "requested_ref": parts.shown_ref,
-                }
-                allowed_dir = checkout
-                if not mapped.exact:
-                    meta["substitute"] = f"substitute checkout for ref {parts.shown_ref or '(none)'}"
+            shown = parts.compact()  # normalized host/path, subdir and ref: what mappings and findings compare
+            original = parts.display()  # as written, restricted to the allowlist grammar: what an agent quotes back
+            meta.update({
+                "source": original, "source_normalized": shown, "source_kind": parts.kind,
+                "ref": parts.ref, "subdir": parts.subdir,
+            })
+            if parts.withheld:
+                meta["params_withheld"] = True
+            if parts.kind == "local":
+                module_dir = Path(os.path.normpath(stack_dir / parts.path / parts.subdir))
             else:
-                remote = True
-                source_text = original
-                sink.diag(hcl_rel, tf_line, "REMOTE_MODULE", f"remote module source not fetched: {original}")
+                registry_source = shown
+                mapped = tg_source.map_remote(parts, run.options.module_sources)
+                if mapped is not None:
+                    checkout, module_dir = mapped.checkout, mapped.module_dir
+                    mapping_root = mapped.root
+                    meta["mapped_checkout"] = rel_posix(checkout, run.root)
+                    meta["mapping"] = {
+                        "kind": "exact" if mapped.exact else "substitute",
+                        "prefix": mapped.prefix,
+                        "ref": mapped.ref,
+                        "requested_ref": parts.ref,
+                    }
+                    allowed_dir = checkout
+                    if not mapped.exact:
+                        meta["substitute"] = f"substitute checkout for ref {parts.ref or '(none)'}"
+                else:
+                    remote = True
+                    source_text = original
+                    sink.diag(hcl_rel, tf_line, "REMOTE_MODULE", f"remote module source not fetched: {original}" + (" (params withheld)" if parts.withheld else ""))
     else:
         has_tf = any(p.suffix == ".tf" for p in stack_dir.iterdir() if p.is_file())
         if has_tf:

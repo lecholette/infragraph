@@ -144,18 +144,18 @@ def test_every_assume_role_block_is_listed(tmp_path: Path) -> None:
         "git::https://github.com/acme/m.git//mod?ref=v1&depth=CANARY_DEPTH",
         "git::https://github.com/acme/m.git//mod?ref=v1&version=CANARY_VER",
         "git::https://github.com/acme/m.git//mod?ref=v1&archive=CANARY_ARC",
-        "git::https://github.com/acme/m.git//mod?ref=v1&tag=CANARY_TAG&branch=CANARY_BR&rev=CANARY_REV",
+        "git::https://github.com/acme/m.git//mod?ref=v1&rev=CANARY_REV&foo=CANARY_FOO",
         "git::https://github.com/a/b.git?ref%3Dmain%26token%3DCANARY_ENC",
         "git::https://github.com/a/b.git?CANARY_BARE",
     ],
 )
 def test_original_source_keeps_only_narrow_query_values(raw: str) -> None:
-    assert "CANARY" not in tg_source.original_source(tg_source.parse_source(raw))
+    assert "CANARY" not in tg_source.display_of(raw)
 
 
 def test_original_source_keeps_well_shaped_query_values() -> None:
     raw = "git::https://github.com/acme/m.git//mod?ref=v1&depth=1&archive=zip&version=1.2.3&rev=abcdef1"
-    assert tg_source.original_source(tg_source.parse_source(raw)) == raw
+    assert tg_source.display_of(raw) == raw
 
 
 @pytest.mark.parametrize(
@@ -167,13 +167,13 @@ def test_original_source_keeps_well_shaped_query_values() -> None:
     ],
 )
 def test_userinfo_with_at_or_slash_is_scrubbed_everywhere(raw: str) -> None:
-    parts = tg_source.parse_source(raw)
-    for text in (tg_source.original_source(parts), tg_source.display_source(parts), tg_source.scrub_source(raw)):
-        assert "CANARY" not in text, text
-    assert tg_source.display_source(parts).startswith("github.com/")
+    assert tg_source.safe_source(raw) is None  # userinfo other than git@ never parses, so nothing of it is kept
+    assert "CANARY" not in tg_source.display_of(raw)
+    assert tg_source.display_of(raw) == tg_source.WITHHELD
 
 
-def test_userinfo_scrubbing_leaves_hosts_ports_and_ref_suffixes_alone() -> None:
-    for raw in ("https://github.com/acme/m@v1", "https://host:8080/acme/m.git", "git::ssh://git@github.com/acme/m.git"):
-        assert tg_source.scrub_source(raw) == raw
-    assert tg_source.display_source(tg_source.parse_source("https://host:8080/acme/m.git")) == "host:8080/acme/m"
+def test_hosts_and_ports_display_verbatim_and_at_in_a_path_is_withheld() -> None:
+    for raw in ("https://host:8080/acme/m.git", "git::ssh://git@github.com/acme/m.git"):
+        assert tg_source.display_of(raw) == raw
+    assert tg_source.display_of("https://github.com/acme/m@v1") == tg_source.WITHHELD  # an @ in a path is outside the grammar
+    assert tg_source.require_source("https://host:8080/acme/m.git").compact() == "host:8080/acme/m"

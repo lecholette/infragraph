@@ -343,14 +343,15 @@ def test_a_source_derived_from_a_secret_is_unresolved_not_kept(tmp_path: Path) -
     [
         ("git::ssh://git@github.com/acme/modules.git//lambda?ref=v1.4.0", "git::ssh://git@github.com/acme/modules.git//lambda?ref=v1.4.0"),
         ("git@github.com:acme/modules.git//lambda?ref=v1", "git@github.com:acme/modules.git//lambda?ref=v1"),
-        ("git::https://user:CANARYpw@github.com/acme/m.git//x?ref=v1", "git::https://<redacted>@github.com/acme/m.git//x?ref=v1"),
-        ("git::https://CANARYtok@github.com/acme/m.git?ref=v1&token=CANARYq&foo=CANARYfoo", "git::https://<redacted>@github.com/acme/m.git?ref=v1&token=<redacted>&foo=<redacted>"),
-        ("github.com/acme/modules//x?ref=a b", "github.com/acme/modules//x?ref=<redacted>"),
+        ("git::https://user:CANARYpw@github.com/acme/m.git//x?ref=v1", "<source withheld>"),
+        ("git::https://CANARYtok@github.com/acme/m.git?ref=v1&token=CANARYq&foo=CANARYfoo", "<source withheld>"),
+        ("git::https://github.com/acme/m.git?ref=v1&token=CANARYq&foo=CANARYfoo", "git::https://github.com/acme/m.git?ref=v1"),
+        ("github.com/acme/modules//x?ref=a b", "github.com/acme/modules//x"),
         ("../../modules/app", "../../modules/app"),
     ],
 )
 def test_original_source_form_is_kept_with_credentials_scrubbed(raw: str, shown: str) -> None:
-    got = tg_source.original_source(tg_source.parse_source(raw))
+    got = tg_source.display_of(raw)
     assert got == shown
     assert "CANARY" not in got
 

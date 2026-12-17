@@ -149,8 +149,8 @@ def test_tg_remote_source_credentials_are_scrubbed(tmp_path: Path, tg_source_tex
 
 
 def test_plain_sources_keep_their_ref() -> None:
-    assert tg_source.display_source(tg_source.parse_source("git::https://example.com/org/mod.git//app?ref=v1.2/x")) == "example.com/org/mod//app?ref=v1.2/x"
-    assert tg_source.scrub_source("git@github.com:org/mod.git?ref=v1") == "git@github.com:org/mod.git?ref=v1"
+    assert tg_source.require_source("git::https://example.com/org/mod.git//app?ref=v1.2/x").compact() == "example.com/org/mod//app?ref=v1.2/x"
+    assert tg_source.display_of("git@github.com:org/mod.git?ref=v1") == "git@github.com:org/mod.git?ref=v1"
 
 
 # --- B1: nothing outside the boundary is stat'ed

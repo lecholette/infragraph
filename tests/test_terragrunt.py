@@ -442,18 +442,18 @@ def test_missing_include_is_a_diagnostic_and_inputs_become_possible(tmp_path: Pa
 
 
 def test_source_parsing_forms() -> None:
-    p = tg_source.parse_source("git::ssh://git@github.com/org/infra.git//modules/vpc?ref=v1.2.3")
+    p = tg_source.require_source("git::ssh://git@github.com/org/infra.git//modules/vpc?ref=v1.2.3")
     assert (p.kind, p.subdir, p.ref) == ("git", "modules/vpc", "v1.2.3")
-    p = tg_source.parse_source("git@github.com:org/infra.git//modules/vpc?ref=v1")
-    assert (p.kind, p.subdir, p.ref, p.base) == ("git", "modules/vpc", "v1", "git@github.com:org/infra.git")
-    p = tg_source.parse_source("tfr:///terraform-aws-modules/vpc/aws?version=5.0.0")
+    p = tg_source.require_source("git@github.com:org/infra.git//modules/vpc?ref=v1")
+    assert (p.kind, p.subdir, p.ref, p.form_text()) == ("git", "modules/vpc", "v1", "git@github.com:org/infra.git")
+    p = tg_source.require_source("tfr:///terraform-aws-modules/vpc/aws?version=5.0.0")
     assert p.kind == "tfr"
-    p = tg_source.parse_source("https://example.com/mods.zip//sub")
+    p = tg_source.require_source("https://example.com/mods.zip//sub")
     assert (p.kind, p.subdir) == ("remote", "sub")
-    p = tg_source.parse_source("../../modules//vpc")
-    assert (p.kind, p.base, p.subdir) == ("local", "../../modules", "vpc")
-    assert tg_source.normalize_remote("git::ssh://git@github.com/org/infra.git") == tg_source.normalize_remote("git@github.com:org/infra.git")
-    assert tg_source.normalize_remote("https://github.com/org/infra") == tg_source.normalize_remote("git@github.com:org/infra.git")
+    p = tg_source.require_source("../../modules//vpc")
+    assert (p.kind, p.path, p.subdir) == ("local", "../../modules", "vpc")
+    assert tg_source.identity_of("git::ssh://git@github.com/org/infra.git") == tg_source.identity_of("git@github.com:org/infra.git")
+    assert tg_source.identity_of("https://github.com/org/infra") == tg_source.identity_of("git@github.com:org/infra.git")
 
 
 def _checkout(tmp_path: Path) -> Path:
