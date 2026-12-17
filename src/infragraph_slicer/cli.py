@@ -17,6 +17,7 @@ from infragraph_slicer.exposure import (
 )
 from infragraph_slicer.impact import impact, render_impact
 from infragraph_slicer.mapper import render_map
+from infragraph_slicer import query as query_mod
 from infragraph_slicer.router import (
     render_route_json,
     render_route_markdown,
@@ -32,7 +33,7 @@ from infragraph_slicer.slicer import (
 )
 from infragraph_slicer.tf_extractor import sync_root
 
-IMPLEMENTED = ("sync", "map", "slice", "route", "exposure", "impact", "delta")
+IMPLEMENTED = ("sync", "map", "slice", "route", "exposure", "impact", "delta", "query", "show")
 
 SUBCOMMANDS = ("sync", "map", "route", "slice", "impact", "exposure", "delta", "verify")
 
@@ -65,10 +66,112 @@ def build_parser() -> argparse.ArgumentParser:
     _add_exposure_parser(subparsers)
     _add_impact_parser(subparsers)
     _add_delta_parser(subparsers)
+    _add_query_parser(subparsers)
     for name in SUBCOMMANDS:
         if name not in IMPLEMENTED:
             subparsers.add_parser(name)
     return parser
+
+
+QUERY_EPILOG = """\
+Filters AND together. Globs: * and ? only (brackets are literal).
+  --kind K        resource|data|module|variable|local|output|provider|cli_call
+  --type GLOB     e.g. aws_lb_listener, aws_lb*
+  --module M      module path prefix or glob, e.g. module.network_000 or 'module.net*'
+  --name GLOB     full address; matches base id and per-instance addresses
+  --where A=V     repeatable; A may be dotted (metadata_options.http_tokens).
+                  Operators: = != ~ (glob) and 'A?' (is set). Compares the
+                  RESOLVED value (variables, locals, module inputs, instances).
+                  Unresolved values match as 'possible', never dropped. With
+                  several blocks of the same name, any block may satisfy it.
+  --refs-to ID    nodes that reference ID (edges src -> ID); --depth N transitive
+  --refs-from ID  nodes ID references; --depth N transitive
+Instances of count/for_each resources and modules are separate results
+(aws_x.y["k"], aws_x.y[0], module.m["k"].aws_x.y); a base address matches all.
+Examples:
+  query --db g.db --kind data
+  query --db g.db --type aws_lb_listener --where ssl_policy=ELBSecurityPolicy-2016-08
+  query --db g.db --type aws_instance --where 'metadata_options.http_tokens!=required' --count
+  query --db g.db --type aws_lambda_function --refs-to aws_iam_role.r --count
+"""
+
+SHOW_EPILOG = """\
+Prints kind/type, file:line, module call chain, instance addresses, resolved
+attributes (UNRESOLVED ones carry the reason and raw expression), and direct
+references in and out with the attribute that carries each. ADDRESS may be a
+base id or an instance address such as aws_x.y["k"]."""
+
+
+def _add_query_parser(subparsers: argparse._SubParsersAction) -> None:
+    q = subparsers.add_parser(
+        "query",
+        help="list nodes by kind/type/module/name/attribute/references",
+        description="List nodes matching AND-ed filters; answers most inventory questions in one call.",
+        epilog=QUERY_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    q.add_argument("--db", required=True)
+    q.add_argument("--kind", default=None, choices=query_mod.KINDS)
+    q.add_argument("--type", default=None)
+    q.add_argument("--module", default=None)
+    q.add_argument("--name", default=None)
+    q.add_argument("--where", action="append", default=[], metavar="ATTR=VALUE")
+    q.add_argument("--refs-to", dest="refs_to", default=None, metavar="ID")
+    q.add_argument("--refs-from", dest="refs_from", default=None, metavar="ID")
+    q.add_argument("--depth", type=int, default=1)
+    q.add_argument("--count", action="store_true")
+    q.add_argument("--format", choices=("markdown", "ids", "json"), default="markdown")
+    s = subparsers.add_parser(
+        "show",
+        help="show one node: attributes, refs, instances, module chain",
+        description="Inspect a single node.",
+        epilog=SHOW_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    s.add_argument("--db", required=True)
+    s.add_argument("address")
+    s.add_argument("--format", choices=("markdown", "json"), default="markdown")
+
+
+def _query_error(exc: query_mod.QueryError) -> int:
+    print(f"error: {safe_inline(exc)}", file=sys.stderr)
+    for hint in exc.suggestions:
+        print(f"hint: {safe_inline(hint)}", file=sys.stderr)
+    return 2
+
+
+def _cmd_query(args: argparse.Namespace) -> int:
+    conn, _root = _load_snapshot(args)
+    if conn is None:
+        return 2
+    spec = query_mod.QuerySpec(
+        args.kind, args.type, args.module, args.name, tuple(args.where),
+        args.refs_to, args.refs_from, args.depth,
+    )
+    try:
+        rows = query_mod.query(conn, spec)
+        print(query_mod.render_query(rows, spec, args.format, args.count), end="")
+        if args.format == "ids" and not args.count:
+            for note in query_mod.truncation_notes(rows):
+                print(f"TRUNCATED: {safe_inline(note)}", file=sys.stderr)
+        return 0
+    except query_mod.QueryError as exc:
+        return _query_error(exc)
+    finally:
+        conn.close()
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    conn, _root = _load_snapshot(args)
+    if conn is None:
+        return 2
+    try:
+        print(query_mod.render_show(query_mod.show(conn, args.address), args.format), end="")
+        return 0
+    except query_mod.QueryError as exc:
+        return _query_error(exc)
+    finally:
+        conn.close()
 
 
 def _add_impact_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -484,5 +587,9 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_impact(args)
     if args.command == "delta":
         return _cmd_delta(args)
+    if args.command == "query":
+        return _cmd_query(args)
+    if args.command == "show":
+        return _cmd_show(args)
     print("not implemented yet", file=sys.stderr)
     return 2
