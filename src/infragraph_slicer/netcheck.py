@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import ipaddress
 from dataclasses import dataclass
-from typing import Any, Iterable, Literal, Protocol
+from typing import Any, Iterable, Literal, Protocol, cast
 
+from infragraph_slicer import values
 from infragraph_slicer.store import NodeRecord
 
 CidrClass = Literal["internet", "public", "private", "unknown"]
@@ -61,6 +62,9 @@ class IngressRule:
     sg_resolved: bool = True
     instance: str = ""
     sg_instance: str = ""
+    unresolved_attr: str = ""
+    unresolved_reason: str = ""
+    unresolved_value: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +167,21 @@ def _resolve_value(
     return resolver(node, value)
 
 
+def _resolve_value_with_reason(
+    graph: GraphLike, node: NodeRecord, value: Any
+) -> tuple[Any, str | None]:
+    resolver = getattr(graph, "resolve_value_with_reason", None)
+    if callable(resolver):
+        result, reason = cast(
+            tuple[Any, str | None], resolver(node, value)
+        )
+        return result, reason
+    resolved = _resolve_value(graph, node, value)
+    if values.is_unresolved_value(resolved):
+        return resolved, "unknown value"
+    return resolved, None
+
+
 def _flatten_scalars(value: Any) -> list[Any]:
     if isinstance(value, (list, tuple)):
         out: list[Any] = []
@@ -176,19 +195,28 @@ def _flatten_scalars(value: Any) -> list[Any]:
     return []
 
 
+def _assumed_cidr(attr: str) -> str:
+    return "::/0" if "ipv6" in attr else "0.0.0.0/0"
+
+
 def _cidr_entries(
     graph: GraphLike,
     node: NodeRecord,
     container: dict[str, Any],
     attrs: tuple[str, ...],
-) -> list[tuple[str, str]]:
-    entries: list[tuple[str, str]] = []
+) -> list[tuple[str, str, str | None]]:
+    entries: list[tuple[str, str, str | None]] = []
     for attr in attrs:
         if attr not in container:
             continue
-        resolved = _resolve_value(graph, node, container[attr])
+        resolved, reason = _resolve_value_with_reason(
+            graph, node, container[attr]
+        )
+        if values.is_unresolved_value(resolved):
+            entries.append((attr, _assumed_cidr(attr), reason or "unknown value"))
+            continue
         for value in _flatten_scalars(resolved):
-            entries.append((attr, str(value)))
+            entries.append((attr, str(value), None))
     return entries
 
 
@@ -241,10 +269,11 @@ def _make_rule(
     entries = _cidr_entries(graph, node, container, cidr_attrs)
     if not entries:
         return None
-    best_attr = max(
+    best = max(
         entries, key=lambda entry: CLASS_ORDER[classify_cidr(entry[1])]
-    )[0]
-    cidrs = tuple(value for _attr, value in entries)
+    )
+    cidrs = tuple(entry[1] for entry in entries)
+    unresolved = next((entry for entry in entries if entry[2] is not None), None)
     resolved_port = _port(_resolve_value(graph, node, from_port))
     resolved_to_port = _port(_resolve_value(graph, node, to_port))
     resolved_protocol = _resolve_value(graph, node, protocol)
@@ -252,7 +281,7 @@ def _make_rule(
         sg=sg_id,
         source=node.id,
         file=node.file,
-        line=graph.line_for_attr(node, best_attr),
+        line=graph.line_for_attr(node, best[0]),
         from_port=resolved_port,
         to_port=resolved_to_port,
         protocol=str(resolved_protocol) if resolved_protocol is not None else "",
@@ -262,6 +291,11 @@ def _make_rule(
         sg_resolved=sg_resolved,
         instance=instance,
         sg_instance=sg_instance,
+        unresolved_attr=unresolved[0] if unresolved else "",
+        unresolved_reason=str(unresolved[2]) if unresolved else "",
+        unresolved_value=(
+            str(container.get(unresolved[0], "")) if unresolved else ""
+        ),
     )
 
 

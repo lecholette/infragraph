@@ -91,7 +91,36 @@ CHAIN_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_-]*|\d+)|\[([^\]]*)\]")
 INT_RE = re.compile(r"^-?\d+$")
 FLOAT_RE = re.compile(r"^-?\d+\.\d+$")
 CALL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_:]*)\(")
-MAX_DEPTH = 16
+MAX_DEPTH = 32
+MAX_RESOLVED_LEN = 4096
+MAX_STEPS = 10000
+MAX_RANGE_LEN = 4096
+
+
+class _LimitExceeded(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _cap_text(text: str) -> str:
+    if len(text) > MAX_RESOLVED_LEN:
+        raise _LimitExceeded("length cap")
+    return text
+
+
+def is_unresolved_value(value: Any) -> bool:
+    if value is UNRESOLVED:
+        return True
+    if isinstance(value, str):
+        return "${" in value
+    if isinstance(value, _Alternatives):
+        return any(is_unresolved_value(option) for option in value.options)
+    if isinstance(value, (list, tuple)):
+        return any(is_unresolved_value(item) for item in value)
+    if isinstance(value, dict):
+        return any(is_unresolved_value(item) for item in value.values())
+    return False
 
 
 def join_id(prefix: str, ident: str) -> str:
@@ -253,6 +282,11 @@ def _unquote_hcl(text: str) -> str:
 class ValueResolver:
     def __init__(self, by_id: dict[str, NodeRecord]) -> None:
         self.by_id = by_id
+        self._steps = 0
+        self._reasons: list[str] = []
+        self._local_cache: dict[tuple[str, str], tuple[Any, str | None]] = {}
+        self._var_cache: dict[tuple[str, str], tuple[Any, str | None]] = {}
+        self._output_cache: dict[tuple[str, str], tuple[Any, str | None]] = {}
 
     def resolve(
         self,
@@ -260,10 +294,30 @@ class ValueResolver:
         value: Any,
         env: dict[str, Any] | None = None,
     ) -> Any:
-        result = self._resolve_value(node, value, env or {}, 0)
-        if isinstance(result, _Alternatives):
-            return _pick_riskier(result.options)
+        result, _reason = self.resolve_with_reason(node, value, env)
         return result
+
+    def resolve_with_reason(
+        self,
+        node: NodeRecord,
+        value: Any,
+        env: dict[str, Any] | None = None,
+    ) -> tuple[Any, str | None]:
+        self._begin()
+        try:
+            result = self._resolve_value(node, value, env or {}, 0)
+        except _LimitExceeded as exc:
+            self._note_reason(exc.reason)
+            result = UNRESOLVED
+        except RecursionError:
+            self._note_reason("depth limit")
+            result = UNRESOLVED
+        if isinstance(result, _Alternatives):
+            result = _pick_riskier(result.options)
+        reason = None
+        if is_unresolved_value(result):
+            reason = self._reasons[0] if self._reasons else "unknown value"
+        return result, reason
 
     def resolve_choices(
         self,
@@ -271,8 +325,68 @@ class ValueResolver:
         value: Any,
         env: dict[str, Any] | None = None,
     ) -> list[Any]:
-        result = self._resolve_value(node, value, env or {}, 0)
-        return _choice_options(result)
+        choices, _reason = self.resolve_choices_with_reason(node, value, env)
+        return choices
+
+    def resolve_choices_with_reason(
+        self,
+        node: NodeRecord,
+        value: Any,
+        env: dict[str, Any] | None = None,
+    ) -> tuple[list[Any], str | None]:
+        self._begin()
+        try:
+            result = self._resolve_value(node, value, env or {}, 0)
+            choices = _choice_options(result)
+        except _LimitExceeded as exc:
+            self._note_reason(exc.reason)
+            choices = [UNRESOLVED]
+        except RecursionError:
+            self._note_reason("depth limit")
+            choices = [UNRESOLVED]
+        reason = None
+        if any(is_unresolved_value(choice) for choice in choices):
+            reason = self._reasons[0] if self._reasons else "unknown value"
+        return choices, reason
+
+    def _begin(self) -> None:
+        self._steps = 0
+        self._reasons = []
+
+    def _note_reason(self, reason: str) -> None:
+        if reason not in self._reasons:
+            self._reasons.append(reason)
+
+    def _consume_step(self) -> bool:
+        self._steps += 1
+        if self._steps > MAX_STEPS:
+            self._note_reason("step budget")
+            return False
+        return True
+
+    def _store_memo(
+        self,
+        cache: dict[tuple[str, str], tuple[Any, str | None]],
+        key: tuple[str, str],
+        before: int,
+        result: Any,
+    ) -> Any:
+        del before
+        if not is_unresolved_value(result):
+            cache[key] = (result, None)
+        return result
+
+    def _memo_lookup(
+        self,
+        cache: dict[tuple[str, str], tuple[Any, str | None]],
+        key: tuple[str, str],
+    ) -> tuple[bool, Any]:
+        if key not in cache:
+            return False, None
+        value, reason = cache[key]
+        if reason is not None:
+            self._note_reason(reason)
+        return True, value
 
     def _resolve_value(
         self,
@@ -281,8 +395,11 @@ class ValueResolver:
         env: dict[str, Any],
         depth: int,
     ) -> Any:
+        if not self._consume_step():
+            return UNRESOLVED
         if depth > MAX_DEPTH:
-            return value
+            self._note_reason("depth limit")
+            return UNRESOLVED
         if isinstance(value, str):
             return self._resolve_string(node, value, env, depth)
         if isinstance(value, list):
@@ -357,7 +474,10 @@ class ValueResolver:
         env: dict[str, Any],
         depth: int,
     ) -> Any:
+        if not self._consume_step():
+            return UNRESOLVED
         if depth > MAX_DEPTH:
+            self._note_reason("depth limit")
             return UNRESOLVED
         text = _strip_outer_parens(expr.strip())
         if not text:
@@ -744,6 +864,8 @@ class ValueResolver:
     ) -> Any:
         current = value
         for position, (kind, raw) in enumerate(steps):
+            if not self._consume_step():
+                return UNRESOLVED
             if isinstance(current, _Alternatives):
                 rest = steps[position:]
                 return _make_choice(
@@ -786,11 +908,21 @@ class ValueResolver:
         target = self.by_id.get(join_id(node.module_path, f"var.{name}"))
         if target is None or target.kind != "variable":
             return UNRESOLVED
+        key = (target.module_path, name)
+        found, cached = self._memo_lookup(self._var_cache, key)
+        if found:
+            return cached
+        before = len(self._reasons)
         module = (
             self.by_id.get(target.module_path) if target.module_path else None
         )
         if module is not None and name in module.attrs:
             envs = self._module_envs(module, depth + 1)
+            if envs == [{}]:
+                result = self._resolve_value(
+                    module, module.attrs[name], {}, depth + 1
+                )
+                return self._store_memo(self._var_cache, key, before, result)
             return _make_choice(
                 [
                     self._resolve_value(
@@ -799,7 +931,8 @@ class ValueResolver:
                     for env in envs
                 ]
             )
-        return self._variable_default(target, depth + 1)
+        result = self._variable_default(target, depth + 1)
+        return self._store_memo(self._var_cache, key, before, result)
 
     def _module_envs(
         self, module: NodeRecord, depth: int
@@ -834,9 +967,15 @@ class ValueResolver:
             return UNRESOLVED
         if "value" not in target.attrs:
             return UNRESOLVED
-        return self._resolve_value(
+        key = (target.module_path, name)
+        found, cached = self._memo_lookup(self._local_cache, key)
+        if found:
+            return cached
+        before = len(self._reasons)
+        result = self._resolve_value(
             target, target.attrs["value"], {}, depth + 1
         )
+        return self._store_memo(self._local_cache, key, before, result)
 
     def _lookup_output(
         self,
@@ -851,9 +990,15 @@ class ValueResolver:
             return UNRESOLVED
         if "value" not in target.attrs:
             return UNRESOLVED
-        return self._resolve_value(
+        key = (target.module_path, ident)
+        found, cached = self._memo_lookup(self._output_cache, key)
+        if found:
+            return cached
+        before = len(self._reasons)
+        result = self._resolve_value(
             target, target.attrs["value"], {}, depth + 1
         )
+        return self._store_memo(self._output_cache, key, before, result)
 
 
 def _split_map_entry(entry: str) -> tuple[str, str] | None:
@@ -1004,6 +1149,7 @@ _OPERATOR_PRECEDENCE = {
     ">": 3,
     ">=": 3,
     "+": 4,
+    "-": 4,
 }
 
 
@@ -1035,7 +1181,7 @@ def _operator_at(text: str, index: int) -> str | None:
         if text.startswith(candidate, index):
             return candidate
     char = text[index]
-    if char in "<>+":
+    if char in "<>+-":
         return char
     return None
 
@@ -1086,6 +1232,8 @@ def _apply_binary(operator: str, left: Any, right: Any) -> Any:
         return equal if operator == "==" else not equal
     if operator == "+":
         return _binary_plus(left, right)
+    if operator == "-":
+        return _binary_minus(left, right)
     return _compare_values(operator, left, right)
 
 
@@ -1095,7 +1243,17 @@ def _binary_plus(left: Any, right: Any) -> Any:
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
         return left + right
     if isinstance(left, str) and isinstance(right, str):
+        if len(left) + len(right) > MAX_RESOLVED_LEN:
+            raise _LimitExceeded("length cap")
         return left + right
+    return UNRESOLVED
+
+
+def _binary_minus(left: Any, right: Any) -> Any:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return UNRESOLVED
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left - right
     return UNRESOLVED
 
 
@@ -1324,12 +1482,17 @@ def _literal_value(text: str) -> Any:
 
 def _join_segments(segments: list[tuple[str, Any]]) -> str:
     pieces: list[str] = []
+    total = 0
     for kind, payload in segments:
         if kind == "lit":
-            pieces.append(str(payload))
-            continue
-        result, original = payload
-        pieces.append(_segment_text(result, original))
+            piece = str(payload)
+        else:
+            result, original = payload
+            piece = _segment_text(result, original)
+        total += len(piece)
+        if total > MAX_RESOLVED_LEN:
+            raise _LimitExceeded("length cap")
+        pieces.append(piece)
     return "".join(pieces)
 
 
@@ -1367,6 +1530,7 @@ FUNCTIONS: dict[str, Callable[[list[Any]], Any]] = {
     "cidrhost": lambda args: _cidrhost(args),
     "cidrnetmask": lambda args: _cidrnetmask(args),
     "format": lambda args: _format(args),
+    "range": lambda args: _range(args),
     "length": lambda args: _length(args),
     "lower": lambda args: _string_case("lower", args),
     "upper": lambda args: _string_case("upper", args),
@@ -1413,16 +1577,38 @@ def _length(args: list[Any]) -> Any:
     return UNRESOLVED
 
 
+def _range(args: list[Any]) -> Any:
+    if len(args) not in (1, 2, 3) or not all(_int_like(arg) for arg in args):
+        return UNRESOLVED
+    numbers = [int(arg) for arg in args]
+    if len(numbers) == 1:
+        start, stop, step = 0, numbers[0], 1
+    elif len(numbers) == 2:
+        start, stop, step = numbers[0], numbers[1], 1
+    else:
+        start, stop, step = numbers
+    if step == 0:
+        return UNRESOLVED
+    try:
+        values = range(start, stop, step)
+        count = len(values)
+    except (ValueError, OverflowError):
+        return UNRESOLVED
+    if count > MAX_RANGE_LEN:
+        raise _LimitExceeded("length cap")
+    return list(values)
+
+
 def _string_case(name: str, args: list[Any]) -> Any:
     if len(args) != 1 or not isinstance(args[0], str):
         return UNRESOLVED
     if name == "lower":
-        return args[0].lower()
+        return _cap_text(args[0].lower())
     if name == "upper":
-        return args[0].upper()
+        return _cap_text(args[0].upper())
     if name == "title":
-        return args[0].title()
-    return args[0].strip()
+        return _cap_text(args[0].title())
+    return _cap_text(args[0].strip())
 
 
 def _tostring(args: list[Any]) -> Any:
@@ -1431,7 +1617,7 @@ def _tostring(args: list[Any]) -> Any:
     value = args[0]
     if isinstance(value, bool):
         return "true" if value else "false"
-    return value if isinstance(value, str) else str(value)
+    return value if isinstance(value, str) else _cap_text(str(value))
 
 
 def _tonumber(args: list[Any]) -> Any:
@@ -1474,8 +1660,8 @@ def _substr(args: list[Any]) -> Any:
     start = int(offset)
     size = int(length)
     if size < 0:
-        return args[0][start:]
-    return args[0][start : start + size]
+        return _cap_text(args[0][start:])
+    return _cap_text(args[0][start : start + size])
 
 
 def _int_like(value: Any) -> bool:
@@ -1485,7 +1671,7 @@ def _int_like(value: Any) -> bool:
 def _trim(args: list[Any]) -> Any:
     if len(args) != 2 or not all(isinstance(arg, str) for arg in args):
         return UNRESOLVED
-    return str(args[0]).strip(str(args[1]))
+    return _cap_text(str(args[0]).strip(str(args[1])))
 
 
 def _trim_affix(args: list[Any], *, prefix: bool) -> Any:
@@ -1493,12 +1679,12 @@ def _trim_affix(args: list[Any], *, prefix: bool) -> Any:
         return UNRESOLVED
     text, affix = str(args[0]), str(args[1])
     if not affix:
-        return text
+        return _cap_text(text)
     if prefix and text.startswith(affix):
-        return text[len(affix) :]
+        return _cap_text(text[len(affix) :])
     if not prefix and text.endswith(affix):
-        return text[: -len(affix)]
-    return text
+        return _cap_text(text[: -len(affix)])
+    return _cap_text(text)
 
 
 def _compact(args: list[Any]) -> Any:
@@ -1598,7 +1784,15 @@ def _join(args: list[Any]) -> Any:
     separator, items = args
     if not isinstance(separator, str) or not isinstance(items, list):
         return UNRESOLVED
-    return separator.join(str(item) for item in items)
+    pieces: list[str] = []
+    total = 0
+    for index, item in enumerate(items):
+        piece = str(item)
+        total += len(piece) + (len(separator) if index else 0)
+        if total > MAX_RESOLVED_LEN:
+            raise _LimitExceeded("length cap")
+        pieces.append(piece)
+    return separator.join(pieces)
 
 
 def _element(args: list[Any]) -> Any:
@@ -1615,7 +1809,14 @@ def _element(args: list[Any]) -> Any:
 def _replace(args: list[Any]) -> Any:
     if len(args) != 3 or not all(isinstance(arg, str) for arg in args):
         return UNRESOLVED
-    return str(args[0]).replace(str(args[1]), str(args[2]))
+    text, old, new = str(args[0]), str(args[1]), str(args[2])
+    if old == "":
+        projected = len(text) + (len(text) + 1) * len(new)
+    else:
+        projected = len(text) + text.count(old) * (len(new) - len(old))
+    if projected > MAX_RESOLVED_LEN:
+        raise _LimitExceeded("length cap")
+    return text.replace(old, new)
 
 
 def _cidrsubnet(args: list[Any]) -> Any:
@@ -1688,79 +1889,122 @@ def _cidrnetmask(args: list[Any]) -> Any:
     return str(network.netmask)
 
 
-_FORMAT_RE = re.compile(r"%(\[(\d+)\])?([-+0 #]*)(\d*)(?:\.(\d+))?([sdvqfgxXo%])")
-
-
 def _format(args: list[Any]) -> Any:
     if not args or not isinstance(args[0], str):
         return UNRESOLVED
-    fmt = args[0]
     values = list(args[1:])
     if len(values) == 1 and isinstance(values[0], (list, tuple)):
         values = list(values[0])
-    pieces: list[str] = []
-    cursor = 0
+    tokens = _format_tokens(args[0])
+    if tokens is None:
+        return UNRESOLVED
+    return _render_format(tokens, values)
+
+
+def _format_tokens(
+    fmt: str,
+) -> list[str | tuple[str, int | None]] | None:
+    tokens: list[str | tuple[str, int | None]] = []
+    index = 0
+    while index < len(fmt):
+        if fmt[index] != "%":
+            next_percent = fmt.find("%", index)
+            if next_percent < 0:
+                next_percent = len(fmt)
+            tokens.append(fmt[index:next_percent])
+            index = next_percent
+            continue
+        parsed = _parse_format_directive(fmt, index)
+        if parsed is None:
+            return None
+        tokens.append((parsed[0], parsed[1]))
+        index = parsed[2]
+    return tokens
+
+
+def _parse_format_directive(
+    fmt: str, index: int
+) -> tuple[str, int | None, int] | None:
+    if index + 1 >= len(fmt):
+        return None
+    if fmt[index + 1] == "%":
+        return "%", None, index + 2
+    cursor = index + 1
+    explicit: int | None = None
+    if fmt[cursor] == "[":
+        close = fmt.find("]", cursor + 1)
+        if close < 0:
+            return None
+        digits = fmt[cursor + 1 : close]
+        if not digits.isdigit():
+            return None
+        explicit = int(digits)
+        cursor = close + 1
+    if cursor >= len(fmt):
+        return None
+    verb = fmt[cursor]
+    if verb not in ("s", "d", "v"):
+        return None
+    return verb, explicit, cursor + 1
+
+
+def _render_format(
+    tokens: list[str | tuple[str, int | None]],
+    values: list[Any],
+) -> Any:
+    out: list[str] = []
+    total = 0
     auto_index = 0
-    for match in _FORMAT_RE.finditer(fmt):
-        pieces.append(fmt[cursor : match.start()])
-        rendered = _format_directive(match, values, auto_index)
+    for token in tokens:
+        if isinstance(token, str):
+            total = _add_format_piece(out, total, token)
+            continue
+        verb, explicit = token
+        value_index, auto_index = _format_indices(explicit, auto_index)
+        rendered = _format_token(verb, value_index, values)
         if rendered is UNRESOLVED:
             return UNRESOLVED
-        text, auto_index = rendered
-        pieces.append(text)
-        cursor = match.end()
-    pieces.append(fmt[cursor:])
-    return "".join(pieces)
+        total = _add_format_piece(out, total, rendered)
+    return "".join(out)
 
 
-def _format_directive(
-    match: re.Match[str], values: list[Any], auto_index: int
-) -> Any:
-    verb = match.group(6)
+def _format_indices(
+    explicit: int | None, auto_index: int
+) -> tuple[int, int]:
+    if explicit is None:
+        return auto_index, auto_index + 1
+    return explicit - 1, auto_index
+
+
+def _format_token(verb: str, index: int, values: list[Any]) -> Any:
     if verb == "%":
-        return ("%", auto_index)
-    explicit = match.group(2)
-    index = int(explicit) - 1 if explicit is not None else auto_index
-    next_index = auto_index if explicit is not None else auto_index + 1
+        return "%"
     if index < 0 or index >= len(values):
         return UNRESOLVED
     value = values[index]
     if value is UNRESOLVED or isinstance(value, (dict, _Alternatives)):
         return UNRESOLVED
-    return (_format_value(value, verb, match), next_index)
+    return _format_value(value, verb)
 
 
-def _format_value(
-    value: Any, verb: str, match: re.Match[str]
-) -> str:
-    if verb == "q":
-        return json.dumps(value if isinstance(value, str) else str(value))
-    if verb in ("d", "x", "X", "o"):
+def _add_format_piece(out: list[str], total: int, piece: str) -> int:
+    total += len(piece)
+    if total > MAX_RESOLVED_LEN:
+        raise _LimitExceeded("length cap")
+    out.append(piece)
+    return total
+
+
+def _format_value(value: Any, verb: str) -> Any:
+    if verb == "d":
         try:
-            number = int(value)
+            rendered = str(int(value))
         except (TypeError, ValueError):
-            return str(value)
-        spec = f"{match.group(3)}{match.group(4)}"
-        return format(number, f"{spec}{verb}")
-    if verb in ("f", "g"):
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            return str(value)
-        precision = match.group(5)
-        pattern = f"{match.group(3)}{match.group(4)}"
-        if precision is not None:
-            pattern += f".{precision}"
-        return format(number, f"{pattern}{verb}")
-    text = str(value)
-    return _pad_text(text, match)
-
-
-def _pad_text(text: str, match: re.Match[str]) -> str:
-    width = match.group(4)
-    if not width:
-        return text
-    size = int(width)
-    if "-" in match.group(3):
-        return text.ljust(size)
-    return text.rjust(size)
+            return UNRESOLVED
+    elif isinstance(value, bool):
+        rendered = "true" if value else "false"
+    else:
+        rendered = str(value)
+    if len(rendered) > MAX_RESOLVED_LEN:
+        raise _LimitExceeded("length cap")
+    return rendered

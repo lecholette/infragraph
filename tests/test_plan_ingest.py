@@ -24,7 +24,7 @@ def test_unknown_var_without_plan_reports_coverage(tmp_path: Path) -> None:
         result = evaluate(conn)
     finally:
         conn.close()
-    assert "EXP001" not in {finding.rule_id for finding in result.findings}
+    assert "EXP001" in {finding.rule_id for finding in result.findings}
     assert any(
         "allowed_cidrs" in entry["why"] for entry in result.unknown_values
     )

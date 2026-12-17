@@ -109,6 +109,7 @@ class Statement:
     source_node: str = ""
     not_resources: list[str] = field(default_factory=list)
     resolved_nodes: list[str] = field(default_factory=list)
+    unresolved_reason: str = ""
 
 
 @dataclass

@@ -29,6 +29,9 @@ SINK_TYPES = frozenset(
         "aws_instance",
         "aws_eks_cluster",
         "aws_lb",
+        "aws_launch_template",
+        "aws_autoscaling_group",
+        "aws_eks_node_group",
     }
 )
 SINK_PREFIXES = ("aws_elasticache_",)
@@ -378,6 +381,45 @@ def _unique_nodes(nodes: list[NodeRecord]) -> list[NodeRecord]:
     return out
 
 
+def _policy_strings(value: Any) -> tuple[list[str], bool]:
+    if values.is_unresolved_value(value):
+        return ["*"], True
+    items = value if isinstance(value, list) else [value]
+    out: list[str] = []
+    unresolved = False
+    for item in items:
+        if values.is_unresolved_value(item):
+            unresolved = True
+            out.append("*")
+        else:
+            out.append(item if isinstance(item, str) else str(item))
+    return out, unresolved
+
+
+def _principal_entries(
+    resolved_type: Any, resolved_id: Any
+) -> tuple[list[tuple[str, str]], bool]:
+    if values.is_unresolved_value(resolved_type):
+        return [("*", "*")], True
+    type_text = (
+        resolved_type if isinstance(resolved_type, str) else str(resolved_type)
+    )
+    if values.is_unresolved_value(resolved_id):
+        return [(type_text, "*")], True
+    ids = resolved_id if isinstance(resolved_id, list) else [resolved_id]
+    out: list[tuple[str, str]] = []
+    unresolved = False
+    for item in ids:
+        if values.is_unresolved_value(item):
+            unresolved = True
+            out.append((type_text, "*"))
+        else:
+            out.append(
+                (type_text, item if isinstance(item, str) else str(item))
+            )
+    return out, unresolved
+
+
 class _Graph:
     def __init__(
         self, conn: sqlite3.Connection, accounts: Iterable[str] | None = None
@@ -447,6 +489,11 @@ class _Graph:
         self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None
     ) -> Any:
         return self.resolver.resolve(node, value, env)
+
+    def resolve_value_with_reason(
+        self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None
+    ) -> tuple[Any, str | None]:
+        return self.resolver.resolve_with_reason(node, value, env)
 
     def resolve_choices(
         self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None
@@ -667,19 +714,79 @@ class _Graph:
             resolved = resolve(source, raw)
             return resolved if isinstance(resolved, str) else str(resolved)
 
-        principals = [
-            (ptype, text_value(pid)) for ptype, pid in statement.principals
-        ]
+        actions, action_reason = self._resolve_policy_values(
+            source, statement.actions, "action", statement
+        )
+        not_actions, not_action_reason = self._resolve_policy_values(
+            source, statement.not_actions, "not_action", statement
+        )
+        principals, principal_reason = self._resolve_policy_principals(
+            source, statement.principals, statement
+        )
         conditions = resolve(source, statement.conditions)
+        reason = action_reason or not_action_reason or principal_reason
         return replace(
             statement,
-            actions=[text_value(item) for item in statement.actions],
-            not_actions=[text_value(item) for item in statement.not_actions],
+            actions=actions,
+            not_actions=not_actions,
             resources=[text_value(item) for item in statement.resources],
             not_resources=[text_value(item) for item in statement.not_resources],
             principals=principals,
             conditions=conditions if isinstance(conditions, dict) else {},
+            unresolved_reason=reason,
         )
+
+    def _resolve_policy_values(
+        self,
+        source: NodeRecord,
+        raw_items: list[str],
+        field_name: str,
+        statement: iam.Statement,
+    ) -> tuple[list[str], str]:
+        out: list[str] = []
+        reason = ""
+        for raw in raw_items:
+            resolved, item_reason = self.resolve_value_with_reason(source, raw)
+            pieces, unresolved = _policy_strings(resolved)
+            if unresolved:
+                reason = reason or item_reason or "unknown value"
+            out.extend(pieces)
+        if reason:
+            self.note_unknown(
+                source,
+                f"policy {field_name} value unresolved ({reason}); "
+                "assumed worst case",
+                statement.line,
+            )
+        return out, reason
+
+    def _resolve_policy_principals(
+        self,
+        source: NodeRecord,
+        raw_principals: list[tuple[str, str]],
+        statement: iam.Statement,
+    ) -> tuple[list[tuple[str, str]], str]:
+        out: list[tuple[str, str]] = []
+        reason = ""
+        for ptype, pid in raw_principals:
+            resolved_type, type_reason = self.resolve_value_with_reason(
+                source, ptype
+            )
+            resolved_id, id_reason = self.resolve_value_with_reason(source, pid)
+            entries, unresolved = _principal_entries(
+                resolved_type, resolved_id
+            )
+            out.extend(entries)
+            if unresolved:
+                reason = reason or id_reason or type_reason or "unknown value"
+        if reason:
+            self.note_unknown(
+                source,
+                f"policy principal value unresolved ({reason}); "
+                "assumed worst case",
+                statement.line,
+            )
+        return out, reason
 
     def profiles_for_role(self, role: NodeRecord) -> list[NodeRecord]:
         out: list[NodeRecord] = []
@@ -962,7 +1069,11 @@ def _ingress_hop(
 
 SG_BLOCK_ATTRS = (
     ("network_interface", ("security_groups", "vpc_security_group_ids")),
+    ("network_interfaces", ("security_groups", "vpc_security_group_ids")),
     ("vpc_config", ("security_group_ids", "security_groups")),
+)
+LAUNCH_TEMPLATE_SINKS = frozenset(
+    {"aws_autoscaling_group", "aws_eks_node_group"}
 )
 
 
@@ -973,6 +1084,15 @@ def _append_unique(nodes: list[NodeRecord], extra: list[NodeRecord]) -> None:
 
 
 def _sink_security_groups(graph: _Graph, sink: NodeRecord) -> list[NodeRecord]:
+    return _collect_sink_security_groups(graph, sink, {})
+
+
+def _collect_sink_security_groups(
+    graph: _Graph, sink: NodeRecord, memo: dict[str, list[NodeRecord]]
+) -> list[NodeRecord]:
+    if sink.id in memo:
+        return memo[sink.id]
+    memo[sink.id] = []
     attached = graph.resolved_targets(
         sink,
         (
@@ -987,7 +1107,18 @@ def _sink_security_groups(graph: _Graph, sink: NodeRecord) -> list[NodeRecord]:
                 _append_unique(
                     attached, graph.resolved_refs(sink, block.get(attr))
                 )
-    return [sg for sg in attached if sg.type in SG_TYPES]
+    if sink.type in LAUNCH_TEMPLATE_SINKS:
+        for block in _as_dicts(sink.attrs.get("launch_template")):
+            for attr in ("id", "name"):
+                for target in graph.resolved_refs(sink, block.get(attr)):
+                    if target.type == "aws_launch_template":
+                        _append_unique(
+                            attached,
+                            _collect_sink_security_groups(graph, target, memo),
+                        )
+    result = [sg for sg in attached if sg.type in SG_TYPES]
+    memo[sink.id] = result
+    return result
 
 
 def _is_sink(node: NodeRecord) -> bool:
@@ -1027,6 +1158,20 @@ def _note_unresolved_cidrs(
         source = graph.by_id.get(rule.source)
         if source is None:
             continue
+        if rule.unresolved_reason:
+            attr = rule.unresolved_attr or "cidr"
+            graph.note_unknown(
+                source,
+                f"ingress {attr} value unresolved ({rule.unresolved_reason}); "
+                "assumed worst case",
+                rule.line,
+            )
+            for ref in extract_refs(rule.unresolved_value):
+                graph.note_unknown(
+                    source,
+                    f"ingress {attr} references unresolved {ref}",
+                    rule.line,
+                )
         for cidr in rule.cidrs:
             if "${" not in cidr:
                 continue
@@ -1067,12 +1212,25 @@ def _note_instance_disagreements(
         )
 
 
+def _worst_case_suffix(reason: str) -> str:
+    if not reason:
+        return ""
+    return f" (value unresolved ({reason}); assumed worst case)"
+
+
+def _statement_why(statement: iam.Statement, base: str) -> str:
+    return base + _worst_case_suffix(statement.unresolved_reason)
+
+
 def _exp001_why(rule: IngressRule) -> str:
     why = f"security group ingress allows {', '.join(rule.cidrs)}"
     if not rule.instance:
-        return why
+        return why + _worst_case_suffix(rule.unresolved_reason)
     source = f", resolved from {rule.value_source}" if rule.value_source else ""
-    return f"{why} (instance [{rule.instance}]{source})"
+    return (
+        f"{why} (instance [{rule.instance}]{source})"
+        + _worst_case_suffix(rule.unresolved_reason)
+    )
 
 
 def _rule_exp001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -1199,7 +1357,10 @@ def _rule_exp002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                     node.id,
                     statement.file,
                     statement.line,
-                    "Allow with public Principal and no Condition",
+                    _statement_why(
+                        statement,
+                        "Allow with public Principal and no Condition",
+                    ),
                 )
             ]
             path.extend(
@@ -1266,7 +1427,10 @@ def _role_permission_hops(graph: _Graph, role: NodeRecord) -> list[Hop]:
                     perm.source_node or policy_node.id,
                     perm.file,
                     perm.line,
-                    f"permission actions={actions} resources={resources}",
+                    _statement_why(
+                        perm,
+                        f"permission actions={actions} resources={resources}",
+                    ),
                 )
             )
     return hops
@@ -1287,7 +1451,11 @@ def _rule_exp003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                     role.id,
                     statement.file,
                     statement.line,
-                    f"trust policy allows AssumeRole from {', '.join(foreign)}",
+                    _statement_why(
+                        statement,
+                        "trust policy allows AssumeRole from "
+                        f"{', '.join(foreign)}",
+                    ),
                 ),
                 _hop(role, f"role {role.name} trusts a foreign account"),
             ]
@@ -1309,7 +1477,10 @@ def _rule_exp006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                     role.id,
                     statement.file,
                     statement.line,
-                    "trust policy allows AssumeRole from any AWS principal",
+                    _statement_why(
+                        statement,
+                        "trust policy allows AssumeRole from any AWS principal",
+                    ),
                 ),
                 _hop(role, f"role {role.name} is assumable by any AWS principal"),
             ]
@@ -1317,15 +1488,16 @@ def _rule_exp006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
 
 
 def _rule_exp007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
-    unresolved = [
-        rule for rule in netcheck.ingress_rules(graph) if not rule.sg_resolved
-    ]
+    rules = netcheck.ingress_rules(graph)
+    _note_unresolved_cidrs(graph, rules)
+    unresolved = [rule for rule in rules if not rule.sg_resolved]
     ranked = _ranked_ingress_groups(unresolved)
     for key in sorted(ranked, key=lambda item: (item[0], item[2], item[3])):
         rule, kind, cidrs, _rule_count = ranked[key]
         why = (
             f"security group {rule.sg} allows {kind} ingress "
             f"from {', '.join(cidrs)}"
+            + _worst_case_suffix(rule.unresolved_reason)
         )
         if kind == "internet":
             severity = max(
@@ -1399,7 +1571,12 @@ def _exp004_path_statement(
         why = "Allow with NotAction on Resource '*'"
     else:
         why = "Allow with wildcard Action on Resource '*'"
-    return Hop(source_node, statement.file, statement.line, why)
+    return Hop(
+        source_node,
+        statement.file,
+        statement.line,
+        _statement_why(statement, why),
+    )
 
 
 def _literal_strings(values_in: list[Any]) -> list[str]:

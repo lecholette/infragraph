@@ -305,7 +305,7 @@ EXPECTED_FIXTURE_RULES = {
         "HRD006",
         "HRD007",
     },
-    "plan_ingest": {"HRD007"},
+    "plan_ingest": {"EXP001", "HRD007"},
     "blind_gaps": set(),
 }
 
