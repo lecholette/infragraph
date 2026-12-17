@@ -47,3 +47,17 @@ def test_dynamic_flag_set_for_each():
 
 def test_function_names_ignored():
     assert extract_refs("${jsonencode({a = var.x})}") == ["var.x"]
+
+
+def test_for_vars_dynamic_iterators_and_literals_are_not_refs():
+    expr = '${{for k, v in var.m : k => v.x if aws_vpc.main.id != ""}}'
+    assert extract_refs_with_meta(expr).refs == ["aws_vpc.main", "var.m"]
+    dyn = {"dynamic": [{"rule": {"for_each": "${var.rules}", "content": [{"a": "${rule.value.port}"}]}}]}
+    assert extract_refs_with_meta(dyn).refs == ["var.rules"]
+    lit = '${{"kubernetes.io/cluster/${local.name}" = "owned"}}'
+    assert extract_refs_with_meta(lit).refs == ["local.name"]
+
+
+def test_each_and_count_use_are_reported_separately():
+    info = extract_refs_with_meta("${each.value.x}")
+    assert (info.uses_each, info.uses_count, info.dynamic) == (True, False, True)

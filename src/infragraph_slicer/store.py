@@ -257,8 +257,8 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
     for rel, digest in stored.items():
         if rel in seen:
             continue
-        outside = root_path / rel  # module files above root are not walked; hash them directly
-        if not (rel.startswith("../") and outside.is_file() and sha256_file(outside) == digest):
+        outside = root_path / rel  # module files above root or under .terraform are not walked; hash them directly
+        if not (outside.is_file() and sha256_file(outside) == digest):
             changed.add(rel)
     return sorted(changed)
 

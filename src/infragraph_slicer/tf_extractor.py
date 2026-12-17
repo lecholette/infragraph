@@ -234,12 +234,35 @@ def _collect_providers(
     return nodes
 
 
+def load_registry_modules(root_path: Path) -> dict[str, Path]:
+    """Map modules.json Key -> absolute Dir (written by terraform/tofu init)."""
+    manifest = root_path / ".terraform" / "modules" / "modules.json"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = data.get("Modules") if isinstance(data, dict) else None
+    out: dict[str, Path] = {}
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or not entry.get("Key") or not entry.get("Dir"):
+            continue
+        target = (root_path / str(entry["Dir"])).resolve()
+        if target.is_dir():
+            out[str(entry["Key"])] = target
+    return out
+
+
+def _module_key(node_id: str) -> str:
+    return ".".join(node_id.split(".")[1::2])
+
+
 def _collect_modules(
     blocks: list[dict[str, Any]] | None,
     prefix: str,
     rel_path: str,
     base_dir: Path,
     diagnostics: list[DiagnosticRecord],
+    registry: dict[str, Path] | None = None,
 ) -> list[NodeRecord]:
     nodes: list[NodeRecord] = []
     for block in blocks or []:
@@ -252,6 +275,13 @@ def _collect_modules(
             source_str = source if isinstance(source, str) else str(source)
             attrs["source"] = source_str
             remote = _is_remote_source(source_str)
+            mapped = (registry or {}).get(_module_key(_join(prefix, f"module.{name}")))
+            if remote and mapped is not None:
+                attrs["registry_source"] = source_str
+                rel_dir = os.path.relpath(mapped, base_dir)
+                source_str = rel_dir if rel_dir.startswith("..") else f"./{rel_dir}"
+                attrs["source"] = source_str
+                remote = False
             attrs["remote"] = remote
             node = _make_node(
                 _join(prefix, f"module.{name}"),
@@ -285,9 +315,12 @@ def _collect_modules(
     return nodes
 
 
-def parse_tf_file(path: Path, rel_path: str, module_prefix: str) -> tuple[
-    list[NodeRecord], list[DiagnosticRecord]
-]:
+def parse_tf_file(
+    path: Path,
+    rel_path: str,
+    module_prefix: str,
+    registry: dict[str, Path] | None = None,
+) -> tuple[list[NodeRecord], list[DiagnosticRecord]]:
     """Parse one .tf file into nodes and structural diagnostics."""
     try:
         text = path.read_text(encoding="utf-8")
@@ -307,7 +340,7 @@ def parse_tf_file(path: Path, rel_path: str, module_prefix: str) -> tuple[
     nodes += _collect_locals(data.get("locals"), module_prefix, rel_path)
     nodes += _collect_providers(data.get("provider"), module_prefix, rel_path)
     nodes += _collect_modules(
-        data.get("module"), module_prefix, rel_path, path.parent, diagnostics
+        data.get("module"), module_prefix, rel_path, path.parent, diagnostics, registry
     )
     return nodes, diagnostics
 
@@ -337,8 +370,13 @@ def _iter_attr_refs(
         if attr in skip or attr in META_KEYS:
             continue
         info = extract_refs_with_meta(value)
-        if info.refs or info.dynamic:
-            yield attr, info.refs, info.dynamic
+        # each/count bound by this node's own for_each/count are expanded by the
+        # value resolver; they never hide a reference (addresses are static).
+        unbound = (info.uses_each and "for_each" not in node.attrs) or (
+            info.uses_count and "count" not in node.attrs
+        )
+        if info.refs or unbound:
+            yield attr, info.refs, unbound
 
 
 def _attr_line(lines: list[str], node: NodeRecord, attr: str) -> int:
@@ -573,12 +611,13 @@ def _process_file(
     path: Path,
     prefix: str,
     stored_sha: dict[str, str],
+    registry: dict[str, Path],
 ) -> tuple[bool, list[tuple[str, str, bool]]]:
     rel = Path(os.path.relpath(path, root_path)).as_posix()  # modules may live above root (source = "../..")
     sha = sha256_file(path)
     if stored_sha.get(rel) == sha:
         return False, _stored_modules(conn, rel)
-    nodes, diags = parse_tf_file(path, rel, prefix)
+    nodes, diags = parse_tf_file(path, rel, prefix, registry)
     parse_error = next((d for d in diags if d.code == "PARSE_ERROR"), None)
     error = parse_error.message if parse_error is not None else None
     record = FileRecord(rel, sha, parse_error is None, error)
@@ -611,42 +650,49 @@ def _scan_dir(
     stack: tuple[Path, ...],
     stored_sha: dict[str, str],
     seen: set[str],
-) -> tuple[list[tuple[Path, str, tuple[Path, ...]]], int, int]:
+    parsed: set[str],
+    registry: dict[str, Path],
+) -> list[tuple[Path, str, tuple[Path, ...]]]:
     items: list[tuple[Path, str, tuple[Path, ...]]] = []
-    parsed = 0
-    skipped = 0
     for path in _tf_files_in(dir_path):
-        seen.add(Path(os.path.relpath(path, root_path)).as_posix())
-        was_parsed, modules = _process_file(conn, root_path, path, prefix, stored_sha)
-        parsed += 1 if was_parsed else 0
-        skipped += 0 if was_parsed else 1
+        rel = Path(os.path.relpath(path, root_path)).as_posix()
+        seen.add(rel)
+        was_parsed, modules = _process_file(
+            conn, root_path, path, prefix, stored_sha, registry
+        )
+        if was_parsed:
+            parsed.add(rel)
         for target, module_id in _child_targets(dir_path, stack, modules):
             items.append((target, module_id, stack))
-    return items, parsed, skipped
+    return items
 
 
 def _discover_and_parse(
-    conn: sqlite3.Connection, root_path: Path
+    conn: sqlite3.Connection, root_path: Path, registry: dict[str, Path]
 ) -> tuple[set[str], int, int]:
     stored_sha = store.get_files(conn)
+    if store.get_meta(conn, "modules_json") != _registry_fingerprint(registry):
+        stored_sha = {}  # module resolution changed: reparse everything
     seen: set[str] = set()
+    parsed: set[str] = set()
     walked: set[tuple[Path, str]] = set()
     queue: list[tuple[Path, str, tuple[Path, ...]]] = [(root_path, "", ())]
-    parsed = 0
-    skipped = 0
     while queue:
         dir_path, prefix, stack = queue.pop(0)
         if dir_path in stack or (dir_path, prefix) in walked:
             continue
         walked.add((dir_path, prefix))
         stack = stack + (dir_path,)
-        items, p, s = _scan_dir(
-            conn, root_path, dir_path, prefix, stack, stored_sha, seen
+        queue.extend(
+            _scan_dir(
+                conn, root_path, dir_path, prefix, stack, stored_sha, seen, parsed, registry
+            )
         )
-        parsed += p
-        skipped += s
-        queue.extend(items)
-    return seen, parsed, skipped
+    return seen, len(parsed), len(seen - parsed)
+
+
+def _registry_fingerprint(registry: dict[str, Path]) -> str:
+    return json.dumps({k: str(v) for k, v in sorted(registry.items())})
 
 
 def _reset_if_outdated(conn: sqlite3.Connection) -> None:
@@ -687,7 +733,8 @@ def sync_root(
     conn = store.connect(db_path)
     try:
         _reset_if_outdated(conn)
-        seen, parsed, skipped = _discover_and_parse(conn, root_path)
+        registry = load_registry_modules(root_path)
+        seen, parsed, skipped = _discover_and_parse(conn, root_path, registry)
         script_seen, script_parsed, script_skipped = cli_extractor.sync_scripts(
             conn, root_path, store.get_files(conn)
         )
@@ -706,6 +753,7 @@ def sync_root(
             plan_ingest.ingest_state(conn, state_path)
         store.set_meta(conn, "schema_version", str(store.SCHEMA_VERSION))
         store.set_meta(conn, "root", str(root_path))
+        store.set_meta(conn, "modules_json", _registry_fingerprint(registry))
         store.set_meta(
             conn,
             "root_tfvars",
