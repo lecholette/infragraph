@@ -65,3 +65,22 @@ def test_module_source_outside_git_repo_is_not_followed(tmp_path: Path) -> None:
         assert "MODULE_OUTSIDE_REPO" in codes
     finally:
         conn.close()
+
+
+def test_without_git_repo_module_sources_stay_inside_synced_root(tmp_path: Path) -> None:
+    root = tmp_path / "stack"
+    root.mkdir()
+    (root / "main.tf").write_text('module "x" {\n  source = "../outside"\n}\n')
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "main.tf").write_text('resource "aws_sqs_queue" "leak" {}\n')
+    db = tmp_path / "g.db"
+    sync_root(root, db)
+    conn = store.connect(db)
+    try:
+        ids = {row["id"] for row in store.load_nodes(conn)}
+        codes = {row["code"] for row in store.load_diagnostics(conn)}
+        assert "module.x.aws_sqs_queue.leak" not in ids
+        assert "MODULE_OUTSIDE_REPO" in codes
+    finally:
+        conn.close()

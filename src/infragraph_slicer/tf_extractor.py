@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
@@ -599,12 +600,16 @@ def _tf_files_in(dir_path: Path) -> list[Path]:
     return sorted(p for p in dir_path.iterdir() if p.is_file() and p.suffix == ".tf")
 
 
+_SYNC_ROOT: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_SYNC_ROOT", default=None)
+
+
 def _outside_repo(base_dir: Path, target: Path) -> bool:
     """Local module sources may climb above the synced root (examples/x -> ../..),
     but never out of the git repository that contains the calling module."""
     base = base_dir.resolve()
     repo = next((d for d in (base, *base.parents) if (d / ".git").exists()), None)
-    return repo is not None and not target.resolve().is_relative_to(repo)
+    bound = repo or _SYNC_ROOT.get()  # fail closed: no repo means stay inside the synced root
+    return bound is None or not target.resolve().is_relative_to(bound)
 
 
 def _child_targets(
@@ -704,7 +709,11 @@ def sync_root(
     conn = store.connect(db_path)
     try:
         _reset_if_outdated(conn)
-        seen, parsed, skipped = _discover_and_parse(conn, root_path)
+        token = _SYNC_ROOT.set(root_path)
+        try:
+            seen, parsed, skipped = _discover_and_parse(conn, root_path)
+        finally:
+            _SYNC_ROOT.reset(token)
         script_seen, script_parsed, script_skipped = cli_extractor.sync_scripts(
             conn, root_path, store.get_files(conn)
         )
