@@ -5,7 +5,8 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -676,6 +677,39 @@ class ValueResolver:
         for candidate in envs:
             if self._env_label(candidate) == label: return candidate, ""
         return {}, "unknown module instance"
+
+    @contextmanager
+    def module_envs(self, stack: tuple[tuple[str, dict[str, Any]], ...]) -> Iterator[None]:
+        saved, self._module_env_stack = self._module_env_stack, list(stack)
+        try:
+            yield
+        finally:
+            self._module_env_stack = saved
+
+    def module_instances(self, module_path: str) -> list[tuple[str, tuple[tuple[str, dict[str, Any]], ...], str]]:
+        """Expand the module call chain of `module_path` into (address prefix, env stack, possible-reason) combos."""
+        combos: list[tuple[str, tuple[tuple[str, dict[str, Any]], ...], str]] = [("", (), "")]
+        parts, mid = module_path.split(".") if module_path else [], ""
+        for name in parts[1::2]:
+            mid = join_id(mid, f"module.{name}")
+            module, seg, nxt = self.by_id.get(mid), f"module.{name}", []
+            kind = "for_each" if module and "for_each" in module.attrs else "count" if module and "count" in module.attrs else ""
+            for prefix, stack, why in combos:
+                head = f"{prefix}." if prefix else ""
+                if module is None or not kind:
+                    nxt.append((head + seg, stack, why))
+                    continue
+                with self.module_envs(stack):
+                    envs, reason = self._module_envs(module, 0)
+                if reason:
+                    nxt.append((head + seg, stack + ((mid, unknown_iter_env(kind, reason)),), why or f"{seg} instances unresolved: {reason}"))
+                    continue
+                for env in envs:
+                    label = self._env_label(env) or ""
+                    key = f"[{label}]" if kind == "count" else "[" + json.dumps(label) + "]"
+                    nxt.append((head + seg + key, stack + ((mid, env),), why))
+            combos = nxt
+        return combos
 
     def _env_label(self, env: dict[str, Any]) -> str | None:
         each, count = env.get("each"), env.get("count")
