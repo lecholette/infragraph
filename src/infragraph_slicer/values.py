@@ -315,9 +315,13 @@ class ValueResolver:
         return False
 
     def _store_memo(self, cache: dict[tuple[str, str], Resolution], key: tuple[str, str], result: Resolution) -> Resolution:
-        if not result.unresolved:
+        if not result.unresolved and not self._module_env_stack:
             cache[key] = result
         return result
+
+    def _memo_get(self, cache: dict[tuple[str, str], Resolution], key: tuple[str, str]) -> Resolution | None:
+        # Values seen under a module instance env depend on the whole env stack; never share them.
+        return None if self._module_env_stack else cache.get(key)
 
     def _resolve_value(self, node: NodeRecord, value: Any, env: dict[str, Any], depth: int) -> Resolution:
         if not self._consume_step():
@@ -711,7 +715,7 @@ class ValueResolver:
         active_env = self._active_module_env(target.module_path) if target.module_path else None
         if active_env is not None: return self._module_input_var(target, name, active_env, depth + 1)
         key = (target.module_path, name)
-        cached = self._var_cache.get(key)
+        cached = self._memo_get(self._var_cache, key)
         if cached is not None: return cached
         return self._store_memo(self._var_cache, key, self._resolve_var_target(target, name, depth + 1))
 
@@ -772,7 +776,7 @@ class ValueResolver:
         if target is None or target.kind != "local" or "value" not in target.attrs: return failed("unknown local")
         active_env = self._active_module_env(target.module_path) if target.module_path else None
         key = (target.module_path, name)
-        cached = None if active_env is not None else self._local_cache.get(key)
+        cached = self._memo_get(self._local_cache, key)
         if cached is not None: return cached
         result = self._resolve_value(target, target.attrs["value"], active_env or {}, depth + 1)
         return result if active_env is not None else self._store_memo(self._local_cache, key, result)
@@ -783,7 +787,7 @@ class ValueResolver:
         if target is None or target.kind != "output" or "value" not in target.attrs:
             return failed("unknown output")
         key = (target.module_path, ident)
-        cached = self._output_cache.get(key)
+        cached = self._memo_get(self._output_cache, key)
         if cached is not None:
             return cached
         result = self._resolve_value(target, target.attrs["value"], {}, depth + 1)

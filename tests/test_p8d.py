@@ -301,3 +301,16 @@ def test_p8d_p2_identity_policy_deny_mitigates_exp004(tmp_path: Path) -> None:
         "aws_iam_policy.guarded": "mitigated",
         "aws_iam_policy.conditional": "active",
     }
+
+
+@pytest.mark.parametrize(
+    ("fixture", "safe_key"),
+    [("p8d_memo_nest", "green"), ("p8d_memo_nest2", "zgreen")],
+)
+def test_p8d_nested_module_values_not_shared_across_instances(
+    tmp_path: Path, fixture: str, safe_key: str
+) -> None:
+    # Key order decides which instance resolves first; neither may leak.
+    result = _evaluate_fixture(fixture, tmp_path)
+    assert _anchors(result, "EXP004") == {'aws_iam_policy.profile["red"]'}
+    assert f'aws_iam_policy.profile["{safe_key}"]' not in _anchors(result, "EXP004")
