@@ -70,23 +70,45 @@ def parse_source(raw: str) -> SourceParts:
     return SourceParts(raw, kind, getter, text, subdir.strip("/"), query)
 
 
+_SCHEME_CAPTURE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
+_SCP_IN_SCHEME_RE = re.compile(r"^(?:[^/@\s]+@)?([A-Za-z0-9.-]+):(?![0-9]+(?:/|$))(.+)$")
+_DEFAULT_PORTS = {"http": "80", "https": "443"}
+
+
 def normalize_remote(base: str) -> str:
-    """host/path form of a repository URL; ssh, https and scp-style spellings compare equal."""
+    """host/path form of a repository URL; every spelling of one repository compares equal.
+
+    ssh, git and https URLs, scp-style `git@host:org/repo`, a scp path wrongly put behind a scheme
+    (`ssh://git@host:org/repo`), a bare `host/org/repo`, with or without `.git` or a trailing slash, any case of
+    the host, and an ssh/git port or a default http(s) port all reduce to `host/org/repo`. The path keeps its case."""
     text = base.strip()
     forced = _FORCED_RE.match(text)
     if forced:
         text = forced.group(2)
-    if "://" not in text:
+    scheme = "ssh" if "://" not in text and _SCP_RE.match(text) else ""
+    if scheme:
         scp = _SCP_RE.match(text)
-        if scp:
-            text = f"ssh://{scp.group(1)}/{scp.group(2)}"
-    text = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://", "", text)
+        assert scp is not None
+        text = f"{scp.group(1)}/{scp.group(2)}"
+    else:
+        found = _SCHEME_CAPTURE_RE.match(text)
+        if found:
+            scheme = found.group(1).lower()
+            text = text[found.end() :]
+            in_scheme = _SCP_IN_SCHEME_RE.match(text) if _userinfo_end(text) < 0 else None
+            if in_scheme:
+                text = f"{in_scheme.group(1)}/{in_scheme.group(2)}"
+        else:
+            text = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://", "", text)
     at = _userinfo_end(text)
     text = text[at + 1 :] if at >= 0 else text
     text = text.strip("/")
     if text.endswith(".git"):
         text = text[:-4]
     host, _, rest = text.partition("/")
+    name, colon, port = host.rpartition(":")
+    if colon and port.isdigit() and (scheme.endswith("ssh") or scheme == "git" or _DEFAULT_PORTS.get(scheme) == port):
+        host = name
     return f"{host.lower()}/{rest}" if rest else host.lower()
 
 

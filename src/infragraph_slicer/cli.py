@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from infragraph_slicer import __version__
-from infragraph_slicer import store
+from infragraph_slicer import modules_prep, store
 from infragraph_slicer.delta import DeltaReport, compute_delta, render_delta
 from infragraph_slicer.exposure import (
     SEVERITIES,
@@ -34,7 +34,7 @@ from infragraph_slicer.slicer import (
 )
 from infragraph_slicer.tf_extractor import sync_root
 
-IMPLEMENTED = ("sync", "map", "slice", "route", "exposure", "impact", "delta", "query", "show")
+IMPLEMENTED = ("sync", "map", "slice", "route", "exposure", "impact", "delta", "query", "show", "prepare-modules")
 
 SUBCOMMANDS = ("sync", "map", "route", "slice", "impact", "exposure", "delta", "verify")
 
@@ -89,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_impact_parser(subparsers)
     _add_delta_parser(subparsers)
     _add_query_parser(subparsers)
+    modules_prep.add_parser(subparsers)
     for name in SUBCOMMANDS:
         if name not in IMPLEMENTED:
             subparsers.add_parser(name)
@@ -629,5 +630,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_query(args)
     if args.command == "show":
         return _cmd_show(args)
+    if args.command == "prepare-modules":
+        return modules_prep.cmd(args)
     print("not implemented yet", file=sys.stderr)
     return 2
