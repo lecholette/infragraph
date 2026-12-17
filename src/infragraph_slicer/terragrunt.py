@@ -170,6 +170,7 @@ class TgRun:
         self.boundary = confine.sync_boundary(root)
         self.allowed = [d for _p, d in options.module_sources]
         self._parsed: dict[Path, ParsedHcl] = {}
+        self._resolved: dict[Path, Path] = {}
         self._digests: dict[str, str] = {}
         self._tf_vars: dict[tuple[Path, frozenset[str]], dict[str, bool]] = {}
         self.env = dict(options.env)
@@ -241,10 +242,12 @@ class TgRun:
 
     # -- boundary
     def inside(self, path: Path) -> bool:
-        try:
-            resolved = path.resolve()
-        except OSError:
-            return False
+        resolved = self._resolved.get(path)
+        if resolved is None:
+            try:
+                resolved = self._resolved[path] = path.resolve()  # per-sync cache: the tree is not modified during a sync
+            except OSError:
+                return False
         bases = [self.boundary, *self.allowed, *confine.extra_roots()]
         return any(resolved == base or resolved.is_relative_to(base) for base in bases)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from functools import lru_cache
 from typing import Any
 
 MAX_INLINE = 300
@@ -27,6 +28,7 @@ _INVISIBLE_RANGES: tuple[tuple[int, int], ...] = (
 )
 
 
+@lru_cache(maxsize=None)
 def _is_invisible(code: int) -> bool:
     if any(low <= code <= high for low, high in _INVISIBLE_RANGES):
         return True
@@ -34,6 +36,8 @@ def _is_invisible(code: int) -> bool:
 
 
 def strip_invisible(value: str) -> str:
+    if value.isascii() and value.isprintable():
+        return value  # printable ASCII holds no invisible code point
     return "".join(ch for ch in value if not _is_invisible(ord(ch)))
 
 

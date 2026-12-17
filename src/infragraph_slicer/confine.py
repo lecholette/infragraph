@@ -135,8 +135,8 @@ def read_confined(
 ) -> ConfinedRead:
     limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
     real = Path(os.path.realpath(path))
-    real_boundary = Path(os.path.realpath(boundary))
-    if not any(_inside(real, root) for root in (real_boundary, *(Path(os.path.realpath(r)) for r in extra_roots))):
+    unique_roots = dict.fromkeys((boundary, *extra_roots))  # module-source mappings often share one directory
+    if not any(_inside(real, Path(os.path.realpath(root))) for root in unique_roots):
         return ConfinedRead(None, FILE_OUTSIDE_BOUNDARY, f"{path.name}: resolves outside the sync boundary")
     try:
         info = os.stat(real)

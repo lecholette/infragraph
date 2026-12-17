@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from dataclasses import dataclass
 from typing import Any
 
@@ -174,24 +175,44 @@ def _extract_text(text: str, found: set[str], flags: list[bool]) -> None:
             i += 1
 
 
+@lru_cache(maxsize=1 << 17)
+def _text_refs(text: str) -> tuple[frozenset[str], bool, bool]:
+    """References and each/count flags of one string: pure in the text, and module bodies repeat it per stack."""
+    found: set[str] = set()
+    flags = [False, False]
+    _extract_text(text, found, flags)
+    return frozenset(found), flags[0], flags[1]
+
+
+@lru_cache(maxsize=1 << 17)
+def _for_vars(value: str) -> tuple[str, ...]:
+    return tuple(g for match in FOR_VARS_RE.finditer(_strip_literals(value)) for g in match.groups() if g)
+
+
+def _add_text(text: str, found: set[str], flags: list[bool]) -> None:
+    refs, has_each, has_count = _text_refs(text)
+    found |= refs
+    flags[0] = flags[0] or has_each
+    flags[1] = flags[1] or has_count
+
+
 def _walk_value(value: Any, found: set[str], flags: list[bool]) -> None:
     if isinstance(value, str):
-        _extract_text(_strip_quotes(value), found, flags)
+        _add_text(_strip_quotes(value), found, flags)
     elif isinstance(value, (list, tuple)):
         for item in value:
             _walk_value(item, found, flags)
     elif isinstance(value, dict):
         for key, val in value.items():
             if isinstance(key, str):
-                _extract_text(_strip_quotes(key), found, flags)
+                _add_text(_strip_quotes(key), found, flags)
             _walk_value(val, found, flags)
 
 
 def _bound_names(value: Any, names: set[str]) -> None:
     """Names bound inside the value: for-expression variables and dynamic iterators."""
     if isinstance(value, str):
-        for match in FOR_VARS_RE.finditer(_strip_literals(value)):
-            names.update(g for g in match.groups() if g)
+        names.update(_for_vars(value))
     elif isinstance(value, (list, tuple)):
         for item in value:
             _bound_names(item, names)

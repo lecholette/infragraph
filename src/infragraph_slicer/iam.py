@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import lru_cache
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -355,7 +356,9 @@ def _normalize_doc(doc: Any) -> list[_RawStatement]:
     return []
 
 
+@lru_cache(maxsize=1 << 15)
 def _parse_inner_object(text: str) -> Any:
+    """Pure in `text` (module policies repeat once per stack); callers only read the parsed tree."""
     loaded = hcl2.loads("x = " + text, serialization_options=SERIALIZATION_OPTIONS)
     if not isinstance(loaded, dict) or "x" not in loaded:
         raise ValueError("jsonencode object literal did not parse")

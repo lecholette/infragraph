@@ -11,7 +11,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Mapping
 
-from infragraph_slicer import confine, iam, netcheck, plan_ingest, store, values, verdict
+from infragraph_slicer import confine, iam, netcheck, plan_ingest, progress, store, values, verdict
 from infragraph_slicer.netcheck import IngressRule
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
@@ -411,6 +411,7 @@ class _Graph:
         ]
         self.by_id: dict[str, NodeRecord] = {node.id: node for node in self.nodes}
         self.unknowns: list[dict[str, Any]] = []
+        self._unknown_keys: set[tuple[Any, ...]] = set()
         self.policy_diagnostics: list[DiagnosticRecord] = []
         self.root = store.get_meta(conn, "root")
         self.ctx = iam.make_context(set(self.by_id), self.policy_diagnostics)
@@ -425,6 +426,8 @@ class _Graph:
         self._static_instances: dict[str, list[tuple[str, NodeRecord]]] = {}
         self.plan_actions: dict[str, list[str]] = {}
         self.invokes = _invokes_map(conn)
+        self._attachment_nodes: list[NodeRecord] | None = None
+        self._attachment_basis: list[NodeRecord] | None = None
         self._apply_plan_data(conn)
         self.resolver = values.ValueResolver(self.by_id, _load_root_tfvars(conn))
         self._prune_zero_instances()
@@ -635,7 +638,9 @@ class _Graph:
             "line": line if line is not None else node.start_line,
             "why": why,
         }
-        if entry not in self.unknowns:
+        key = (entry["node"], entry["file"], entry["line"], why)  # set lookup: a list scan is quadratic at scale
+        if key not in self._unknown_keys:
+            self._unknown_keys.add(key)
             self.unknowns.append(entry)
 
     def check_unresolved(self, node: NodeRecord, value: Any, attr: str) -> None:
@@ -1059,17 +1064,23 @@ class _Graph:
             return []
         return self._principal_specs(source, self._attachment_specs(source))
 
+    def _attachments(self) -> list[NodeRecord]:
+        """Resources that attach policies to principals (one pass over the graph, not one per policy)."""
+        cached = self._attachment_nodes
+        if cached is None or self._attachment_basis is not self.nodes:
+            cached = self._attachment_nodes = [
+                n for n in self.nodes if n.kind == "resource" and self._attachment_specs(n)
+            ]
+            self._attachment_basis = self.nodes
+        return cached
+
     def attached_policy_principals(
         self, source: NodeRecord
     ) -> list[NodeRecord]:
         if source.type != "aws_iam_policy":
             return []
         principals: list[NodeRecord] = []
-        for attachment in self.nodes:
-            if attachment.kind != "resource":
-                continue
-            if not self._attachment_specs(attachment):
-                continue
+        for attachment in self._attachments():
             if not self._attachment_targets_policy(attachment, source):
                 continue
             principals.extend(
@@ -3079,13 +3090,17 @@ def evaluate(
             for account in owned_accounts
             if str(account).strip()
         }
+    progress.phase("exposure: load resources")
     graph = _Graph(conn, accounts)
     findings: list[Finding] = []
-    for rule_id, rule in _RULES.items():
-        meta = spec.get(rule_id)
-        if meta is None or not meta.enabled:
-            continue
+    active = [(rid, rule, spec.get(rid)) for rid, rule in _RULES.items()]
+    active = [(rid, rule, meta) for rid, rule, meta in active if meta is not None and meta.enabled]
+    progress.phase("exposure: rules", f"{len(active)} rules over {len(graph.nodes)} resources")
+    for index, (rule_id, rule, meta) in enumerate(active, 1):
+        progress.step("exposure: rules", index - 1, len(active), rule_id)
         rule(graph, meta, findings)
+    progress.step("exposure: rules", len(active), len(active), f"{len(findings)} findings")
+    progress.phase("exposure: verdicts")
     _note_unknown_stacks(graph)
     unproven = _mark_uncertain_repeats(graph, findings)
     if store.incomplete_codes(conn):  # files were left out: no finding is certain, no proof is complete

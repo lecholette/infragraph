@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from infragraph_slicer import __version__
-from infragraph_slicer import store
+from infragraph_slicer import progress, store
 from infragraph_slicer.delta import DeltaReport, compute_delta, render_delta
 from infragraph_slicer.exposure import (
     SEVERITIES,
@@ -39,6 +39,14 @@ IMPLEMENTED = ("sync", "map", "slice", "route", "exposure", "impact", "delta", "
 SUBCOMMANDS = ("sync", "map", "route", "slice", "impact", "exposure", "delta", "verify")
 
 
+def _add_quiet_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="no progress output on stderr (progress is never written to stdout)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="infragraph-slicer",
@@ -53,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync = subparsers.add_parser("sync")
     sync.add_argument("root")
     sync.add_argument("--db", required=True)
+    _add_quiet_argument(sync)
     sync.add_argument("--plan", default=None)
     sync.add_argument("--state", default=None)
     sync.add_argument(
@@ -244,6 +253,7 @@ def _add_delta_parser(subparsers: argparse._SubParsersAction) -> None:
 def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
     exposure_parser = subparsers.add_parser("exposure")
     exposure_parser.add_argument("--db", required=True)
+    _add_quiet_argument(exposure_parser)
     exposure_parser.add_argument("--spec", default=None)
     exposure_parser.add_argument(
         "--account-id", dest="account_id", action="append", default=None
@@ -287,14 +297,15 @@ def _add_route_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def _cmd_sync(args: argparse.Namespace) -> int:
     try:
-        summary = sync_root(
-            args.root,
-            args.db,
-            plan_path=args.plan,
-            state_path=args.state,
-            module_sources=args.module_source,
-            tg_env=args.tg_env,
-        )
+        with progress.session(quiet=args.quiet):
+            summary = sync_root(
+                args.root,
+                args.db,
+                plan_path=args.plan,
+                state_path=args.state,
+                module_sources=args.module_source,
+                tg_env=args.tg_env,
+            )
     except Exception as exc:  # noqa: BLE001 - CLI boundary
         print(f"sync failed: {safe_inline(exc)}", file=sys.stderr)
         return 2
@@ -439,9 +450,10 @@ def _cmd_exposure(args: argparse.Namespace) -> int:
         return 2
     try:
         try:
-            result = evaluate(
-                conn, args.spec, args.min_severity, args.account_id
-            )
+            with progress.session(quiet=args.quiet):
+                result = evaluate(
+                    conn, args.spec, args.min_severity, args.account_id
+                )
         except (OSError, ValueError) as exc:
             print(f"error: {safe_inline(exc)}", file=sys.stderr)
             return 2
