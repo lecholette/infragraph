@@ -273,6 +273,15 @@ def _collect_modules(
                         f"remote module source not fetched: {source_str}",
                     )
                 )
+            elif _outside_repo(base_dir, base_dir / source_str):
+                diagnostics.append(
+                    DiagnosticRecord(
+                        rel_path,
+                        node.start_line,
+                        "MODULE_OUTSIDE_REPO",
+                        f"module source outside the enclosing repository, not followed: {source_str}",
+                    )
+                )
             elif not (base_dir / source_str).resolve().is_dir():
                 diagnostics.append(
                     DiagnosticRecord(
@@ -590,6 +599,14 @@ def _tf_files_in(dir_path: Path) -> list[Path]:
     return sorted(p for p in dir_path.iterdir() if p.is_file() and p.suffix == ".tf")
 
 
+def _outside_repo(base_dir: Path, target: Path) -> bool:
+    """Local module sources may climb above the synced root (examples/x -> ../..),
+    but never out of the git repository that contains the calling module."""
+    base = base_dir.resolve()
+    repo = next((d for d in (base, *base.parents) if (d / ".git").exists()), None)
+    return repo is not None and not target.resolve().is_relative_to(repo)
+
+
 def _child_targets(
     dir_path: Path, stack: tuple[Path, ...], modules: list[tuple[str, str, bool]]
 ) -> list[tuple[Path, str]]:
@@ -598,7 +615,7 @@ def _child_targets(
         if remote:
             continue
         target = (dir_path / source).resolve()
-        if target.is_dir() and target not in stack:
+        if target.is_dir() and target not in stack and not _outside_repo(dir_path, target):
             targets.append((target, module_id))
     return targets
 
