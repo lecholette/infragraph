@@ -11,7 +11,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Mapping
 
-from infragraph_slicer import iam, netcheck, plan_ingest, store, values, verdict
+from infragraph_slicer import confine, iam, netcheck, plan_ingest, store, values, verdict
 from infragraph_slicer.netcheck import IngressRule
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
@@ -1166,11 +1166,10 @@ class _Graph:
         path = Path(node.file)
         if self.root and not path.is_absolute():
             path = Path(self.root) / path
-        try:
-            with open(path, encoding="utf-8") as handle:
-                lines = handle.read().splitlines()
-        except OSError:
+        text = confine.read_text_confined(path)
+        if text is None:
             return node.start_line
+        lines = text.splitlines()
         pattern = re.compile(rf"^\s*{re.escape(attr)}\s*[=:]")
         start = max(0, node.start_line - 1)
         end = min(len(lines), node.end_line)
@@ -3011,18 +3010,32 @@ def _annotate_sources(graph: _Graph, findings: list[Finding]) -> list[Finding]:
     return findings
 
 
-def _mark_uncertain_repeats(graph: _Graph, findings: list[Finding]) -> None:
+def _mark_uncertain_repeats(graph: _Graph, findings: list[Finding]) -> set[int]:
+    """Mark findings touching uncertain/truncated repeats 'possible'; return ids of those built on truncated sets."""
     uncertain: set[str] = set()
+    truncated: set[str] = set()
     for node in graph.nodes:
+        cut = graph.resolver.module_truncation(node.module_path)
+        if cut and node.kind in ("resource", "data", "module"):
+            truncated.add(node.id)
         if node.kind == "resource" and values.has_static_repeat(node):
             expansion = values.expand_instances(node, graph.resolver)
             if expansion.unresolved or expansion.possible: uncertain.add(node.id)
+            if expansion.truncated: truncated.add(node.id)
+    uncertain |= truncated
+    unproven: set[int] = set()
     for finding in findings:
         if finding.anchor in uncertain or any(h.node in uncertain for h in finding.path):
             finding.confidence = "possible"
+        if finding.anchor in truncated or any(h.node in truncated for h in finding.path):
+            unproven.add(id(finding))
+    return unproven
 
-def _apply_verdicts(graph: _Graph, findings: list[Finding]) -> None:
+
+def _apply_verdicts(graph: _Graph, findings: list[Finding], unproven: set[int] | None = None) -> None:
     for finding in findings:
+        if unproven and id(finding) in unproven:
+            continue  # a proof over the listed instances cannot cover the omitted ones
         mitigation = verdict.mitigate(graph, finding)
         if mitigation is not None:
             finding.status = "mitigated"
@@ -3062,8 +3075,12 @@ def evaluate(
         if meta is None or not meta.enabled:
             continue
         rule(graph, meta, findings)
-    _mark_uncertain_repeats(graph, findings)
-    _apply_verdicts(graph, findings)
+    unproven = _mark_uncertain_repeats(graph, findings)
+    if store.incomplete_codes(conn):  # files were left out: no finding is certain, no proof is complete
+        for finding in findings:
+            finding.confidence = "possible"
+            unproven.add(id(finding))
+    _apply_verdicts(graph, findings, unproven)
     findings = _filter_min_severity(findings, min_severity)
     findings = _annotate_sources(graph, findings)
     findings.sort(

@@ -170,6 +170,9 @@ def entities_of(graph: _Graph, base: NodeRecord) -> list[Entity]:
             )
     if len(out) > MAX_ENTITIES_PER_NODE:
         capped = True
+    module_cut = graph.resolver.module_truncation(base.module_path)
+    if module_cut:
+        note = note or f"{base.id}: {module_cut}"
     if capped and not note:
         note = f"{base.id}: instance list truncated at {MAX_ENTITIES_PER_NODE} instances"
     out = out[:MAX_ENTITIES_PER_NODE]
@@ -545,7 +548,15 @@ def _module_ok(pattern: str, *paths: str) -> bool:
     )
 
 
-def query(conn: sqlite3.Connection, spec: QuerySpec) -> list[Row]:
+class Rows(list[Row]):
+    """Query result rows plus the truncation notes of every entity examined, filtered out or not."""
+
+    def __init__(self, items: list[Row] | None = None) -> None:
+        super().__init__(items or [])
+        self.notes: set[str] = set()
+
+
+def query(conn: sqlite3.Connection, spec: QuerySpec) -> Rows:
     if spec.kind is not None and spec.kind not in KINDS:
         raise QueryError(f"unknown --kind {spec.kind!r}; choose from {', '.join(KINDS)}")
     conds = [parse_where(w) for w in spec.where]
@@ -564,7 +575,10 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> list[Row]:
             reach = {k: (v[0], v[1], v[2] if v[2] == POSSIBLE else both[k][2], v[3] or both[k][3]) for k, v in down.items() if k in both}
     type_rx = _glob(spec.type) if spec.type else None
     name_rx = _glob(spec.name) if spec.name else None
-    rows: list[Row] = []
+    rows = Rows()
+    incomplete = store.incomplete_codes(conn)
+    if incomplete:
+        rows.notes.add(f"snapshot incomplete ({', '.join(incomplete)}): files were left out, answers are possible")
     for base in graph.nodes:
         if spec.kind and base.kind != spec.kind:
             continue
@@ -575,6 +589,8 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> list[Row]:
         if spec.module and "[" not in spec.module and not _module_ok(spec.module, base.module_path):
             continue
         for e in entities_of(graph, base):
+            if e.truncated:
+                rows.notes.add(e.truncated)
             if name_rx and name_rx.fullmatch(e.address) is None and name_rx.fullmatch(base.id) is None:
                 continue
             if spec.module and not _module_ok(spec.module, base.module_path, e.mod_inst):
@@ -587,6 +603,8 @@ def query(conn: sqlite3.Connection, spec: QuerySpec) -> list[Row]:
                 state, whys = POSSIBLE, [rwhy, *whys]
             if e.possible:
                 state, whys = POSSIBLE, [*whys, f"instance: {e.possible}"]
+            if incomplete:
+                state, whys = POSSIBLE, [*whys, "snapshot incomplete"]
             rows.append(
                 Row(
                     e.address, base.id, base.kind, base.type, base.file, base.start_line,
@@ -613,12 +631,20 @@ def _via_note(row: Row, spec: QuerySpec) -> str:
 
 
 def truncation_notes(rows: list[Row]) -> list[str]:
-    return sorted({r.truncated for r in rows if r.truncated})
+    return sorted({r.truncated for r in rows if r.truncated} | set(getattr(rows, "notes", ())))
 
 
 def render_query(rows: list[Row], spec: QuerySpec, fmt: str = "markdown", count: bool = False) -> str:
     bases = len({r.base for r in rows})
     notes = truncation_notes(rows)
+    if count and fmt == "json":
+        payload = {
+            "count": len(rows),
+            "nodes": bases,
+            "possible": sum(1 for r in rows if r.match == POSSIBLE),
+            **({"truncated": notes, "lower_bound": True} if notes else {}),
+        }
+        return safe_json_dumps(payload, indent=2) + "\n"
     if count:
         suffix = f" ({bases} node{'s' if bases != 1 else ''})" if bases != len(rows) else ""
         cut = f"  [TRUNCATED, count is a lower bound: {safe_inline('; '.join(notes))}]" if notes else ""

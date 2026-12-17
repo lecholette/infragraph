@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from infragraph_slicer import iam, store, values
+from infragraph_slicer import confine, iam, store, values
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.safe_text import (
     fenced_source,
@@ -289,6 +289,9 @@ def _sensitive_var_names(nodes: list[_Node]) -> set[str]:
     }
 
 
+_SENSITIVE_CALL_RE = re.compile(r"(?<![A-Za-z0-9_])sensitive\s*\(")
+
+
 def _redact_line(
     line: str,
     force_keys: frozenset[str],
@@ -304,6 +307,7 @@ def _redact_line(
         SENSITIVE_KEY_RE.search(key_plain)
         or key_plain in force_keys
         or ref_hit
+        or _SENSITIVE_CALL_RE.search(rhs)
     ):
         return f'{indent}{key}{sep}"{REDACTED}"'
     return line
@@ -330,10 +334,8 @@ def _sensitive_ref_re(names: set[str]) -> re.Pattern[str] | None:
 
 def _read_file_lines(root: Path, cache: dict[str, list[str]], rel: str) -> list[str]:
     if rel not in cache:
-        try:
-            cache[rel] = (root / rel).read_text(encoding="utf-8").splitlines()
-        except OSError:
-            cache[rel] = []
+        text = confine.read_text_confined(root / rel)
+        cache[rel] = text.splitlines() if text is not None else []
     return cache[rel]
 
 
@@ -350,6 +352,7 @@ def _read_block(
     cache: dict[str, list[str]],
     node: _Node,
     sensitive_ref: re.Pattern[str] | None,
+    sensitive_ids: frozenset[str] = frozenset(),
 ) -> str:
     if node.kind == "cli_call":
         return _cli_source(node)
@@ -358,6 +361,10 @@ def _read_block(
     text = "\n".join(lines[start - 1 : node.end_line])
     sensitive_var = node.kind == "variable" and node.attrs.get("sensitive") is True
     force_keys = frozenset({"default"}) if sensitive_var else frozenset()
+    if node.kind == "module":  # inputs bound to a sensitive child variable
+        force_keys = frozenset(
+            key for key in node.attrs if f"{node.id}.var.{key}" in sensitive_ids
+        )
     return _redact_text(text, force_keys, sensitive_ref)
 
 
@@ -397,6 +404,10 @@ class _SliceBuilder:
         self.file_cache: dict[str, list[str]] = {}
         self.source_cache: dict[str, str] = {}
         self.sensitive_ref = sensitive_ref
+        self.sensitive_ids = frozenset(
+            n.id for n in self.node_map.values()
+            if n.kind == "variable" and n.attrs.get("sensitive") is True
+        )
         self.max_tokens = max_tokens
         self.remaining = max_tokens
         self.targets: list[TargetSlice] = []
@@ -417,6 +428,7 @@ class _SliceBuilder:
                 self.file_cache,
                 self.node_map[node_id],
                 self.sensitive_ref,
+                self.sensitive_ids,
             )
         return self.source_cache[node_id]
 
