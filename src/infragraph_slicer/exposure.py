@@ -966,19 +966,17 @@ def _rule_exp007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     ]
     ranked = _ranked_ingress_groups(unresolved)
     for key in sorted(ranked, key=lambda item: (item[0], item[2], item[3])):
-        rule, kind, cidrs, rule_count = ranked[key]
+        rule, kind, cidrs, _rule_count = ranked[key]
         why = (
             f"security group {rule.sg} allows {kind} ingress "
             f"from {', '.join(cidrs)}"
         )
-        legacy_single = (
-            rule_count == 1
-            and rule.cls == "internet"
-            and rule.sg.startswith("data:")
-        )
-        severity = (
-            "high" if kind == "internet" and not legacy_single else "medium"
-        )
+        if kind == "internet":
+            severity = max(
+                (meta.severity, "high"), key=lambda name: SEVERITY_RANK[name]
+            )
+        else:
+            severity = meta.severity
         hop = Hop(rule.source, rule.file, rule.line, why)
         out.append(_finding(meta, rule.source, [hop], severity))
 

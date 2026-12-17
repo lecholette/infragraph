@@ -214,7 +214,7 @@ def test_data_sg_rule_exp007_and_widening(
     result = _evaluate_fixture("data_sg_rule", tmp_path)
     findings = [f for f in result.findings if f.rule_id == "EXP007"]
     assert len(findings) == 1
-    assert findings[0].severity == "medium"
+    assert findings[0].severity == "high"
     assert (
         findings[0].title
         == "Internet ingress rule on a security group outside this stack"
@@ -225,6 +225,63 @@ def test_data_sg_rule_exp007_and_widening(
     head = _db_for(REGRESSIONS / "data_sg_rule", tmp_path / "head.db")
     assert _delta_cli(base, head) == 1
     capsys.readouterr()
+
+
+def test_data_sg_single_open_exp007_high(tmp_path: Path) -> None:
+    result = _evaluate_fixture("data_sg_single_open", tmp_path)
+    findings = [f for f in result.findings if f.rule_id == "EXP007"]
+    assert len(findings) == 1
+    assert findings[0].severity == "high"
+
+
+def test_exp007_spec_override_high_on_broad_public(tmp_path: Path) -> None:
+    stack = tmp_path / "stack"
+    stack.mkdir()
+    (stack / "main.tf").write_text(
+        'data "aws_security_group" "shared" { name = "shared" }\n'
+        'resource "aws_vpc_security_group_ingress_rule" "r" {\n'
+        '  security_group_id = data.aws_security_group.shared.id\n'
+        '  cidr_ipv4         = "192.0.0.0/12"\n'
+        "  from_port         = 22\n"
+        "  to_port           = 22\n"
+        '  ip_protocol       = "tcp"\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    db = tmp_path / "broad.db"
+    sync_root(stack, db)
+    spec = tmp_path / "spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "rules": [
+                    {
+                        "id": "EXP007",
+                        "severity": "high",
+                        "title": "exposed",
+                        "remediation": "restrict",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    conn = store.connect(db)
+    try:
+        default_result = evaluate(conn)
+        override_result = evaluate(conn, spec_path=spec)
+    finally:
+        conn.close()
+    default_findings = [
+        f for f in default_result.findings if f.rule_id == "EXP007"
+    ]
+    assert default_findings
+    assert default_findings[0].severity == "medium"
+    override_findings = [
+        f for f in override_result.findings if f.rule_id == "EXP007"
+    ]
+    assert override_findings
+    assert override_findings[0].severity == "high"
 
 
 EXPECTED_FIXTURE_RULES = {

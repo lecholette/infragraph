@@ -4,19 +4,33 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any
 
 MAX_INLINE = 300
+_INVISIBLE_CATEGORIES = frozenset({"Cf", "Co", "Cs", "Cn", "Zl", "Zp"})
 _INVISIBLE_RANGES: tuple[tuple[int, int], ...] = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x180E, 0x180E),
     (0x200B, 0x200F),
-    (0x202A, 0x202E),
-    (0x2066, 0x2069),
+    (0x2028, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
     (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xE0000, 0xE007F),
+    (0xE0100, 0xE01EF),
 )
 
 
 def _is_invisible(code: int) -> bool:
-    return any(low <= code <= high for low, high in _INVISIBLE_RANGES)
+    if any(low <= code <= high for low, high in _INVISIBLE_RANGES):
+        return True
+    return unicodedata.category(chr(code)) in _INVISIBLE_CATEGORIES
 
 
 def strip_invisible(value: str) -> str:

@@ -18,6 +18,8 @@ FIXTURES = Path(__file__).parent / "fixtures"
 REGRESSIONS = FIXTURES / "sec_regressions"
 INJECTION = REGRESSIONS / "injection"
 INJECTION_BASE = REGRESSIONS / "injection_base"
+INVISIBLE_TAGS = REGRESSIONS / "invisible_tags"
+INVISIBLE_CHARS = ("\U000E0041", "\u2060", "\u2028", "\u00ad")
 
 
 def _assert_safe_output(out: str, fmt: str) -> None:
@@ -129,6 +131,37 @@ def test_safe_inline_truncates_long_values() -> None:
 
 def test_strip_invisible_removes_bidi_and_zero_width() -> None:
     assert strip_invisible("a\u202eb\u200bc\ufeffd\u2066e") == "abcde"
+
+
+@pytest.mark.parametrize("char", INVISIBLE_CHARS)
+def test_safe_inline_escapes_invisible_characters(char: str) -> None:
+    rendered = safe_inline("a" + char + "b")
+    assert char not in rendered
+    assert rendered == f"a\\u{{{ord(char):04X}}}b"
+
+
+def test_invisible_tags_fixture_contains_characters() -> None:
+    text = (INVISIBLE_TAGS / "main.tf").read_text(encoding="utf-8")
+    for char in INVISIBLE_CHARS:
+        assert char in text
+
+
+@pytest.mark.parametrize("fmt", ["json", "xml"])
+def test_slice_strips_invisible_tag_characters(
+    tmp_path: Path, capsys: Any, fmt: str
+) -> None:
+    db = _sync(INVISIBLE_TAGS, tmp_path / "invisible.db")
+    out = _run(
+        capsys,
+        ["slice", "--db", str(db), "--format", fmt, "aws_s3_bucket.b"],
+    )
+    for char in INVISIBLE_CHARS:
+        assert char not in out
+        assert json.dumps(char)[1:-1] not in out
+    if fmt == "xml":
+        ET.fromstring(out)
+    else:
+        json.loads(out)
 
 
 def test_code_fence_outgrows_backtick_runs() -> None:
