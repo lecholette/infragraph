@@ -197,3 +197,45 @@ def test_prepare_modules_leaks_no_canary(tmp_path: Path, capsys: pytest.CaptureF
             assert C not in text, (label, name)
         assert C.encode() not in _all_text(out / "discovery.db"), label
     assert _report(tmp_path / "w-real")["discovery"]["withheld"] >= 1
+
+
+@pytest.mark.parametrize("raw", [
+    f"git::https://user:{C}?x@github.com/acme/x.git//m?ref=v1",
+    f"git::https://{C}?@github.com/acme/x.git",
+    f"user:{C}?x@github.com:acme/x.git",
+    f"https://user:{C}?x@github.com/acme/x.git",
+])
+def test_password_holding_a_question_mark_is_withheld(raw: str) -> None:
+    assert tg_source.safe_source(raw) is None
+    assert C not in tg_source.display_of(raw)
+
+
+@pytest.mark.parametrize("raw", [
+    f"https://user:pa)ss{C}@host/x", f"see https://user:p ass{C}@host/x", f'https://u:p"{C}@h/x',
+    f"https://u:p'{C}@h/x", f"https://u:p<{C}@h/x", f"https://u:p[{C}@h/x", f"https://u:p{{{C}@h/x",
+])
+def test_safe_text_withholds_a_url_cut_by_its_password(raw: str) -> None:
+    assert C not in tg_source.safe_text(raw)
+
+
+def test_safe_text_keeps_text_before_the_url() -> None:
+    assert tg_source.safe_text("see https://github.com/o/r.git ok") == "see https://github.com/o/r.git ok"
+
+
+@pytest.mark.parametrize("raw", [
+    "git::https://org@dev.azure.com/org/proj/_git/repo//m?ref=v1",
+    "git::https://my_host.example.com/o/r.git",
+])
+def test_ordinary_sources_with_azure_login_or_underscore_host_parse(raw: str) -> None:
+    assert tg_source.display_of(raw) == raw
+    assert tg_source.identity_of(raw) in ("dev.azure.com/org/proj/_git/repo", "my_host.example.com/o/r")
+
+
+@pytest.mark.parametrize("raw", [
+    "https://org@dev.azure.com/other/proj/_git/repo", "https://org@example.com/org/x", f"https://{C}@dev.azure.com/org/x",
+    f"https://user:{C}",
+])
+def test_other_logins_stay_outside_the_grammar(raw: str) -> None:
+    assert C not in tg_source.display_of(raw)
+    if C not in raw:
+        assert tg_source.safe_source(raw) is None

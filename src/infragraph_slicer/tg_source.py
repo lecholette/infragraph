@@ -12,8 +12,8 @@ from urllib.parse import unquote
 
 _FORCED_RE = re.compile(r"^([A-Za-z0-9]+)::(.*)$", re.S)
 _SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", re.S)
-_HOST = r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
-_AUTH_RE = re.compile(rf"^(?:(git)@)?({_HOST})(?::([0-9]{{1,5}}))?$")
+_HOST = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+_AUTH_RE = re.compile(rf"^(?:([A-Za-z0-9._-]{{1,64}})@)?({_HOST})(?::([0-9]{{1,5}}))?$")
 _SCP_RE = re.compile(rf"^(?:(git)@)?({_HOST}):(?!//)(.+)$", re.S)
 _PATH_RE = re.compile(r"^[A-Za-z0-9._~/+=,-]*$")
 _LOCAL_RE = re.compile(r"^[A-Za-z0-9._~/+=, -]*$")
@@ -44,7 +44,7 @@ class SafeSource:
     form: str  # url | scp | plain | local
     getter: str  # lower case, "" when none
     scheme: str  # as written, "" when none
-    user: str  # "" or "git"
+    user: str  # "" or "git"; or, for dev.azure.com only, the organization (the first path segment)
     host: str  # as written
     port: str
     path: str  # url form: with its leading "/"; others: as written
@@ -145,6 +145,8 @@ def safe_source(raw: object) -> SafeSource | None:
     text = raw.strip()
     if not text or len(text) > _MAX_LEN:
         return None
+    if "@" in text.partition("?")[2]:
+        return None  # a login whose password holds a '?' would otherwise be cut there and kept as a path
     head, _, query = text.partition("?")
     params, withheld = _query(query) if "?" in text else ((), False)
     getter = ""
@@ -166,11 +168,13 @@ def safe_source(raw: object) -> SafeSource | None:
         auth_m = _AUTH_RE.match(auth)
         if auth_m and not (auth_m.group(3) is None and ":" in auth):
             form, user, host, port, path = "url", auth_m.group(1) or "", auth_m.group(2), auth_m.group(3) or "", slash + tail
+            if user and user != "git" and not (host.lower() == "dev.azure.com" and user == tail.partition("/")[0]):
+                return None  # the only other login is Azure DevOps' `org@dev.azure.com/org/...`
         elif auth == "" and scheme.lower() in ("file", "tfr"):
             form, path = "url", slash + tail
         else:
             scp = _SCP_RE.match(rest)
-            if not scp:
+            if not scp or scheme.lower() not in ("ssh", "git+ssh"):
                 return None
             form, user, host, path = "scp", scp.group(1) or "", scp.group(2), scp.group(3)
     else:
@@ -213,12 +217,19 @@ _TOKEN_SPLIT = re.compile(r"([\s\"'()<>\[\]{}]+)")
 
 def safe_text(text: str) -> str:
     """Free text that may quote a source or connection URL: every URL-looking or scp-looking token is replaced by its
-    allowlisted `display()`, or `<source withheld>` when it does not parse. Other tokens pass untouched."""
+    allowlisted `display()`, or `<source withheld>` when it does not parse. Other tokens pass untouched.
+
+    A password may hold whitespace, quotes or brackets, which cut a URL into tokens. So once a URL token is seen, an
+    '@' anywhere later in the text withholds everything from that token on."""
     if "://" not in text and "@" not in text:
         return text
     out = []
-    for token in _TOKEN_SPLIT.split(text):
+    pieces = _TOKEN_SPLIT.split(text)
+    for i, token in enumerate(pieces):
         if token and ("://" in token or ("@" in token and ":" in token)) and not _TOKEN_SPLIT.fullmatch(token):
+            if "://" in token and "@" in "".join(pieces[i + 1 :]):
+                out.append(WITHHELD)
+                break
             token = display_of(token)
         out.append(token)
     return "".join(out)
