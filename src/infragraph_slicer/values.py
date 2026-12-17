@@ -359,6 +359,9 @@ def _combine_resolution_lists(items: list[Resolution]) -> Resolution:
     return resolved(*[list(combo) for combo in combos])
 
 
+TFVARS_UNREADABLE = "\x00tfvars_unreadable"  # root_tfvars marker: a tfvars file could not be read
+
+
 class ValueResolver:
     def __init__(
         self, by_id: dict[str, NodeRecord], root_tfvars: dict[str, Any] | None = None
@@ -373,6 +376,7 @@ class ValueResolver:
         self._module_env_stack: list[tuple[str, dict[str, Any]]] = []
         self._root_reads: set[str] | None = None
         self._memo_off = 0
+        self._truncation_cache: dict[str, str] = {}
 
     def resolve(self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None) -> Resolution:
         """Fully-known values only: anything holding an unknown leaf is UNRESOLVED."""
@@ -461,6 +465,8 @@ class ValueResolver:
         return str(result.values[0])
 
     def _resolve_string(self, node: NodeRecord, value: str, env: dict[str, Any], depth: int) -> Resolution:
+        if value.startswith("<redacted>"):
+            return failed("redacted value")  # the real value was never persisted
         if "${" not in value:
             return resolved(value)
         segments: list[tuple[str, Any]] = []
@@ -796,7 +802,7 @@ class ValueResolver:
     def _select_module_env(self, module: NodeRecord | None, label: str, depth: int) -> tuple[dict[str, Any], str]:
         if module is None: return {}, "unknown module instance"
         if module.attrs.get("for_each") is None and module.attrs.get("count") is None: return {}, ""
-        envs, reason = self._module_envs(module, depth + 1)
+        envs, reason, _total = self._module_envs_full(module, depth + 1)
         if reason: return {}, reason
         for candidate in envs:
             if self._env_label(candidate) == label: return candidate, ""
@@ -824,16 +830,17 @@ class ValueResolver:
                     nxt.append((head + seg, stack, why))
                     continue
                 with self.module_envs(stack):
-                    envs, reason = self._module_envs(module, 0)
+                    envs, reason, total = self._module_envs_full(module, 0)
                     if reason == NO_INSTANCES and self.zero_is_literal(module, module.attrs[kind]):
                         continue
                 if reason:
                     nxt.append((head + seg, stack + ((mid, unknown_iter_env(kind, reason)),), why or f"{seg} instances unresolved: {reason}"))
                     continue
+                cut = f"{seg} instances truncated: {len(envs)} of {total} expanded" if total > len(envs) else ""
                 for env in envs:
                     label = self._env_label(env) or ""
                     key = f"[{label}]" if kind == "count" else "[" + json.dumps(label, ensure_ascii=False) + "]"
-                    nxt.append((head + seg + key, stack + ((mid, env),), why))
+                    nxt.append((head + seg + key, stack + ((mid, env),), why or cut))
             combos = nxt
         return combos
 
@@ -966,14 +973,23 @@ class ValueResolver:
             return Unknown(result.reason or "unknown value")
         return result.values[0]
 
+    def _sensitive_variable(self, target: NodeRecord, name: str) -> bool:
+        """A variable declared `sensitive = true` never yields a concrete value: it is UNRESOLVED."""
+        declared = self.by_id.get(join_id(target.module_path, f"var.{name}"))
+        return declared is not None and declared.kind == "variable" and declared.attrs.get("sensitive") is True
+
     def _module_input_var(self, target: NodeRecord, name: str, env: dict[str, Any], depth: int) -> Resolution:
+        if self._sensitive_variable(target, name): return failed("sensitive variable")
         module = self.by_id.get(target.module_path)
         if module is None or name not in module.attrs: return self._variable_default(target, depth + 1)
         return self._resolve_value(module, module.attrs[name], env, depth + 1)
 
     def _resolve_var_target(self, target: NodeRecord, name: str, depth: int) -> Resolution:
+        if self._sensitive_variable(target, name): return failed("sensitive variable")
         module = self.by_id.get(target.module_path) if target.module_path else None
         if module is not None and name in module.attrs: return self._module_variable(module, name, depth)
+        if not target.module_path and self.root_tfvars.get(TFVARS_UNREADABLE):
+            return failed("a tfvars file could not be parsed")
         if not target.module_path and name in self.root_tfvars:
             return self._resolve_value(target, self.root_tfvars[name], {}, depth + 1)
         return self._variable_default(target, depth + 1)
@@ -991,31 +1007,60 @@ class ValueResolver:
         return resolved(*outcomes)
 
     def _module_envs(self, module: NodeRecord, depth: int) -> tuple[list[dict[str, Any]], str]:
+        """Complete set of module instance envs, or a reason: a truncated expansion is UNRESOLVED."""
+        envs, reason, total = self._module_envs_full(module, depth)
+        if not reason and total > len(envs):
+            return [], f"module instances truncated ({len(envs)} of {total})"
+        return envs, reason
+
+    def _module_envs_full(self, module: NodeRecord, depth: int) -> tuple[list[dict[str, Any]], str, int]:
+        """(envs, reason, total): envs may be a capped prefix of `total` instances."""
         each = module.attrs.get("for_each")
         if each is not None:
             return self._expansion_envs(module, each, _each_envs, depth, "unknown for_each")
         count = module.attrs.get("count")
         if count is not None:
             return self._expansion_envs(module, count, _count_envs, depth, "unknown count")
-        return [{}], ""
+        return [{}], "", 1
 
-    def _expansion_envs(self, module: NodeRecord, raw: Any, builder: Callable[[Any], list[dict[str, Any]]], depth: int, fallback: str) -> tuple[list[dict[str, Any]], str]:
+    def module_truncation(self, module_path: str) -> str:
+        """Non-empty note when a module in the call chain of `module_path` has more instances than are expanded."""
+        cached = self._truncation_cache.get(module_path)
+        if cached is not None:
+            return cached
+        note, mid = "", ""
+        parts = module_path.split(".") if module_path else []
+        for name in parts[1::2]:
+            mid = join_id(mid, f"module.{name}")
+            module = self.by_id.get(mid)
+            if module is None or ("for_each" not in module.attrs and "count" not in module.attrs):
+                continue
+            envs, reason, total = self._module_envs_full(module, 0)
+            if not reason and total > len(envs):
+                note = f"module.{name} instances truncated: {len(envs)} of {total} expanded"
+                break
+        self._truncation_cache[module_path] = note
+        return note
+
+    def _expansion_envs(self, module: NodeRecord, raw: Any, builder: Callable[[Any], list[dict[str, Any]]], depth: int, fallback: str) -> tuple[list[dict[str, Any]], str, int]:
         result = self._resolve_value(
             module, raw, self._active_module_env(module.module_path) or {}, depth + 1
         )
         if result.unresolved:
-            return [], result.reason
+            return [], result.reason, 0
         if builder is _each_envs and any(_has_unknown_key(c) for c in result.values):
-            return [], "unknown for_each key"
+            return [], "unknown for_each key", 0
         envs: list[dict[str, Any]] = []
+        total = 0
         for candidate in result.values:
             envs.extend(builder(candidate))
+            total += _iteration_size(candidate, builder is _count_envs)
         if envs:
-            return envs, ""
+            return envs, "", total
         kind = "count" if builder is _count_envs else "for_each"
         if result.values and all(_iteration_zero(kind, c) for c in result.values):
-            return [], NO_INSTANCES
-        return [], fallback
+            return [], NO_INSTANCES, 0
+        return [], fallback, 0
 
     def _variable_default(self, target: NodeRecord, depth: int) -> Resolution:
         if "default" not in target.attrs:
@@ -1196,10 +1241,13 @@ def expand_instances(
             items = for_each_items(candidate)
             total += len(items)
             labels.extend(str(key) for key, _ in items)
+    truncated = total > len(envs)
+    possible = "multiple candidates" if len(result.values) > 1 else ""
+    if truncated:
+        possible = possible or f"instances truncated: {len(envs)} of {total} expanded"
     return InstanceExpansion(
         kind=kind, labels=tuple(labels), envs=tuple(envs), total=total,
-        possible="multiple candidates" if len(result.values) > 1 else "",
-        truncated=total > len(envs),
+        possible=possible, truncated=truncated,
     )
 
 
@@ -1892,8 +1940,14 @@ def _count_envs(value: Any) -> list[dict[str, Any]]:
         return []
     return [
         {"count": {"index": index}}
-        for index in range(min(max(value, 0), 64))
+        for index in range(min(max(value, 0), MAX_STATIC_INSTANCES))
     ]
+
+
+def _iteration_size(candidate: Any, is_count: bool) -> int:
+    if is_count:
+        return max(candidate, 0) if isinstance(candidate, int) and not isinstance(candidate, bool) else 0
+    return len(for_each_items(candidate))
 
 
 def _string_end(text: str) -> int | None:

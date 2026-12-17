@@ -149,6 +149,35 @@ def _truncate(text: str, max_tokens: int | None) -> str:
     return marker + "\n"
 
 
+def _shrink_json(payload: dict[str, Any], max_tokens: int) -> str:
+    """Valid JSON within the budget: drop trailing entries of the largest container until it fits."""
+    budget = max(0, max_tokens * 4)
+    work: dict[str, Any] = dict(payload)
+    omitted: dict[str, int] = {}
+
+    def render() -> str:
+        body = dict(work)
+        body["truncated"] = dict(omitted) if omitted else True
+        return safe_json_dumps(body, indent=2, sort_keys=True)
+
+    while len(render()) > budget:
+        sized = [
+            (key, len(value))
+            for key, value in work.items()
+            if isinstance(value, (list, dict)) and len(value) > 0
+        ]
+        if not sized:
+            return safe_json_dumps({"truncated": True}, indent=2, sort_keys=True) + "\n"
+        key = max(sized, key=lambda item: item[1])[0]
+        value = work[key]
+        keep = len(value) // 2
+        omitted[key] = omitted.get(key, 0) + len(value) - keep
+        work[key] = (
+            value[:keep] if isinstance(value, list) else dict(list(value.items())[:keep])
+        )
+    return render() + "\n"
+
+
 def render_map(
     db: sqlite3.Connection | str | Path,
     fmt: str = "markdown",
@@ -158,6 +187,9 @@ def render_map(
     payload = build_payload(conn)
     if fmt == "json":
         rendered = safe_json_dumps(payload, indent=2, sort_keys=True)
+        if max_tokens is not None and len(rendered) > max(0, max_tokens * 4):
+            return _shrink_json(payload, max_tokens)
+        return rendered
     elif fmt == "markdown":
         rendered = render_markdown(payload)
     else:

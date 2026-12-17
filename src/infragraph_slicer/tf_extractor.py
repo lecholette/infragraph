@@ -15,14 +15,13 @@ import hcl2
 from lark.exceptions import LarkError
 
 from infragraph_slicer import __version__
-from infragraph_slicer import cli_extractor, plan_ingest, store
+from infragraph_slicer import cli_extractor, confine, plan_ingest, store, values
 from infragraph_slicer.refs import extract_refs_with_meta
 from infragraph_slicer.store import (
     DiagnosticRecord,
     EdgeRecord,
     FileRecord,
     NodeRecord,
-    sha256_file,
 )
 
 META_KEYS = frozenset({"__is_block__", "__start_line__", "__end_line__"})
@@ -44,6 +43,18 @@ DERIVED_CODES = (
 )
 
 
+def safe_parse_message(exc: BaseException) -> str:
+    """A parse-failure description that never quotes source text (it may sit next to a secret)."""
+    if isinstance(exc, UnicodeDecodeError):
+        return "file is not valid UTF-8"
+    where = ""
+    line = getattr(exc, "line", None)
+    column = getattr(exc, "column", None)
+    if isinstance(line, int) and line > 0:
+        where = f" at line {line}" + (f", column {column}" if isinstance(column, int) and column > 0 else "")
+    return f"syntax error ({type(exc).__name__}){where}"
+
+
 def unquote_label(value: str) -> str:
     if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
         return value[1:-1]
@@ -56,11 +67,33 @@ def _block_lines(body: dict[str, Any]) -> tuple[int, int]:
     return start, end
 
 
+_SENSITIVE_FN_RE = re.compile(r"(?<![A-Za-z0-9_])sensitive\s*\(")
+
+
+def redact_keeping_refs(value: Any) -> str:
+    """The redaction marker for `value`; references it holds survive (as `${ref}`) so edges stay.
+
+    Nothing literal from `value` is kept, so the marker can be stored and printed freely."""
+    info = extract_refs_with_meta(value)
+    parts = [f"${{{ref}}}" for ref in info.refs]
+    if info.uses_each:
+        parts.append("${each.key}")
+    if info.uses_count:
+        parts.append("${count.index}")
+    return REDACTED + "".join(parts)
+
+
+def is_redacted(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith(REDACTED)
+
+
 def _clean_value(value: Any) -> Any:
     if isinstance(value, dict):
         return _clean_dict(value)
     if isinstance(value, list):
         return [_clean_value(item) for item in value]
+    if isinstance(value, str) and "${" in value and _SENSITIVE_FN_RE.search(value):
+        return redact_keeping_refs(value)  # sensitive(...) wraps a secret: never persist it
     return value
 
 
@@ -85,7 +118,7 @@ def _clean_dict(body: dict[str, Any]) -> dict[str, Any]:
             and SENSITIVE_KEY_RE.search(key)
             and not _is_plain_flag(value)
         ):
-            out[unquote_label(key)] = REDACTED
+            out[unquote_label(key)] = redact_keeping_refs(value)
         else:
             out[str(key)] = _clean_value(value)
     return out
@@ -178,6 +211,9 @@ def _collect_simple(
             if singular_type == "variable" and attrs.get("sensitive") is True:
                 if "default" in attrs:
                     attrs["default"] = REDACTED
+            if singular_type == "output" and attrs.get("sensitive") is True and "value" in attrs:
+                if not is_redacted(attrs["value"]):
+                    attrs["value"] = redact_keeping_refs(attrs["value"])
             id_kind = "var" if kind == "variable" else kind
             nodes.append(
                 _make_node(
@@ -258,14 +294,22 @@ def _normalize_source(source: str) -> str:
 def load_registry_modules(root_path: Path) -> dict[str, tuple[Path, str]]:
     """Map modules.json Key -> (absolute Dir, Source) (written by terraform/tofu init).
 
-    Only entries whose Dir stays inside <root>/.terraform/modules are trusted."""
+    Only entries whose Dir stays inside <root>/.terraform/modules are trusted, and the manifest
+    and that directory must themselves resolve inside the sync boundary."""
+    ctx = confine.current()
+    boundary = ctx.boundary if ctx is not None else confine.sync_boundary(root_path)
     manifest = root_path / ".terraform" / "modules" / "modules.json"
+    read = confine.read_confined(manifest, boundary)
+    if read.data is None:
+        return {}
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(read.data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return {}
     entries = data.get("Modules") if isinstance(data, dict) else None
     allowed = (root_path / ".terraform" / "modules").resolve()
+    if not allowed.is_relative_to(boundary):
+        return {}
     out: dict[str, tuple[Path, str]] = {}
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict) or not entry.get("Key") or not entry.get("Dir"):
@@ -274,6 +318,39 @@ def load_registry_modules(root_path: Path) -> dict[str, tuple[Path, str]]:
         if target.is_dir() and target.is_relative_to(allowed):
             out[str(entry["Key"])] = (target, str(entry.get("Source") or ""))
     return out
+
+
+def _sensitive_input_names(target_dir: Path) -> frozenset[str]:
+    """Names of the variables a module directory declares `sensitive = true`.
+
+    Read before the calling file is stored, so the value a caller passes in never persists."""
+    ctx = confine.current()
+    if ctx is not None and target_dir in ctx.sensitive_dirs:
+        return ctx.sensitive_dirs[target_dir]
+    boundary = ctx.boundary if ctx is not None else confine.sync_boundary(target_dir)
+    names: set[str] = set()
+    try:
+        files = sorted(p for p in target_dir.iterdir() if p.suffix == ".tf" and not p.is_dir())
+    except OSError:
+        files = []
+    for path in files:
+        read = confine.read_confined(path, boundary)
+        if read.data is None:
+            continue
+        try:
+            data = hcl2.loads(read.data.decode("utf-8"), serialization_options=SERIALIZATION_OPTIONS)
+        except Exception:  # noqa: BLE001 - untrusted input must never raise
+            continue
+        for block in data.get("variable") or []:
+            for name_raw, body in block.items():
+                if name_raw in META_KEYS or not isinstance(body, dict):
+                    continue
+                if body.get("sensitive") is True:
+                    names.add(unquote_label(str(name_raw)))
+    found = frozenset(names)
+    if ctx is not None:
+        ctx.sensitive_dirs[target_dir] = found
+    return found
 
 
 def _module_key(node_id: str) -> str:
@@ -311,6 +388,10 @@ def _collect_modules(
                 attrs["source"] = source_str
                 remote = False
             attrs["remote"] = remote
+            if not remote and not _outside_repo(base_dir, base_dir / source_str):
+                for key in _sensitive_input_names((base_dir / source_str).resolve()):
+                    if key in attrs and key not in NON_INPUT_ATTRS and not is_redacted(attrs[key]):
+                        attrs[key] = redact_keeping_refs(attrs[key])  # bound to a sensitive variable
             node = _make_node(
                 _join(prefix, f"module.{name}"),
                 "module",
@@ -358,12 +439,26 @@ def parse_tf_file(
     module_prefix: str,
     registry: dict[str, tuple[Path, str]] | None = None,
 ) -> tuple[list[NodeRecord], list[DiagnosticRecord]]:
-    """Parse one .tf file into nodes and structural diagnostics."""
+    """Parse one .tf file (read through the confinement helper) into nodes and diagnostics."""
+    read = confine.read_sync(path)
+    if read.data is None:
+        return [], [DiagnosticRecord(rel_path, 0, read.code, read.message)]
+    return parse_tf_bytes(read.data, path, rel_path, module_prefix, registry)
+
+
+def parse_tf_bytes(
+    raw: bytes,
+    path: Path,
+    rel_path: str,
+    module_prefix: str,
+    registry: dict[str, tuple[Path, str]] | None = None,
+) -> tuple[list[NodeRecord], list[DiagnosticRecord]]:
+    """Parse already-read .tf bytes into nodes and structural diagnostics."""
     try:
-        text = path.read_text(encoding="utf-8")
+        text = raw.decode("utf-8")
         data = hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
     except Exception as exc:  # noqa: BLE001 - untrusted input must never raise
-        return [], [DiagnosticRecord(rel_path, 0, "PARSE_ERROR", str(exc))]
+        return [], [DiagnosticRecord(rel_path, 0, "PARSE_ERROR", safe_parse_message(exc))]
     diagnostics: list[DiagnosticRecord] = []
     nodes: list[NodeRecord] = []
     nodes += _collect_typed(data.get("resource"), "resource", module_prefix, rel_path)
@@ -440,12 +535,8 @@ def _line_resolver(
         if root_path is None or not attr:
             return node.start_line
         if node.file not in cache:
-            try:
-                cache[node.file] = (
-                    Path(root_path) / node.file
-                ).read_text(encoding="utf-8").splitlines()
-            except OSError:
-                cache[node.file] = []
+            text = confine.read_text_confined(Path(root_path) / node.file)
+            cache[node.file] = text.splitlines() if text is not None else []
         return _attr_line(cache[node.file], node, attr)
 
     return resolve
@@ -652,10 +743,18 @@ def _process_file(
     registry: dict[str, tuple[Path, str]],
 ) -> tuple[bool, list[tuple[str, str, bool]]]:
     rel = Path(os.path.relpath(path, root_path)).as_posix()  # modules may live above root (source = "../..")
-    sha = sha256_file(path)
+    read = confine.read_sync(path)
+    sha = read.digest()
+    if stored_sha.get((rel, prefix)) == sha and not read.ok:
+        _note_rejection(rel, read)
+        return False, []
     if stored_sha.get((rel, prefix)) == sha:
         return False, _stored_modules(conn, rel, prefix)
-    nodes, diags = parse_tf_file(path, rel, prefix, registry)
+    if read.data is None:
+        _note_rejection(rel, read)
+        store.replace_file(conn, FileRecord(rel, sha, False, read.message), [], [], [], module_path=prefix)
+        return True, []
+    nodes, diags = parse_tf_bytes(read.data, path, rel, prefix, registry)
     parse_error = next((d for d in diags if d.code == "PARSE_ERROR"), None)
     error = parse_error.message if parse_error is not None else None
     record = FileRecord(rel, sha, parse_error is None, error)
@@ -663,8 +762,23 @@ def _process_file(
     return True, _module_refs_from_nodes(nodes)
 
 
+TFVARS_PARSE_ERROR = "TFVARS_PARSE_ERROR"
+
+
+def _note_diagnostic(rel: str, code: str, message: str) -> None:
+    ctx = confine.current()
+    if ctx is not None:
+        ctx.notes[rel] = (code, message)
+
+
+def _note_rejection(rel: str, read: confine.ConfinedRead) -> None:
+    ctx = confine.current()
+    if ctx is not None:
+        ctx.rejections[rel] = (read.code, read.message)
+
+
 def _tf_files_in(dir_path: Path) -> list[Path]:
-    return sorted(p for p in dir_path.iterdir() if p.is_file() and p.suffix == ".tf")
+    return sorted(p for p in dir_path.iterdir() if p.suffix == ".tf" and not p.is_dir())
 
 
 _SYNC_ROOT: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_SYNC_ROOT", default=None)
@@ -720,11 +834,14 @@ def _scan_dir(
 
 
 def _discover_and_parse(
-    conn: sqlite3.Connection, root_path: Path, registry: dict[str, tuple[Path, str]]
+    conn: sqlite3.Connection,
+    root_path: Path,
+    registry: dict[str, tuple[Path, str]],
+    force: bool = False,
 ) -> tuple[set[str], int, int]:
     stored_pairs = store.get_file_prefixes(conn)
     stored_sha = dict(stored_pairs)
-    if store.get_meta(conn, "modules_json") != _registry_fingerprint(registry):
+    if force or store.get_meta(conn, "modules_json") != _registry_fingerprint(registry):
         stored_sha = {}  # module resolution changed: reparse everything
     seen: set[str] = set()
     parsed: set[str] = set()
@@ -766,19 +883,141 @@ def _reset_if_outdated(conn: sqlite3.Connection) -> None:
     store.ensure_schema(conn)
 
 
-def _root_tfvars(root_path: Path) -> dict[str, Any]:
-    files = [root_path / n for n in ("terraform.tfvars", "terraform.tfvars.json") if (root_path / n).is_file()]
-    files += sorted(p for p in root_path.glob("*.auto.tfvars*") if p.name.endswith((".auto.tfvars", ".auto.tfvars.json")))
+def tfvars_files(root_path: Path) -> list[Path]:
+    """Root-module variable files Terraform loads automatically, in precedence order."""
+    files = [
+        root_path / n
+        for n in ("terraform.tfvars", "terraform.tfvars.json")
+        if os.path.lexists(root_path / n) and not (root_path / n).is_dir()
+    ]
+    files += sorted(
+        p
+        for p in root_path.glob("*.auto.tfvars*")
+        if p.name.endswith((".auto.tfvars", ".auto.tfvars.json")) and not p.is_dir()
+    )
+    return files
+
+
+def tfvars_digests(root_path: Path) -> dict[str, str]:
+    """Confined content digest of every root tfvars file (no sync budget: used for staleness)."""
+    boundary = confine.sync_boundary(root_path)
+    return {
+        path.name: confine.read_confined(path, boundary).digest()
+        for path in tfvars_files(root_path)
+    }
+
+
+def sensitive_variable_ids(nodes: list[NodeRecord]) -> set[str]:
+    return {n.id for n in nodes if n.kind == "variable" and n.attrs.get("sensitive") is True}
+
+
+def _root_tfvars(root_path: Path, sensitive_names: frozenset[str] = frozenset()) -> dict[str, Any]:
     merged: dict[str, Any] = {}
-    for path in files:
+    for path in tfvars_files(root_path):
+        read = confine.read_sync(path)
+        if read.data is None:
+            _note_rejection(path.name, read)
+            continue
         try:
-            text = path.read_text(encoding="utf-8")
+            text = read.data.decode("utf-8")
             data = json.loads(text) if path.suffix == ".json" else hcl2.loads(text, serialization_options=SERIALIZATION_OPTIONS)
-        except (OSError, json.JSONDecodeError, ValueError, LarkError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, LarkError) as exc:
+            _note_diagnostic(path.name, TFVARS_PARSE_ERROR, f"{path.name}: {safe_parse_message(exc)}")
+            merged[values.TFVARS_UNREADABLE] = True  # which variables it set is unknown
             continue
         if isinstance(data, dict):
             merged.update(_clean_dict(data))
+        else:
+            _note_diagnostic(path.name, TFVARS_PARSE_ERROR, f"{path.name}: not a map of variable values")
+            merged[values.TFVARS_UNREADABLE] = True
+    for name in sensitive_names:
+        if name in merged:
+            merged[name] = redact_keeping_refs(merged[name])  # declared sensitive: never persisted
     return merged
+
+
+def _redact_sensitive_inputs(conn: sqlite3.Connection) -> frozenset[str]:
+    """Replace every value that feeds a sensitive variable with the redaction marker.
+
+    A module-call input bound to a sensitive child variable is redacted, and so is whatever
+    feeds it: a variable it references is marked sensitive too (so its default and tfvars value
+    are redacted), and a `for_each` whose key or value reaches the input is redacted so no
+    instance label carries the secret. Taint is followed to a fixed point up the module tree.
+    Runs before the graph is recomputed so none of it persists in the clear."""
+    rows = conn.execute(
+        "SELECT id, kind, module_path, attrs_json FROM nodes WHERE kind IN ('variable', 'module')"
+    ).fetchall()
+    attrs_by_id: dict[str, dict[str, Any]] = {}
+    kinds: dict[str, str] = {}
+    mod_path: dict[str, str] = {}
+    for node_id, kind, module_path, raw in rows:
+        parsed: Any = json.loads(raw or "{}")
+        attrs_by_id[str(node_id)] = parsed if isinstance(parsed, dict) else {}
+        kinds[str(node_id)] = str(kind)
+        mod_path[str(node_id)] = str(module_path or "")
+    dirty: set[str] = set()
+    sensitive_ids = {i for i, k in kinds.items() if k == "variable" and attrs_by_id[i].get("sensitive") is True}
+    modules = [i for i, k in kinds.items() if k == "module"]
+    changed = True
+    while changed:
+        changed = False
+        for mid in modules:
+            attrs = attrs_by_id[mid]
+            parent = mod_path[mid]
+            for key in list(attrs):
+                if key in NON_INPUT_ATTRS or key in ("remote", "registry_source"):
+                    continue
+                if f"{mid}.var.{key}" not in sensitive_ids:
+                    continue
+                info = extract_refs_with_meta(attrs[key])
+                targets = [f"var.{r.split('.', 2)[1]}" for r in info.refs if r.startswith("var.") and r.count(".") >= 1]
+                if info.uses_each and "for_each" in attrs and not is_redacted(attrs["for_each"]):
+                    for r in extract_refs_with_meta(attrs["for_each"]).refs:
+                        if r.startswith("var."):
+                            targets.append(f"var.{r.split('.', 2)[1]}")
+                    attrs["for_each"] = redact_keeping_refs(attrs["for_each"])
+                    dirty.add(mid)
+                if not is_redacted(attrs[key]):
+                    attrs[key] = redact_keeping_refs(attrs[key])
+                    dirty.add(mid)
+                for target in targets:
+                    vid = f"{parent}.{target}" if parent else target
+                    if kinds.get(vid) == "variable" and vid not in sensitive_ids:
+                        sensitive_ids.add(vid)
+                        attrs_by_id[vid]["sensitive"] = True
+                        attrs_by_id[vid]["sensitive_inferred"] = True
+                        dirty.add(vid)
+                        changed = True
+    for vid in sensitive_ids:
+        attrs = attrs_by_id[vid]
+        if "default" in attrs and not is_redacted(attrs["default"]):
+            attrs["default"] = redact_keeping_refs(attrs["default"])
+            dirty.add(vid)
+    for node_id in dirty:
+        conn.execute("UPDATE nodes SET attrs_json = ? WHERE id = ?", (json.dumps(attrs_by_id[node_id]), node_id))
+    conn.commit()
+    return frozenset(
+        n.split(".", 1)[1] for n in sensitive_ids if n.startswith("var.")
+    )
+
+
+def _sensitive_fingerprint(conn: sqlite3.Connection) -> str:
+    rows = conn.execute(
+        "SELECT id, attrs_json FROM nodes WHERE kind = 'variable'"
+    ).fetchall()
+    ids = sorted(str(r[0]) for r in rows if json.loads(r[1] or "{}").get("sensitive") is True)
+    return json.dumps(ids)
+
+
+def _record_confinement(conn: sqlite3.Connection, ctx: confine.SyncContext) -> None:
+    codes = ", ".join(f"'{c}'" for c in confine.CONFINEMENT_CODES)
+    conn.execute(f"DELETE FROM diagnostics WHERE code IN ({codes}, '{TFVARS_PARSE_ERROR}')")
+    conn.executemany(
+        "INSERT INTO diagnostics(file, line, code, message) VALUES(?, ?, ?, ?)",
+        [(rel, 0, code, message) for rel, (code, message) in sorted({**ctx.rejections, **ctx.notes}.items())],
+    )
+    conn.commit()
+    store.set_meta(conn, "incomplete", json.dumps(sorted({code for code, _ in ctx.rejections.values()})))
 
 
 def sync_root(
@@ -790,12 +1029,22 @@ def sync_root(
     """Index a Terraform root into SQLite, incrementally."""
     root_path = Path(root).resolve()
     conn = store.connect(db_path)
+    ctx = confine.SyncContext(boundary=confine.sync_boundary(root_path))
+    ctx_token = confine.set_context(ctx)
     try:
         _reset_if_outdated(conn)
         registry = load_registry_modules(root_path)
         token = _SYNC_ROOT.set(root_path)
         try:
             seen, parsed, skipped = _discover_and_parse(conn, root_path, registry)
+            fingerprint = _sensitive_fingerprint(conn)
+            previous = store.get_meta(conn, "sensitive_vars")
+            if previous is not None and previous != fingerprint:
+                # a variable gained or lost `sensitive = true`: module-call inputs stored earlier
+                # may be redacted (or not) under the old declaration, so rebuild from source
+                ctx.rejections.clear()
+                ctx.budget = confine.SyncBudget()
+                seen, parsed, skipped = _discover_and_parse(conn, root_path, registry, force=True)
         finally:
             _SYNC_ROOT.reset(token)
         script_seen, script_parsed, script_skipped = cli_extractor.sync_scripts(
@@ -808,6 +1057,7 @@ def sync_root(
         stale = [rel for rel in stored if rel not in seen]
         if stale:
             store.delete_stale_files(conn, stale)
+        sensitive_names = _redact_sensitive_inputs(conn)
         _recompute_graph(conn, root_path)
         plan_ingest.reset_ingest(conn)
         if plan_path is not None:
@@ -817,11 +1067,14 @@ def sync_root(
         store.set_meta(conn, "schema_version", str(store.SCHEMA_VERSION))
         store.set_meta(conn, "root", str(root_path))
         store.set_meta(conn, "modules_json", _registry_fingerprint(registry))
+        store.set_meta(conn, "sensitive_vars", _sensitive_fingerprint(conn))
         store.set_meta(
             conn,
             "root_tfvars",
-            json.dumps(_root_tfvars(root_path), sort_keys=True),
+            json.dumps(_root_tfvars(root_path, sensitive_names), sort_keys=True),
         )
+        store.set_meta(conn, "tfvars_digests", json.dumps(tfvars_digests(root_path), sort_keys=True))
+        _record_confinement(conn, ctx)
         store.set_meta(
             conn, "synced_at", datetime.now(timezone.utc).isoformat(timespec="seconds")
         )
@@ -836,4 +1089,5 @@ def sync_root(
             "diagnostics": store.count_diagnostics(conn),
         }
     finally:
+        confine.reset_context(ctx_token)
         conn.close()

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 SCRIPT_SUFFIXES = frozenset({".sh", ".bash", ".mk", ".yml", ".yaml"})
 
 
@@ -142,6 +143,7 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA secure_delete = ON")  # freed pages are zeroed: a replaced value leaves no copy
     ensure_schema(conn)
     return conn
 
@@ -283,21 +285,50 @@ def replace_edges(conn: sqlite3.Connection, edges: Sequence[EdgeRecord]) -> None
     conn.commit()
 
 
+def incomplete_codes(conn: sqlite3.Connection) -> list[str]:
+    """Confinement/budget refusals that left files out of the snapshot (empty when complete)."""
+    raw = get_meta(conn, "incomplete")
+    try:
+        data = json.loads(raw) if raw else []
+    except ValueError:
+        return []
+    return [str(c) for c in data] if isinstance(data, list) else []
+
+
 def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
-    """Compare file hashes on disk against the snapshot; return changed paths."""
+    """Compare file hashes on disk against the snapshot; return changed paths.
+
+    Every read goes through the same confinement helper as sync, so a symlink or special file
+    hashes to the same refusal marker it was stored with."""
+    from infragraph_slicer import confine, tf_extractor  # lazy: tf_extractor imports store
+
     root_path = Path(root).resolve()
+    boundary = confine.sync_boundary(root_path)
+    budget_marker = f"{confine.REJECTED_PREFIX}{confine.SYNC_BUDGET_EXCEEDED}"
     stored = get_files(conn)
     changed: set[str] = set()
     seen: set[str] = set()
-    from infragraph_slicer import tf_extractor  # lazy: tf_extractor imports store
+
+    def digest(path: Path) -> str:
+        return confine.read_confined(path, boundary).digest()
 
     recorded = get_meta(conn, "modules_json")
     if recorded is not None and recorded != tf_extractor._registry_fingerprint(
-        tf_extractor.load_registry_modules(Path(root_path).resolve())
+        tf_extractor.load_registry_modules(root_path)
     ):
         changed.add(".terraform/modules/modules.json")
+    recorded_vars = get_meta(conn, "tfvars_digests")
+    if recorded_vars is not None:
+        try:
+            before = json.loads(recorded_vars)
+        except ValueError:
+            before = {}
+        now = tf_extractor.tfvars_digests(root_path)
+        for name in sorted(set(before) | set(now)):
+            if before.get(name) != now.get(name):
+                changed.add(name)
     tracked_dirs = {Path(rel).parent.as_posix() for rel in stored} | {"."}
-    for dirpath, dirnames, filenames in __import__("os").walk(root_path):
+    for dirpath, dirnames, filenames in os.walk(root_path):
         dirnames[:] = [
             d
             for d in dirnames
@@ -312,14 +343,17 @@ def is_stale(conn: sqlite3.Connection, root: str | Path) -> list[str]:
             seen.add(rel)
             if rel not in stored and name.endswith(".tf") and Path(rel).parent.as_posix() not in tracked_dirs:
                 continue  # e.g. examples/: sync never parses unreferenced module dirs
-            digest = sha256_file(full)
-            if stored.get(rel) != digest:
+            if stored.get(rel) == budget_marker:
+                continue  # sync-wide budget was spent before this file; it was never indexed
+            if stored.get(rel) != digest(full):
                 changed.add(rel)
-    for rel, digest in stored.items():
+    for rel, stored_digest in stored.items():
         if rel in seen:
             continue
         outside = root_path / rel  # module files above root or under .terraform are not walked; hash them directly
-        if not (outside.is_file() and sha256_file(outside) == digest):
+        if stored_digest == budget_marker:
+            continue
+        if not (os.path.lexists(outside) and digest(outside) == stored_digest):
             changed.add(rel)
     return sorted(changed)
 

@@ -11,13 +11,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from infragraph_slicer import store
+from infragraph_slicer import confine, store
 from infragraph_slicer.store import (
     DiagnosticRecord,
     EdgeRecord,
     FileRecord,
     NodeRecord,
-    sha256_file,
 )
 
 REDACTED = "<redacted>"
@@ -548,10 +547,16 @@ def _scan_line(
 def parse_script_file(
     path: Path, rel_path: str
 ) -> tuple[list[NodeRecord], list[DiagnosticRecord]]:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return [], [DiagnosticRecord(rel_path, 0, "CLI_PARSE_ERROR", str(exc))]
+    read = confine.read_sync(path)
+    if read.data is None:
+        return [], [DiagnosticRecord(rel_path, 0, read.code, read.message)]
+    return parse_script_bytes(read.data, path, rel_path)
+
+
+def parse_script_bytes(
+    raw: bytes, path: Path, rel_path: str
+) -> tuple[list[NodeRecord], list[DiagnosticRecord]]:
+    text = raw.decode("utf-8", errors="replace")
     mode = _mode_for(path.name)
     diagnostics: list[DiagnosticRecord] = []
     nodes: list[NodeRecord] = []
@@ -588,12 +593,20 @@ def sync_scripts(
     for path in find_script_files(root_path):
         rel = path.relative_to(root_path).as_posix()
         seen.add(rel)
-        sha = sha256_file(path)
+        read = confine.read_sync(path)
+        sha = read.digest()
+        if read.data is None:
+            ctx = confine.current()
+            if ctx is not None:
+                ctx.rejections[rel] = (read.code, read.message)
         if stored_sha.get(rel) == sha:
             skipped += 1
             continue
-        nodes, diags = parse_script_file(path, rel)
-        store.replace_file(conn, FileRecord(rel, sha, True, None), nodes, [], diags)
+        if read.data is None:
+            store.replace_file(conn, FileRecord(rel, sha, False, read.message), [], [], [])
+        else:
+            nodes, diags = parse_script_bytes(read.data, path, rel)
+            store.replace_file(conn, FileRecord(rel, sha, True, None), nodes, [], diags)
         parsed += 1
     return seen, parsed, skipped
 
