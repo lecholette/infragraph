@@ -209,6 +209,7 @@ def test_budget_too_small_for_target_exits_2(tmp_path, capsys):
                 "aws_db_instance.main",
                 "--max-tokens",
                 str(max(0, target_cost - 1)),
+                "--strict-budget",
             ]
         )
         == 2
@@ -219,7 +220,7 @@ def test_budget_too_small_for_target_exits_2(tmp_path, capsys):
     conn = store.connect(db)
     try:
         try:
-            build_slice(conn, FIXTURES / "open_sg_rds", ["aws_db_instance.main"], max_tokens=1)
+            build_slice(conn, FIXTURES / "open_sg_rds", ["aws_db_instance.main"], max_tokens=1, strict_budget=True)
             raise AssertionError("expected BudgetOverflow")
         except BudgetOverflow as exc:
             assert exc.needed > 1
@@ -257,3 +258,51 @@ def test_slice_and_route_refuse_stale_snapshot(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "StaleSnapshotError" in err
     assert "hint: rerun infragraph-slicer sync" in err
+
+
+def _overflow_db(tmp_path):
+    root = tmp_path / "big"
+    root.mkdir()
+    body = "\n".join(f'    key_{i} = "value number {i} padding padding padding"' for i in range(120))
+    (root / "main.tf").write_text(
+        'resource "aws_s3_bucket" "big" {\n  bucket = "b"\n  tags = {\n' + body + "\n  }\n}\n"
+    )
+    db = tmp_path / "big.db"
+    assert main(["sync", str(root), "--db", str(db)]) == 0
+    return db, target_cost_of(db, "aws_s3_bucket.big")
+
+
+def test_slice_over_budget_degrades_to_stubs_with_truncated_note(tmp_path, capsys):
+    db, cost = _overflow_db(tmp_path)
+    capsys.readouterr()
+    for fmt, marker in (("xml", "<truncated"), ("markdown", "truncated"), ("json", '"truncated"')):
+        rc = main(["slice", "--db", str(db), "aws_s3_bucket.big", "--max-tokens", "1500",
+                   "--format", fmt])
+        captured = capsys.readouterr()
+        assert rc == 0, fmt
+        assert marker in captured.out, fmt
+        assert "aws_s3_bucket.big" in captured.out
+        assert "rerun:" in captured.err
+        assert "--max-tokens" in captured.err
+    assert cost > 1500
+
+
+def test_slice_strict_budget_keeps_overflow_error(tmp_path, capsys):
+    db, _cost = _overflow_db(tmp_path)
+    capsys.readouterr()
+    rc = main(["slice", "--db", str(db), "aws_s3_bucket.big", "--max-tokens", "1500",
+               "--strict-budget"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "rerun:" in captured.err
+
+
+def test_slice_stubs_that_do_not_fit_exit_2(tmp_path, capsys):
+    db, _cost = _overflow_db(tmp_path)
+    capsys.readouterr()
+    rc = main(["slice", "--db", str(db), "aws_s3_bucket.big", "--max-tokens", "1"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "aws_s3_bucket.big" in captured.out  # stubs still printed, never dropped silently
+    assert "truncated" in captured.out

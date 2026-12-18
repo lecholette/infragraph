@@ -351,3 +351,29 @@ def test_module_key_non_ascii_matches_resource_key(tmp_path: Path) -> None:
     )
     assert _ids(db, type="aws_instance") == ['module.u["é"].aws_instance.i']
     assert len(_run(db, module='module.u["é"]')) == 1
+
+
+def test_show_never_leaks_the_account_arn_repr(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "main.tf").write_text(
+        'data "aws_caller_identity" "current" {}\n'
+        'resource "aws_iam_role" "r" {\n  name = "x"\n'
+        '  path = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"\n'
+        '  description = data.aws_caller_identity.current.account_id\n'
+        '  tags = { owner = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root" }\n}\n'
+    )
+    db = tmp_path / "a.db"
+    sync_root(src, db)
+    conn = store.connect(db)
+    try:
+        payload = show(conn, "aws_iam_role.r")
+    finally:
+        conn.close()
+    from infragraph_slicer.query import render_show
+
+    for fmt in ("markdown", "json"):
+        text = render_show(payload, fmt)
+        assert "AccountArn(" not in text and "AccountIdHole(" not in text, text
+    md = render_show(payload, "markdown")
+    assert "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root" in md

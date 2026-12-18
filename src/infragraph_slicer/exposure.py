@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -14,6 +15,7 @@ from typing import Any, Mapping
 from infragraph_slicer import confine, iam, netcheck, plan_ingest, progress, store, values, verdict
 from infragraph_slicer.netcheck import IngressRule
 from infragraph_slicer.refs import extract_refs
+from infragraph_slicer.scope import infer_scope
 from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 from infragraph_slicer.slicer import _Node
 from infragraph_slicer.store import DiagnosticRecord, NodeRecord
@@ -170,6 +172,18 @@ class Finding:
     mitigation: Hop | None = None
     access: dict[str, Any] | None = None  # ACC002: rank key, target identity and account, label, capabilities
     possible_reason: str = ""  # why confidence is "possible", set where it is decided; "" falls back to "value unresolved"
+    scope: str = "unknown"  # prod | nonprod | unknown, see scope.py; a tag only, never a reason to drop the finding
+    scope_evidence: str = ""
+    module_src: str = ""  # module source@ref of the statement's module; presentation key only, not in to_dict
+
+    def finding_id(self) -> str:
+        """Short stable id: rule, anchor, title and the evidence path (node, file, line, why). Confidence is not in it."""
+        material = json.dumps(
+            [self.rule_id, self.anchor, self.title, [[h.node, h.file, h.line, h.why] for h in self.path]],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(material.encode("utf-8", "replace")).hexdigest()[:12]
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -181,7 +195,11 @@ class Finding:
             "remediation": self.remediation,
             "contributing_rules": list(self.contributing_rules),
             "confidence": self.confidence,
+            "possible_reason": (self.possible_reason or "value unresolved") if self.confidence == "possible" else "",
+            "id": self.finding_id(),
             "status": self.status,
+            "scope": self.scope,
+            "scope_evidence": self.scope_evidence,
         }
         if self.mitigation is not None:
             payload["mitigation"] = self.mitigation.to_dict()
@@ -407,6 +425,18 @@ def _load_root_tfvars(conn: sqlite3.Connection) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+# arn:<partition>:iam::${<one expression>}:(root|role/<name>|user/<name>): only the account id is interpolated.
+_ACCOUNT_SHAPE_RE = re.compile(
+    r"arn:(?:aws|aws-cn|aws-us-gov|aws-iso|aws-iso-b|aws-iso-e|aws-iso-f|\$\{[^${}]+\}):iam::\$\{[^${}]+\}"
+    r":(?:root|(?:role|user)/[A-Za-z0-9_+=,.@/*?-]+)"
+)
+def _is_partial_template(node: Any) -> bool:
+    """Literal text around at least one interpolation, e.g. arn:aws:iam::${var.a}:role/x-*; a bare ${...} is not."""
+    if not isinstance(node, str) or "${" not in node:
+        return False
+    return re.fullmatch(r"\s*\$\{[^${}]*\}\s*", node) is None
 
 
 _ARN_REF_RE = re.compile(r"(?:\$\{\s*([A-Za-z0-9_.\-]+)\.arn\s*\}|([A-Za-z0-9_.\-]+)\.arn)")
@@ -802,10 +832,10 @@ class _Graph:
             for name, (label, raws) in fields.items()
         }
         ref_nodes, ref_only = self._arn_reference_operands(source, unresolved_raws["resources"], env)
-        principals, arns, p_unk, p_pos, p_why = self._resolve_principals(
+        principals, arns, p_unk, p_pos, p_why, p_acct, p_opaque = self._resolve_principals(
             source, statement.principals, statement.line, env
         )
-        not_principals, not_arns, np_unk, np_pos, np_why = self._resolve_principals(
+        not_principals, not_arns, np_unk, np_pos, np_why, _, _ = self._resolve_principals(
             source, statement.not_principals, statement.line, env
         )
         effect, e_unk, e_pos, e_why = self._resolve_effect(source, statement, env)
@@ -824,6 +854,8 @@ class _Graph:
             "effect": effect,
             "conditions": conds,
             "principals_unknown": p_unk,
+            "principals_account_unresolved": p_acct,
+            "principals_opaque": p_opaque,
             "effect_unknown": e_unk,
             "conditions_unknown": c_unk,
             "unresolved_reason": next((r for r in reasons if r), ""),
@@ -913,15 +945,23 @@ class _Graph:
     def _resolve_principals(
         self, source: NodeRecord, pairs: list[tuple[str, str]], line: int,
         env: dict[str, Any] | None = None,
-    ) -> tuple[list[tuple[str, str]], list[Any], bool, bool, str]:
+    ) -> tuple[list[tuple[str, str]], list[Any], bool, bool, str, list[str], bool]:
         principals: list[tuple[str, str]] = []
         account_arns: list[Any] = []
         unknown = possible = False
         reason = ""
+        account_unresolved: list[str] = []
+        opaque = False
         for ptype, pid in pairs:
             out, arns, unk, pos, why = self._principal_pair(
                 source, ptype, pid, env
             )
+            if unk:
+                text = self._account_unresolved_text(source, ptype, pid, env)
+                if text is None:
+                    opaque = True
+                else:
+                    account_unresolved.append(text)
             principals.extend(out)
             account_arns.extend(arns)
             unknown = unknown or unk
@@ -933,7 +973,21 @@ class _Graph:
                 f"policy principal value unresolved ({reason}); possible exposure",
                 line,
             )
-        return principals, account_arns, unknown, possible, reason
+        return principals, account_arns, unknown, possible, reason, account_unresolved, opaque
+
+    def _account_unresolved_text(
+        self, source: NodeRecord, ptype: str, pid: str,
+        env: dict[str, Any] | None = None,
+    ) -> str | None:
+        """The text of an AWS principal whose only unknown part is the account id, else None."""
+        if not isinstance(pid, str) or _ACCOUNT_SHAPE_RE.fullmatch(pid.strip()) is None:
+            return None
+        type_result = self.resolve_value(source, ptype, env)
+        if type_result.unresolved or list(type_result.values) != ["AWS"]:
+            return None
+        if not self.resolve_value(source, pid, env).unresolved:
+            return None
+        return pid.strip()
 
     def _principal_pair(
         self, source: NodeRecord, ptype: str, pid: str,
@@ -1050,6 +1104,8 @@ class _Graph:
             )
             if ref is not None:
                 return ref, True, False, result.reason
+            if _is_partial_template(node):
+                return node.strip(), True, False, result.reason
             return None, True, False, result.reason
         if len(result.values) == 1:
             return result.values[0], False, False, ""
@@ -1297,11 +1353,12 @@ def _finding(
     contributing_rules: list[str] | None = None,
     possible: bool = False,
     reason: str = "",
+    title: str = "",
 ) -> Finding:
     return Finding(
         rule_id=meta.id,
         severity=severity if severity is not None else meta.severity,
-        title=meta.title,
+        title=title or meta.title,
         anchor=anchor,
         path=path,
         remediation=meta.remediation,
@@ -1785,6 +1842,20 @@ def _principal_allows_public(principals: list[tuple[str, str]]) -> bool:
     )
 
 
+def _account_principal_only(statement: iam.Statement) -> bool:
+    """Every unresolved principal is an account-scoped ARN whose account id did not resolve (never `*`)."""
+    return bool(
+        statement.principals_unknown and statement.principals_account_unresolved
+        and not statement.principals_opaque
+        and not _principal_allows_public(statement.principals)
+        and all(ptype == "AWS" for ptype, _ in statement.principals)  # a resolved Service or Federated entry is a mix
+    )
+
+
+def _account_principal_text(statement: iam.Statement) -> str:
+    return "account principal, account unresolved (" + ", ".join(statement.principals_account_unresolved) + ")"
+
+
 def _principal_public_state(
     statement: iam.Statement,
 ) -> tuple[bool, bool]:
@@ -1896,6 +1967,8 @@ def _emit_exp002(
     targets = _rule_targets(graph, statement)
     if _principal_allows_public(statement.principals):
         why = "Allow with public Principal"
+    elif _account_principal_only(statement):
+        why = "Allow to " + _account_principal_text(statement)
     else:
         why = "Allow to Service principal without concrete aws:SourceArn/aws:SourceAccount scoping"
     why += _condition_evidence(statement)
@@ -1917,7 +1990,10 @@ def _emit_exp002(
         or statement.effect_unknown
         or possible_public
     )
-    out.append(_finding(meta, anchor, path, possible=possible))
+    title = ""
+    if _account_principal_only(statement) and not _principal_allows_public(statement.principals):
+        title = "Resource policy grants access to an account principal whose account id is unresolved"
+    out.append(_finding(meta, anchor, path, possible=possible, title=title))
 
 
 def _has_concrete_trust_condition(statement: iam.Statement) -> bool:
@@ -2482,22 +2558,43 @@ def _pab_protection(graph: _Graph, config: NodeRecord) -> tuple[bool, bool]:
     return (False, True) if uncertain else (True, False)
 def _sse_protection(graph: _Graph, config: NodeRecord) -> tuple[bool, bool]: return True, False
 
-def _bucket_rule(graph: _Graph, meta: RuleMeta, out: list[Finding], config_type: str, protection: Callable[[_Graph, NodeRecord], tuple[bool, bool]], why: str) -> None:
+def _inline_sse(graph: _Graph, variant: NodeRecord) -> tuple[bool, bool]:
+    blocks = _as_dicts(variant.attrs.get("server_side_encryption_configuration"))
+    if not blocks: return False, False
+    protected = uncertain = False
+    for block in blocks:
+        for rule in _as_dicts(block.get("rule")):
+            for default in _as_dicts(rule.get("apply_server_side_encryption_by_default")):
+                raw = default.get("sse_algorithm")
+                if raw is None: continue
+                result = graph.resolve_value(variant, raw)
+                if result.unresolved or len(result.values) != 1: uncertain = True
+                elif str(result.values[0]).strip(): protected = True
+    if protected and not uncertain: return True, False
+    graph.note_unknown(variant, "inline server_side_encryption_configuration unresolved")
+    return False, True
+
+def _bucket_rule(graph: _Graph, meta: RuleMeta, out: list[Finding], config_type: str, protection: Callable[[_Graph, NodeRecord], tuple[bool, bool]], why: str, inline: Callable[[_Graph, NodeRecord], tuple[bool, bool]] | None = None) -> None:
     pairs = [(b, [l for l, _ in graph.instance_nodes(b)]) for b in graph.resources("aws_s3_bucket")]
     buckets = {b.id: (b, labels) for b, labels in pairs if labels}
     confirmed: set[tuple[str, str]] = set(); possible: set[tuple[str, str]] = set()
+    reasons: dict[tuple[str, str], str] = {}
     for config in graph.resources(config_type):
         protects, protect_possible = protection(graph, config)
         if not protects and not protect_possible: continue
         definite, maybe = _bucket_config_bindings(graph, config, buckets)
-        if protects: confirmed |= definite; possible |= maybe
-        else: possible |= definite | maybe
+        if protects: confirmed |= definite; possible |= maybe; reasons.update({k: f"{config_type} may apply to this bucket (bucket reference unresolved)" for k in maybe})
+        else: possible |= definite | maybe; reasons.update({k: f"{config_type} has a value that did not resolve" for k in definite | maybe})
     for bid, (bucket, labels) in buckets.items():
-        for label in labels:
+        for label, variant in graph.instance_nodes(bucket):
             key = (bid, label)
+            if inline is not None and label in labels:
+                safe, unsure = inline(graph, variant)
+                if safe: confirmed.add(key)
+                elif unsure: possible.add(key); reasons[key] = "inline server_side_encryption_configuration unresolved"
             if key not in confirmed:
                 address = _instance_address(bucket.id, label)
-                out.append(_finding(meta, address, [Hop(address, bucket.file, bucket.start_line, why)], possible=key in possible))
+                out.append(_finding(meta, address, [Hop(address, bucket.file, bucket.start_line, why)], possible=key in possible, reason=reasons.get(key, "")))
 
 
 def _rule_hrd001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -2830,8 +2927,49 @@ def _rule_hrd006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         out,
         "aws_s3_bucket_server_side_encryption_configuration",
         _sse_protection,
-        "S3 bucket has no server-side encryption configuration",
+        "S3 bucket has no explicit SSE config (AWS default SSE-S3 applies to new objects since 2023-01)",
+        _inline_sse,
     )
+
+
+def _wafv2_header_names(graph: _Graph, node: NodeRecord) -> tuple[set[str], bool]:
+    names: set[str] = set(); uncertain = False
+    for field in _as_dicts(node.attrs.get("redacted_fields")):
+        for header in _as_dicts(field.get("single_header")):
+            raw = header.get("name")
+            if raw is None: continue
+            result = graph.resolve_value(node, raw)
+            if result.unresolved or len(result.values) != 1: uncertain = True
+            else: names.add(str(result.values[0]).strip().lower())
+    return names, uncertain
+
+
+def _waf_destination_text(graph: _Graph, variant: NodeRecord, dests: Any) -> str:
+    if dests is None:
+        return "an unknown destination (destination unresolved)"
+    result = graph.resolve_value(variant, dests)
+    flat: list[str] = []
+    def add(v: Any) -> None:
+        if isinstance(v, (list, tuple)):
+            for item in v: add(item)
+        elif isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip(): flat.append(str(v))
+    for v in result.values: add(v)
+    if result.unresolved or not flat:
+        return ", ".join(flat + ["an unresolved destination (destination unresolved)"])
+    return ", ".join(flat)
+
+
+def _rule_hrd009(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in graph.resources("aws_wafv2_web_acl_logging_configuration"):
+        for _label, variant in graph.instance_nodes(node):
+            names, uncertain = _wafv2_header_names(graph, variant)
+            missing = [h for h in ("authorization", "cookie") if h not in names]
+            if not missing: continue
+            dests = variant.attrs.get("log_destination_configs")
+            dest = _waf_destination_text(graph, variant, dests)
+            why = f"WAF logging to {dest} does not redact header(s): missing {', '.join(missing)}"
+            if uncertain: why += WORST_CASE_NOTE; graph.note_unknown(variant, "redacted_fields unresolved")
+            out.append(_finding(meta, node.id, [_hop(variant, why)], possible=uncertain, reason="redacted_fields unresolved" if uncertain else ""))
 
 
 def _root_node(graph: _Graph) -> NodeRecord | None:
@@ -2899,12 +3037,20 @@ def _rule_hrd008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                             statement.line,
                             _statement_why(
                                 statement,
-                                "KMS key policy grants kms action to principal *"
+                                "KMS key policy grants kms action to "
+                                + (
+                                    _account_principal_text(statement)
+                                    if _account_principal_only(statement) else "principal *"
+                                )
                                 + _condition_evidence(statement),
                             ),
                         )
                     ],
                     possible=possible,
+                    title=(
+                        "KMS key policy grants a kms action to an account principal whose account id is unresolved"
+                        if _account_principal_only(statement) else ""
+                    ),
                 )
             )
 
@@ -3143,6 +3289,7 @@ _RULES = {
     "HRD006": _rule_hrd006,
     "HRD007": _rule_hrd007,
     "HRD008": _rule_hrd008,
+    "HRD009": _rule_hrd009,
     "CLI001": _rule_cli001,
     "CLI002": _rule_cli002,
     "CLI003": _rule_cli003,
@@ -3164,6 +3311,43 @@ def _annotate_sources(graph: _Graph, findings: list[Finding]) -> list[Finding]:
             annotated.append(hop)
         finding.path = annotated
     return findings
+
+
+def _scope_site(graph: _Graph, finding: Finding) -> tuple[str, int]:
+    """File and line that place a finding in an environment. A resource inside a module is deployed where the
+    outermost module call sits (the stack or root that instantiates it), not where the shared module's files live."""
+    if not finding.path:
+        return "", 0
+    hop = finding.path[0]
+    node = graph.by_id.get(hop.node)
+    seen: set[str] = set()
+    while node is not None and node.module_path and node.module_path not in seen:
+        seen.add(node.module_path)
+        call = graph.by_id.get(node.module_path)
+        if call is None:
+            break
+        node = call
+    if node is not None and node.kind == "module" and not node.module_path and node.file:
+        return node.file, node.start_line
+    return hop.file, hop.line
+
+
+def _module_src(graph: _Graph, finding: Finding) -> str:
+    """source@ref of the module holding the finding's last hop (its statement), for grouping in compact views."""
+    if not finding.path:
+        return ""
+    node = graph.by_id.get(finding.path[-1].node)
+    call = graph.by_id.get(node.module_path) if node is not None and node.module_path else node
+    if call is None or call.kind != "module":
+        return ""
+    meta = call.attrs.get("__stack__")
+    if isinstance(meta, dict):
+        src = str(meta.get("source_normalized") or meta.get("source") or "")
+        ref = meta.get("ref")
+    else:
+        src = str(call.attrs.get("source") or "")
+        ref = call.attrs.get("version")
+    return safe_inline(f"{src}@{ref}" if src and ref else src, 200)
 
 
 def _note_unknown_stacks(graph: _Graph) -> None:
@@ -3191,6 +3375,7 @@ def _mark_uncertain_repeats(graph: _Graph, findings: list[Finding]) -> set[int]:
     for finding in findings:
         if finding.anchor in uncertain or any(h.node in uncertain for h in finding.path):
             finding.confidence = "possible"
+            finding.possible_reason = finding.possible_reason or "repeat expansion unresolved or truncated"
         if finding.anchor in truncated or any(h.node in truncated for h in finding.path):
             unproven.add(id(finding))
     return unproven
@@ -3252,17 +3437,21 @@ def evaluate(
     if store.incomplete_codes(conn):  # files were left out: no finding is certain, no proof is complete
         for finding in findings:
             finding.confidence = "possible"
+            finding.possible_reason = finding.possible_reason or "some files were left out of the scan"
             unproven.add(id(finding))
     _apply_verdicts(graph, findings, unproven)
     omitted: dict[str, int] = {}
-    if prod_accounts:
-        from infragraph_slicer import access
-
-        before = len(findings)
-        findings = access.narrow_acc002(findings, {str(a).strip() for a in prod_accounts if str(a).strip()})
-        omitted["acc002_outside_prod"] = before - len(findings)
     findings = _filter_min_severity(findings, min_severity)
     findings = _annotate_sources(graph, findings)
+    for finding in findings:
+        finding.module_src = _module_src(graph, finding)
+    named = {str(a).strip() for a in prod_accounts or () if str(a).strip()}
+    for finding in findings:
+        site = _scope_site(graph, finding)
+        target = (finding.access or {}).get("target_account")
+        finding.scope, finding.scope_evidence = infer_scope(
+            site[0], site[1], target if isinstance(target, str) else None, named,
+            account_required=finding.access is not None and "target_account" in finding.access)
     findings.sort(
         key=lambda f: (
             f.anchor,
@@ -3422,14 +3611,6 @@ def render_markdown(result: ExposureResult) -> str:
                 "",
             ]
         )
-    if result.omitted.get("acc002_outside_prod"):
-        lines.extend(
-            [
-                f"{result.omitted['acc002_outside_prod']} ACC002 finding(s) whose target is outside the --prod "
-                "accounts are not shown",
-                "",
-            ]
-        )
     groups: dict[tuple[Any, ...], list[Finding]] = {}
     for finding in active:
         groups.setdefault(_finding_group_key(finding), []).append(finding)
@@ -3559,9 +3740,17 @@ def render_sarif(result: ExposureResult) -> str:
     return safe_json_dumps(payload, indent=2, sort_keys=True) + "\n"
 
 
-def render_exposure(result: ExposureResult, fmt: str = "markdown") -> str:
+def render_exposure(
+    result: ExposureResult, fmt: str = "markdown", expand: str | None = None, scope: str | None = None,
+) -> str:
     if fmt == "markdown":
-        return render_markdown(result)
+        from infragraph_slicer.exposure_view import render_compact
+
+        return render_compact(result, expand, scope)
+    if fmt == "jsonl":
+        from infragraph_slicer.exposure_view import render_jsonl
+
+        return render_jsonl(result)
     if fmt == "json":
         return render_json(result)
     if fmt == "sarif":

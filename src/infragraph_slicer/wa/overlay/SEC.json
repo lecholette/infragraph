@@ -1318,6 +1318,44 @@
           ],
           "traps": [],
           "severity": "low"
+        },
+        {
+          "id": "SEC04-BP01-C5",
+          "intent": "WAFv2 request logs redact the Authorization and Cookie headers.",
+          "resource_types": [
+            "aws_wafv2_web_acl_logging_configuration"
+          ],
+          "companion_resources": [],
+          "conditions": [
+            {
+              "resource_type": "aws_wafv2_web_acl_logging_configuration",
+              "attribute_path": "redacted_fields",
+              "operator": "exists",
+              "value": null
+            }
+          ],
+          "pass_rule": "redacted_fields names single_header authorization and cookie.",
+          "fail_rule": "Either header is not redacted.",
+          "unknown_when": "redacted_fields built by a dynamic block or unresolved name.",
+          "default_behavior": "no header is redacted unless listed",
+          "scope": "resource",
+          "infragraph": {
+            "rule_ids": [
+              "HRD009"
+            ],
+            "query": {
+              "command": "exposure",
+              "args": [
+                "--min-severity",
+                "medium"
+              ],
+              "display": "exposure --min-severity medium"
+            }
+          },
+          "aws_config_rules": [],
+          "prowler_checks": [],
+          "traps": [],
+          "severity": "medium"
         }
       ],
       "evidence_hints": [],

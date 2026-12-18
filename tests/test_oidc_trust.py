@@ -438,3 +438,67 @@ def test_resolved_deny_is_not_a_federated_trust(tmp_path):
     db = _sync(tmp_path, _role("ci", _effect_trust('"Deny"'), S3_READ) + CI_ASSUMES + ADMIN)
     assert not _trusts(db)
     assert "EXP008" not in _rules(db, "aws_iam_role.ci") and not _acc002(db, "aws_iam_role.ci")
+
+
+# ---- IRSA trust whose provider arrives through a var / module output (plan v8 item 6) ----
+
+_OIDC_PROV = ('resource "aws_iam_openid_connect_provider" "{n}" {{\n  url = "https://oidc.eks.us-east-1.amazonaws.com/id/{i}"\n'
+              '  client_id_list = ["sts.amazonaws.com"]\n  thumbprint_list = ["0000000000000000000000000000000000000000"]\n}}\n')
+
+
+def _irsa_via_module(tmp_path: Path, passed: str, providers: str) -> Path:
+    root = tmp_path / "tf"
+    (root / "mods" / "iam").mkdir(parents=True)
+    (root / "main.tf").write_text(HEAD + providers + f'module "iam" {{\n  source = "./mods/iam"\n  oidc_provider_arn = {passed}\n}}\n')
+    trust = ('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Federated=var.oidc_provider_arn},'
+             ' Action="sts:AssumeRoleWithWebIdentity", Condition={StringEquals={"oidc.eks.us-east-1.amazonaws.com/id/AAA:sub"="system:serviceaccount:app:app"}}}]})')
+    (root / "mods" / "iam" / "main.tf").write_text('variable "oidc_provider_arn" {}\n' + _role("irsa", trust))
+    db = tmp_path / "g.db"
+    sync_root(root, db)
+    return db
+
+
+def test_irsa_provider_through_a_module_variable_reads_scoped_not_unresolved(tmp_path):
+    db = _irsa_via_module(tmp_path, "aws_iam_openid_connect_provider.a.arn", _OIDC_PROV.format(n="a", i="AAA"))
+    [t] = _trusts(db)
+    assert (t.kind, t.provider, t.sub_state, t.possible) == ("eks_irsa", "oidc.eks.us-east-1.amazonaws.com/id/AAA", "scoped", False)
+    assert not [f for f in _findings(db) if f.rule_id == "EXP008"]
+
+
+def test_irsa_provider_with_two_candidate_targets_stays_unresolved(tmp_path):
+    provs = _OIDC_PROV.format(n="a", i="AAA") + _OIDC_PROV.format(n="b", i="BBB")
+    db = _irsa_via_module(tmp_path, "var.flag ? aws_iam_openid_connect_provider.a.arn : aws_iam_openid_connect_provider.b.arn", provs)
+    [t] = _trusts(db)
+    assert t.sub_state == "unresolved" and t.possible
+
+
+def test_irsa_provider_with_no_resolvable_target_stays_unresolved(tmp_path):
+    db = _irsa_via_module(tmp_path, "var.somewhere_else", _OIDC_PROV.format(n="a", i="AAA"))
+    [t] = _trusts(db)
+    assert t.sub_state == "unresolved" and t.possible
+
+
+def test_irsa_provider_ref_to_a_non_provider_resource_stays_unresolved(tmp_path):
+    other = 'resource "aws_iam_role" "other" {\n  name = "other"\n  assume_role_policy = "{}"\n}\n'
+    db = _irsa_via_module(tmp_path, "aws_iam_role.other.arn", other)
+    [t] = _trusts(db)
+    assert t.sub_state == "unresolved" and t.possible
+
+
+# ---- review: a conditional provider ref is not one certain provider ----
+
+def test_irsa_provider_ternary_with_one_provider_branch_stays_unresolved(tmp_path):
+    db = _irsa_via_module(tmp_path, "var.flag ? aws_iam_openid_connect_provider.a.arn : var.existing_arn", _OIDC_PROV.format(n="a", i="AAA"))
+    [t] = _trusts(db)
+    assert t.sub_state == "unresolved" and t.possible
+    assert "EXP008" in {f.rule_id for f in _findings(db)}
+
+
+def test_irsa_provider_ternary_written_in_the_principal_stays_unresolved(tmp_path):
+    prin = "var.flag ? aws_iam_openid_connect_provider.a.arn : var.existing_arn"
+    tf = 'variable "flag" {}\nvariable "existing_arn" {}\n' + _OIDC_PROV.format(n="a", i="AAA") + _role(
+        "irsa", _fed_trust(op="StringEquals", principal=prin, cond='"oidc.eks.us-east-1.amazonaws.com/id/AAA:sub"="system:serviceaccount:app:app"'), S3_READ)
+    db = _sync(tmp_path, tf)
+    [t] = _trusts(db)
+    assert t.sub_state == "unresolved" and t.possible
+    assert "EXP008" in _rules(db, "aws_iam_role.irsa")

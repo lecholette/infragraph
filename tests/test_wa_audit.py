@@ -455,7 +455,7 @@ def _all_checks() -> list[dict[str, Any]]:
 
 def test_every_shipped_query_is_structured_and_runnable():
     checks = _all_checks()
-    assert len(checks) == 177
+    assert len(checks) == 178
     nulls = 0
     for c in checks:
         infra = c["infragraph"]

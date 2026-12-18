@@ -1,0 +1,10 @@
+{
+ "findings": [
+  {
+   "rule": "HRD006",
+   "anchor": "module.bkt.aws_s3_bucket.this",
+   "confidence": "confirmed",
+   "present": false
+  }
+ ]
+}

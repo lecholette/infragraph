@@ -17,7 +17,8 @@ from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from . import arnmatch, iam, reachindex
+from . import arnmatch, iam, reachindex, values
+from .refs import extract_refs
 from .arnmatch import Level
 from .safe_text import safe_inline
 from .verdict import _unresolved
@@ -266,6 +267,7 @@ MAX_PATH_HOPS = 24  # rendering only: the hops of one path shown before the midd
 IDENTITY_TYPES = {"aws_iam_role": "role", "aws_iam_user": "user", "aws_iam_group": "group"}
 _ACCOUNT_RE = re.compile(r"^\d{12}$")
 _REGION_RE = re.compile(r"^[a-z]+(-[a-z]+)+-\d+$")
+_SINGLE_REF_RE = re.compile(r"^\$\{\s*([\w.\-\[\]*\"']+)\s*\}$")  # the whole string is one bare ref: `${var.x}`, `${module.m.out}`; no `?:`, call or operator
 _PURE_REF_RE = re.compile(r"^\$\{\s*([^}]+?)\.(?:arn|unique_id)\s*\}$")
 _INLINE_TYPES = ("aws_iam_role_policy", "aws_iam_user_policy", "aws_iam_group_policy")
 
@@ -900,17 +902,44 @@ def _sub_is_wildcard(value: str) -> bool:
     return v.startswith("repo:") and any(c in v.split("/", 1)[0] for c in "*?")
 
 
+def _strict_ref_target(graph: "_Graph", node: "NodeRecord", expr: Any) -> "NodeRecord | None":
+    """The one node a bare ref names, followed through var / local / output hops. Each hop's expression must itself be
+    a bare ref: a conditional, a call or a second ref makes the target uncertain, so it reads as None."""
+    seen: set[str] = set()
+    while True:
+        m = _SINGLE_REF_RE.match(expr.strip()) if isinstance(expr, str) else None
+        if m is None:
+            return None
+        found = extract_refs(expr)
+        if len(found) != 1:
+            return None
+        target = graph.by_id.get(values.qualified_ref(found[0], node.module_path))
+        if target is None or target.id in seen:
+            return None
+        seen.add(target.id)
+        if target.kind in ("local", "output"):
+            node, expr = target, target.attrs.get("value")
+        elif target.kind == "variable":
+            module = graph.by_id.get(target.module_path) if target.module_path else None
+            if module is None or target.name not in module.attrs:
+                return None
+            node, expr = module, module.attrs[target.name]
+        else:
+            return target
+
+
 def _federated_provider(graph: "_Graph", role: "NodeRecord", principal: str) -> str | None:
     """The OIDC host / SAML provider a Federated principal names, or None when it cannot be read."""
-    ref = _PURE_REF_RE.match(principal.strip())
-    if ref:
-        for t in graph.resolved_refs(role, principal.strip()):
-            if t.type == "aws_iam_openid_connect_provider":
-                url = _literal(graph, t, "url")
-                return re.sub(r"^https?://", "", url).rstrip("/") if url else None
-            if t.type == "aws_iam_saml_provider":
-                return f"saml-provider/{_literal(graph, t, 'name') or t.name}"
-        return None
+    if _SINGLE_REF_RE.match(principal.strip()):
+        # One ref (a resource attribute, a var, a module output, a Terragrunt dependency): follow it through the
+        # graph, and accept it only when exactly one provider node is reachable. Two candidates or none stay unread.
+        t = _strict_ref_target(graph, role, principal.strip())
+        if t is None or t.type not in ("aws_iam_openid_connect_provider", "aws_iam_saml_provider"):
+            return None
+        if t.type == "aws_iam_openid_connect_provider":
+            url = _literal(graph, t, "url")
+            return re.sub(r"^https?://", "", url).rstrip("/") if url else None
+        return f"saml-provider/{_literal(graph, t, 'name') or t.name}"
     text = principal.strip()
     if "${" in text:
         return None
@@ -2284,16 +2313,6 @@ def _target_result(graph: "_Graph", ag: AccessGraph, W: "NodeRecord", w_hop: Hop
         "capabilities_omitted": max(0, len(caps) - MAX_CAPS_RENDERED * 4),
         "credential_hops": sorted(rB.credential_hops),
         "gaps": list(gaps_touching(graph, {A.id, B.id, W.id} | {h.node for h in path}))})
-
-
-def narrow_acc002(findings: list[Any], prod_accounts: set[str]) -> list[Any]:
-    """--prod: keep ACC002 findings whose target identity is in a named account (or whose account is unknown);
-    every other rule is untouched."""
-    return [
-        f for f in findings
-        if f.rule_id != "ACC002" or f.access is None
-        or f.access.get("target_account") is None or f.access["target_account"] in prod_accounts
-    ]
 
 
 # ---- gap records: what could not be resolved, the one read-only command that would settle it, and how much it matters ----

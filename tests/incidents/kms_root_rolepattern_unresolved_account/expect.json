@@ -1,0 +1,6 @@
+{
+ "findings": [
+  {"rule": "HRD008", "anchor": "aws_kms_key.unres", "confidence": "possible", "present": true},
+  {"rule": "EXP002", "anchor": "aws_kms_key.unres", "confidence": "possible", "present": true}
+ ]
+}

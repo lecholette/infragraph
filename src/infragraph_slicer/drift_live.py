@@ -35,6 +35,7 @@ _AUTH_HINT = re.compile(
     r"AccessDenied|UnauthorizedOperation|ExpiredToken|InvalidClientTokenId|Unable to locate credentials|"
     r"could not be found|SignatureDoesNotMatch|AuthFailure"
 )
+_SSO_HINT = re.compile(r"retrieving token from sso|Token has expired|UnauthorizedSSOTokenError|SSO session", re.IGNORECASE)
 
 Runner = Callable[[list[str], dict[str, str], float], tuple[int, str, str]]
 
@@ -109,6 +110,14 @@ def _run(runner: Runner, argv: list[str], env: dict[str, str], timeout: float) -
 def _failure(argv: list[str], err: str) -> str:
     detail = safe_inline(err.strip(), 300)
     head = f"aws {argv[1]} {argv[2]} failed"
+    if _SSO_HINT.search(err):
+        profile = argv[argv.index("--profile") + 1] if "--profile" in argv[:-1] else None  # validated by _flags
+        login = (
+            f"aws sso login --profile {profile}"
+            if profile
+            else "aws sso login (for the profile in AWS_PROFILE; pass drift --profile <name> to name one)"
+        )
+        return f"{head}: {detail}. The SSO session has expired. Run: {login}"
     if _AUTH_HINT.search(err):
         if argv[1] == "iam":
             return (
