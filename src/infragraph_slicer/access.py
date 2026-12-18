@@ -42,6 +42,7 @@ class EscalationEntry:
     title: str
     actions: tuple[str, ...]
     requires: tuple[str, ...] = ()
+    possible_only: bool = False  # holding the action proves nothing alone (it depends on what the target holds): never CERTAIN
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,14 @@ def _check_keys(obj: Any, allowed: set[str], where: str) -> dict[str, Any]:
     return obj
 
 
+def _flag(value: Any, where: str) -> bool:
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise SchemaError(f"{where}: must be true or false")
+    return value
+
+
 def load_escalation(path: Path | None = None) -> tuple[EscalationEntry, ...]:
     text = (path or ESCALATION_PATH).read_text(encoding="utf-8")
     doc = _check_keys(json.loads(text), {"entries"}, "escalation")
@@ -91,7 +100,7 @@ def load_escalation(path: Path | None = None) -> tuple[EscalationEntry, ...]:
     seen: set[str] = set()
     for i, raw in enumerate(raw_entries):
         where = f"entries[{i}]"
-        e = _check_keys(raw, {"id", "title", "actions", "requires"}, where)
+        e = _check_keys(raw, {"id", "title", "actions", "requires", "possible_only"}, where)
         eid, title = e.get("id"), e.get("title")
         if not isinstance(eid, str) or not eid.strip():
             raise SchemaError(f"{where}: id missing")
@@ -103,6 +112,7 @@ def load_escalation(path: Path | None = None) -> tuple[EscalationEntry, ...]:
         out.append(EscalationEntry(
             eid, title, _str_list(e.get("actions"), f"{where}.actions", required=True),
             _str_list(e.get("requires"), f"{where}.requires", required=False),
+            _flag(e.get("possible_only"), f"{where}.possible_only"),
         ))
     return tuple(out)
 
@@ -175,7 +185,7 @@ def explain(entry: EscalationEntry, statement: iam.Statement) -> Match:
         level = min(level, res)
         if why:
             reasons.append(why)
-    if _unresolved(statement):
+    if _uncertain(statement):  # a Resource made only of references is proven operands, not an unknown action
         level = Level.POSSIBLE
         reasons.append("statement has unresolved parts")
     elif eff is Level.POSSIBLE and level is not Level.NONE:
@@ -187,6 +197,9 @@ def explain(entry: EscalationEntry, statement: iam.Statement) -> Match:
         reasons.append("conditioned")
     if level is Level.NONE:
         return Match(Level.NONE)
+    if entry.possible_only and level is Level.CERTAIN:
+        level = Level.POSSIBLE
+        reasons.append("depends on what the target holds")
     return Match(level, tuple(matched), tuple(reasons), condition)
 
 
@@ -1625,13 +1638,30 @@ def _hops(ag: AccessGraph, ident: Identity, entry: EscalationEntry, rid: str, pa
 # ---- ACC002: workload -> reachable identities and what they can do that matters ----
 
 # workload type -> attributes that link it to its role (directly, or through an instance profile).
-# One row per workload type; ECS/EKS/OIDC are later rows.
+# One row per workload type. Only the role the application code runs as is linked: an ECS task's `execution_role_arn`
+# is the agent pulling images and writing logs, not the app, so it is left out on purpose.
 WORKLOAD_LINKS: dict[str, tuple[str, ...]] = {
     "aws_instance": ("iam_instance_profile", "role"),
     "aws_launch_template": ("iam_instance_profile", "role"),
     "aws_launch_configuration": ("iam_instance_profile", "role"),
     "aws_lambda_function": ("iam_instance_profile", "role"),
+    "aws_ecs_task_definition": ("task_role_arn",),
+    "aws_sfn_state_machine": ("role_arn",),
+    "aws_codebuild_project": ("service_role",),
+    "aws_glue_job": ("role_arn",),
+    "aws_glue_crawler": ("role",),
+    "aws_sagemaker_notebook_instance": ("role_arn",),
+    "aws_sagemaker_model": ("execution_role_arn",),
+    "aws_eks_pod_identity_association": ("role_arn",),
 }
+# Workload types the graph sees whose role is not a plain attribute (a JSON blob, a nested block, a separate resource).
+# They are counted in the coverage JSON so the Q2 answer never reads complete when it is not.
+UNLINKED_WORKLOAD_TYPES = frozenset({
+    "aws_batch_job_definition", "aws_emr_cluster", "aws_apprunner_service", "aws_datapipeline_pipeline",
+    "aws_kinesisanalyticsv2_application", "aws_sagemaker_endpoint_configuration", "aws_ecs_service",
+    "aws_autoscaling_group", "aws_lightsail_instance", "aws_mwaa_environment", "aws_cloudformation_stack",
+})
+_PROFILE_ATTRS = frozenset({"iam_instance_profile"})
 
 # stored-credential source type -> (read actions, attribute naming its customer key)
 CREDENTIAL_SOURCES: dict[str, tuple[tuple[str, ...], str]] = {
@@ -1947,6 +1977,10 @@ def _link_workloads(graph: "_Graph", ag: AccessGraph) -> None:
         seen.add((W.id, why))
         if W.type == "aws_lambda_function":
             value, kind = _literal(graph, W, "function_name") or "", "lambda"
+        elif W.type == "aws_ecs_task_definition":
+            value, kind = _literal(graph, W, "family") or "", "ecs_task"
+        elif W.type not in ("aws_instance", "aws_launch_template", "aws_launch_configuration"):
+            value, kind = "", ""  # no read-only command names this type's role
         else:
             value, kind = (_name_tail(literal) if literal else ""), "instance_profile"
         ag.gaps.append(Gap(W.id, f"which role {safe_inline(W.id, 120)} runs as is not known: {why}", W.file, W.start_line,
@@ -1962,7 +1996,7 @@ def _link_workloads(graph: "_Graph", ag: AccessGraph) -> None:
             roles[rid] = roles.get(rid, True) and possible  # two routes to one role: the surer one counts
 
         for attr in attrs:
-            linked = link(node, attr, "role" if attr == "role" else "profile")
+            linked = link(node, attr, "profile" if attr in _PROFILE_ATTRS else "role")
             for rid, poss in linked.roles.items():
                 add(rid, poss)
             for pid, ppossible in linked.profiles.items():
@@ -1979,6 +2013,15 @@ def _link_workloads(graph: "_Graph", ag: AccessGraph) -> None:
                 gap(node, linked.unresolved, linked.literal)
         for rid, poss in roles.items():
             ag.workloads.setdefault(rid, []).append((node, poss))
+
+
+def unlinked_workloads(graph: "_Graph") -> dict[str, int]:
+    """Count by type of workloads the graph sees but cannot link to a role (UNLINKED_WORKLOAD_TYPES)."""
+    out: dict[str, int] = {}
+    for n in graph.nodes:
+        if n.kind == "resource" and n.type in UNLINKED_WORKLOAD_TYPES:
+            out[n.type] = out.get(n.type, 0) + 1
+    return dict(sorted(out.items()))
 
 
 def workload_links(graph: "_Graph", role: "NodeRecord") -> list[tuple["NodeRecord", bool]]:
@@ -2185,6 +2228,7 @@ _TEMPLATES: dict[GapQuestion, dict[str, tuple[tuple[str, ...], re.Pattern[str], 
     GapQuestion.WORKLOAD_ROLE_UNRESOLVED: {
         "lambda": (("aws", "lambda", "get-function-configuration", "--function-name"), _FUNCTION_RE, ("--query", "Role")),
         "instance_profile": (("aws", "iam", "get-instance-profile", "--instance-profile-name"), _NAME_RE, ()),
+        "ecs_task": (("aws", "ecs", "describe-task-definition", "--task-definition"), _FUNCTION_RE, ("--query", "taskDefinition.taskRoleArn")),
     },
     GapQuestion.RESOURCE_POLICY_UNRESOLVED: {
         "bucket": (("aws", "s3api", "get-bucket-policy", "--bucket"), _BUCKET_RE, ()),

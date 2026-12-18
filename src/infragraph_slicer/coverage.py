@@ -493,6 +493,7 @@ def build_coverage(conn: sqlite3.Connection, stack_glob: str | None = None) -> d
     deployments = stack_deployments(conn, graph)
     progress.phase("coverage: access gaps")
     access_gaps = _access_gaps(graph, stacks)
+    unlinked = access.unlinked_workloads(graph)
     incomplete = store.incomplete_codes(conn)
 
     stack_rows: list[dict[str, Any]] = []
@@ -560,6 +561,7 @@ def build_coverage(conn: sqlite3.Connection, stack_glob: str | None = None) -> d
         "diagnostics_by_cause": causes,
         "attributes_by_cause": attr_causes,
         "access_gaps": {"total": len(access_gaps["gaps"]), "by_cause": access_gaps["by_cause"], "gaps": access_gaps["gaps"]},
+        "unlinked_workloads": {"total": sum(unlinked.values()), "by_type": unlinked},
         "best_action": fixes[0] if fixes else None,
         "actions": fixes[:10],
         "unresolved_policies": policies,

@@ -25,7 +25,8 @@ def test_entry_ids_stable():
     assert [e.id for e in access.load_escalation()] == [
         "ESC-PUT-POLICY", "ESC-ATTACH-POLICY", "ESC-POLICY-VERSION",
         "ESC-ASSUME-ROLE-POLICY", "ESC-KEY-OTHERS", "ESC-ADD-TO-GROUP",
-        "ESC-PASSROLE-COMPUTE",
+        "ESC-PASSROLE-COMPUTE", "ESC-LAMBDA-CODE", "ESC-SSM-RUN", "ESC-INSTANCE-PROFILE-SWAP", "ESC-BOUNDARY",
+        "ESC-DETACH-POLICY", "ESC-CREATE-ROLE-ATTACH", "ESC-CODEBUILD-RUN",
     ]
 
 
@@ -162,7 +163,9 @@ def test_admin_access_hits_everything():
     r = access.policy_statements_for_arn("arn:aws:iam::aws:policy/AdministratorAccess")
     assert r.gap == ""
     for e in access.load_escalation():
-        assert any(access.matches(e, s) is Level.CERTAIN for s in r.statements)
+        # a possible_only entry proves nothing from the action alone (it depends on what the target holds), so admin is POSSIBLE there
+        want = Level.POSSIBLE if e.possible_only else Level.CERTAIN
+        assert any(access.matches(e, s) is want for s in r.statements)
 
 
 def test_power_user_excludes_iam_but_not_passrole_less_escalation():

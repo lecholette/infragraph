@@ -15,7 +15,12 @@ def _trust(principal: str) -> str:
 
 
 def _anchors(r: Any) -> dict[str, str]:
-    return {f.anchor: f.confidence for f in _acc(r)}
+    """anchor -> confidence of its surest ACC001 finding (one anchor holds one finding per catalog entry)."""
+    out: dict[str, str] = {}
+    for f in _acc(r):
+        if out.get(f.anchor) != "confirmed":
+            out[f.anchor] = f.confidence
+    return out
 
 
 _LAMBDA = '''

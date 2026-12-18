@@ -6,6 +6,13 @@
     {"id": "ESC-ASSUME-ROLE-POLICY", "title": "Rewrite a role trust policy", "actions": ["iam:UpdateAssumeRolePolicy"]},
     {"id": "ESC-KEY-OTHERS", "title": "Mint credentials for another user", "actions": ["iam:CreateAccessKey", "iam:CreateLoginProfile", "iam:UpdateLoginProfile"]},
     {"id": "ESC-ADD-TO-GROUP", "title": "Add a user to an existing group", "actions": ["iam:AddUserToGroup"]},
-    {"id": "ESC-PASSROLE-COMPUTE", "title": "Pass a role to compute that runs attacker-chosen code", "requires": ["iam:PassRole"], "actions": ["ec2:RunInstances", "lambda:CreateFunction", "lambda:UpdateFunctionConfiguration", "ecs:RunTask", "ecs:RegisterTaskDefinition", "glue:CreateJob", "cloudformation:CreateStack"]}
+    {"id": "ESC-PASSROLE-COMPUTE", "title": "Pass a role to compute that runs attacker-chosen code", "requires": ["iam:PassRole"], "actions": ["ec2:RunInstances", "lambda:CreateFunction", "lambda:UpdateFunctionConfiguration", "ecs:RunTask", "ecs:RegisterTaskDefinition", "glue:CreateJob", "cloudformation:CreateStack", "glue:UpdateJob", "glue:CreateDevEndpoint", "cloudformation:UpdateStack", "codebuild:CreateProject", "codebuild:UpdateProject", "sagemaker:CreateTrainingJob", "sagemaker:CreateProcessingJob", "sagemaker:CreateNotebookInstance", "autoscaling:CreateLaunchConfiguration", "ec2:CreateLaunchTemplate", "datapipeline:CreatePipeline", "datapipeline:PutPipelineDefinition"]},
+    {"id": "ESC-LAMBDA-CODE", "title": "Replace the code or configuration of a function that runs under another role", "possible_only": true, "actions": ["lambda:UpdateFunctionCode", "lambda:UpdateFunctionConfiguration"]},
+    {"id": "ESC-SSM-RUN", "title": "Run commands or open a session on instances that run under another role", "possible_only": true, "actions": ["ssm:SendCommand", "ssm:StartSession"]},
+    {"id": "ESC-INSTANCE-PROFILE-SWAP", "title": "Swap the instance profile of a running instance", "possible_only": true, "actions": ["ec2:ReplaceIamInstanceProfileAssociation", "ec2:AssociateIamInstanceProfile"]},
+    {"id": "ESC-BOUNDARY", "title": "Remove or replace a permissions boundary", "actions": ["iam:DeleteRolePermissionsBoundary", "iam:DeleteUserPermissionsBoundary", "iam:PutRolePermissionsBoundary", "iam:PutUserPermissionsBoundary"]},
+    {"id": "ESC-DETACH-POLICY", "title": "Detach or delete a role policy (removes a Deny when that policy holds one)", "possible_only": true, "actions": ["iam:DetachRolePolicy", "iam:DeleteRolePolicy"]},
+    {"id": "ESC-CREATE-ROLE-ATTACH", "title": "Create a role and give it policies", "requires": ["iam:CreateRole"], "actions": ["iam:AttachRolePolicy", "iam:PutRolePolicy"]},
+    {"id": "ESC-CODEBUILD-RUN", "title": "Start a build that runs attacker-chosen commands under the project role", "possible_only": true, "actions": ["codebuild:StartBuild", "codebuild:StartBuildBatch"]}
   ]
 }
