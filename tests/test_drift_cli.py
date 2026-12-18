@@ -275,3 +275,11 @@ resource "aws_iam_role_policy" "p" {
     raw2 = snap(role(attached=(RO, ADMIN), inline={"p": "%7Bnot-json"}))
     rc2, _, _ = drift([str(root), "--from", str(write(tmp_path, raw2, "s2.json"))], capsys)
     assert rc2 == 1
+
+
+def test_live_expired_sso_exits_2_with_the_login_hint(tmp_path, tree, capsys, fake):
+    configure, calls = fake
+    configure(snap(role()), sts_rc=255, sts_stdout="", sts_stderr="Error when retrieving token from sso: Token has expired and refresh failed")
+    rc, _, err = drift([str(tree), "--account", ACCT, "--profile", "prod-ro", "--out", str(tmp_path / "o")], capsys)
+    assert rc == 2 and "Run: aws sso login --profile prod-ro" in err
+    assert [c[:2] for c in calls()] == [["sts", "get-caller-identity"]]

@@ -286,3 +286,32 @@ def test_deeply_nested_iam_output_is_a_run_error():
         return 0, "[" * 100000, ""
     with pytest.raises(DriftRunError):
         fetch_snapshot("111122223333", runner=runner, environ={})
+
+
+SSO_ERR = "\nError when retrieving token from sso: Token has expired and refresh failed\n"
+
+
+def test_expired_sso_names_the_login_command_with_profile(fake):
+    configure, calls = fake
+    configure(sts_rc=255, sts_stdout="", sts_stderr=SSO_ERR)
+    with pytest.raises(DriftRunError) as err:
+        fetch_snapshot("111122223333", profile="prod-ro")
+    assert "Run: aws sso login --profile prod-ro" in str(err.value)
+    assert len(calls()) == 1
+
+
+def test_expired_sso_without_profile_mentions_aws_profile(fake):
+    configure, _ = fake
+    configure(sts_rc=255, sts_stdout="", sts_stderr=SSO_ERR)
+    with pytest.raises(DriftRunError) as err:
+        fetch_snapshot("111122223333")
+    text = str(err.value)
+    assert "Run: aws sso login" in text and "AWS_PROFILE" in text and "login --profile" not in text
+
+
+@pytest.mark.parametrize("stderr", ["UnauthorizedSSOTokenError: x", "The SSO session associated with this profile has expired"])
+def test_other_sso_wordings_get_the_hint(fake, stderr):
+    configure, _ = fake
+    configure(sts_rc=255, sts_stdout="", sts_stderr=stderr)
+    with pytest.raises(DriftRunError, match="aws sso login"):
+        fetch_snapshot("111122223333", profile="p1")
