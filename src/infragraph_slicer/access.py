@@ -846,7 +846,10 @@ def _classify_principal(graph: "_Graph", ag: AccessGraph, role: "NodeRecord", pi
 # ---- federated (OIDC / SAML) trust: a typed source, not a named identity ----
 
 SUB_SCOPED, SUB_MISSING, SUB_WILDCARD, SUB_UNRESOLVED = "scoped", "missing", "wildcard", "unresolved"
-_WEB_IDENTITY_ACTIONS = ("sts:assumerolewithwebidentity", "sts:assumerolewithsaml", "sts:*", "*")
+_WEB_IDENTITY_ACTIONS = ("sts:AssumeRoleWithWebIdentity", "sts:AssumeRoleWithSAML")
+# Only a positive string match pins a subject: negations and Null pin nothing, `...IfExists` and `ForAllValues:`
+# pass when the key is absent.
+_SUB_PINNING_OPERATOR_RE = re.compile(r"^(?:foranyvalue:)?string(?:equals|equalsignorecase|like)$", re.I)
 _GITHUB_OIDC_HOST = "token.actions.githubusercontent.com"
 _CONDITION_OPERATOR_RE = re.compile(
     r"^(?:for(?:any|all)value:)?(?:string|arn|numeric|date|bool|binary|ipaddress|notipaddress|null)[a-z]*$", re.I)
@@ -919,33 +922,44 @@ def _federated_provider(graph: "_Graph", role: "NodeRecord", principal: str) -> 
     return re.sub(r"^https?://", "", text).rstrip("/") or None
 
 
+def _host(text: str) -> str:
+    return re.sub(r"^https?://", "", text.strip(), flags=re.I).rstrip("/").lower()
+
+
 def _federated_trusts(graph: "_Graph", role: "NodeRecord", raw: iam.Statement, res: iam.Statement) -> list[FederatedTrust]:
     if res.effect_unknown or res.effect.strip().lower() != "allow":
         return []
-    if not any(a.strip().lower() in _WEB_IDENTITY_ACTIONS for a in res.actions):
+    # The same IAM wildcard matcher ACC001 uses: `sts:AssumeRoleWith*` covers web identity; unknown actions may.
+    cover = max(_action_cover(res, a) for a in _WEB_IDENTITY_ACTIONS)
+    if cover is Level.NONE:
         return []
     principals = [pid if isinstance(pid, str) else "" for t, pid in raw.principals if str(t) == "Federated"]
     if not principals:
         return []
     entries = _condition_entries(res.conditions)
     subs = [(op, key, vals) for op, key, vals in entries if key.lower().endswith(":sub")]
-    # A Null check only tests that the key is present; it does not pin which subject. Negations pin nothing either.
-    positive = [(op, key, vals) for op, key, vals in subs if "not" not in op.lower() and not op.lower().endswith("null")]
-    sub_values = tuple(v for _o, _k, vals in positive for v in vals)
+    pinning = [(key, vals) for op, key, vals in subs if _SUB_PINNING_OPERATOR_RE.match(op.strip())]
     auds = tuple(v for _o, k, vals in entries if k.lower().endswith(":aud") for v in vals)
-    if res.conditions_unknown or any("${" in v for v in sub_values):
-        state = SUB_UNRESOLVED
-    elif not positive:
-        state = SUB_MISSING
-    elif any(_sub_is_wildcard(v) for v in sub_values):
-        state = SUB_WILDCARD
-    else:
-        state = SUB_SCOPED
     key_hosts = [k.rsplit(":", 1)[0] for _o, k, _v in subs]
     out: list[FederatedTrust] = []
     for pid in principals:
         provider = _federated_provider(graph, role, pid)
         known = provider is not None
+        # A sub pins this principal only when its key names this principal's provider. An unknown provider or key
+        # host may be this one, so such a sub reads as unresolved, never scoped.
+        mine = [(key, vals) for key, vals in pinning
+                if provider is None or "${" in key or _host(key.rsplit(":", 1)[0]) == _host(provider)]
+        sub_values = tuple(v for _k, vals in mine for v in vals)
+        if res.conditions_unknown or any("${" in v for v in sub_values) or any("${" in k for k, _v in mine):
+            state = SUB_UNRESOLVED
+        elif not mine:
+            state = SUB_MISSING
+        elif not known:
+            state = SUB_UNRESOLVED
+        elif any(_sub_is_wildcard(v) for v in sub_values):
+            state = SUB_WILDCARD
+        else:
+            state = SUB_SCOPED
         provider = provider or (key_hosts[0] if key_hosts else "unresolved provider")
         lower = provider.lower()
         if "saml-provider/" in pid or lower.startswith("saml-provider/"):
@@ -958,7 +972,7 @@ def _federated_trusts(graph: "_Graph", role: "NodeRecord", raw: iam.Statement, r
         else:
             kind = "oidc"
         out.append(FederatedTrust(role.id, kind, provider, sub_values, state if kind != "saml" else SUB_SCOPED,
-                                  auds, res.file, res.line, possible=not known))
+                                  auds, res.file, res.line, possible=not known or cover is Level.POSSIBLE))
     return out
 
 

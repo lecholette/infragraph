@@ -314,3 +314,105 @@ def test_prefixed_oidc_looking_key_is_redacted_end_to_end(tmp_path, capsys):
     assert main(["show", "--db", str(db), "local.cfg"]) == 0
     assert "Zq9xRealSecretValue77" not in capsys.readouterr().out
     assert b"Zq9xRealSecretValue77" not in db.read_bytes()
+
+
+# ---- fail-open gaps in federated trust parsing (scanner items 55, 56) ----
+
+GH_SUB = '"token.actions.githubusercontent.com:sub"="repo:acme/app:ref:refs/heads/main"'
+
+
+def _fed_trust(action: str = '"sts:AssumeRoleWithWebIdentity"', op: str = "StringLike", cond: str = GH_SUB,
+               principal: str = '"' + PROVIDER + '"') -> str:
+    c = f', Condition={{"{op}"={{{cond}}}}}' if cond else ""
+    return ('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Federated=' + principal
+            + '}, Action=' + action + c + '}]})')
+
+
+def _trusts(db: Path) -> list[access.FederatedTrust]:
+    conn = store.connect(db)
+    try:
+        return access.federated_trusts(_Graph(conn))
+    finally:
+        conn.close()
+
+
+def test_wildcard_trust_action_still_parses_the_federated_principal(tmp_path):
+    for action in ("sts:AssumeRoleWith*", "sts:Assume*", "sts:*Web*", "STS:assumerolewith?ebIdentity"):
+        db = _sync(tmp_path, _role("ci", _fed_trust(f'"{action}"', cond=""), S3_READ))
+        [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
+        assert f.anchor == "aws_iam_role.ci" and f.confidence == "confirmed", action
+
+
+def test_saml_wildcard_trust_action_is_still_a_typed_source(tmp_path):
+    db = _sync(tmp_path, _role("saml", _fed_trust('"sts:AssumeRoleWithS*"', cond="",
+                                                     principal='"arn:aws:iam::111111111111:saml-provider/okta"')))
+    [t] = _trusts(db)
+    assert (t.kind, t.provider) == ("saml", "okta")
+
+
+def test_unrelated_trust_action_is_not_federated(tmp_path):
+    db = _sync(tmp_path, _role("ci", _fed_trust('"sts:TagSession"', cond="")))
+    assert not _trusts(db)
+
+
+def test_unresolved_trust_action_reads_as_possibly_federated(tmp_path):
+    tf = 'variable "act" {}\n' + _role("ci", _fed_trust("var.act", cond=""), S3_READ)
+    db = _sync(tmp_path, tf)
+    [t] = _trusts(db)
+    assert t.possible and t.sub_state == "missing"
+    [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
+    assert f.confidence == "possible"
+
+
+def test_if_exists_sub_does_not_pin_the_subject(tmp_path):
+    for op in ("StringLikeIfExists", "StringEqualsIfExists", "ForAllValues:StringLike"):
+        db = _sync(tmp_path, _role("ci", _fed_trust(op=op), S3_READ))
+        [t] = _trusts(db)
+        assert t.sub_state == "missing", op
+        [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
+        assert f.confidence == "confirmed", op
+
+
+def test_sub_keyed_to_another_provider_does_not_pin_the_github_subject(tmp_path):
+    db = _sync(tmp_path, _role("ci", _fed_trust(op="StringEquals", cond=f'"{EKS}:sub"="system:serviceaccount:default:app"'), S3_READ))
+    [t] = _trusts(db)
+    assert t.kind == "github_oidc" and t.sub_state == "missing" and t.subs == ()
+    [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
+    assert f.confidence == "confirmed"
+
+
+def test_sub_state_is_per_principal_when_one_statement_names_two_providers(tmp_path):
+    principal = '["' + PROVIDER + '", "arn:aws:iam::111111111111:oidc-provider/' + EKS + '"]'
+    db = _sync(tmp_path, _role("ci", _fed_trust(op="StringEquals", principal=principal), S3_READ))
+    by_kind = {t.kind: t for t in _trusts(db)}
+    assert by_kind["github_oidc"].sub_state == "scoped"
+    assert by_kind["eks_irsa"].sub_state == "missing" and by_kind["eks_irsa"].subs == ()
+    assert "EXP008" in _rules(db, "aws_iam_role.ci")
+
+
+def test_unresolved_provider_with_a_sub_is_unresolved_never_scoped(tmp_path):
+    tf = 'variable "prov" {}\n' + _role("ci", _fed_trust(op="StringEquals", principal="var.prov"), S3_READ)
+    db = _sync(tmp_path, tf)
+    [t] = _trusts(db)
+    assert t.possible and t.sub_state == "unresolved"
+    [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
+    assert f.confidence == "possible"
+
+
+def test_correctly_scoped_github_role_stays_clean(tmp_path):
+    for op in ("StringEquals", "StringLike", "ForAnyValue:StringLike"):
+        for host in ("token.actions.githubusercontent.com", "Token.Actions.GithubUserContent.com"):
+            cond = f'"{host}:sub"="repo:acme/app:ref:refs/heads/main"'
+            db = _sync(tmp_path, _role("ci", _fed_trust(op=op, cond=cond), S3_READ))
+            [t] = _trusts(db)
+            assert t.sub_state == "scoped", (op, host)
+            assert not _rules(db, "aws_iam_role.ci") & {"EXP004", "EXP005", "EXP006", "EXP008"}, (op, host)
+
+
+def test_sub_key_with_an_unresolved_host_is_unresolved_not_missing(tmp_path):
+    tf = 'variable "host" {}\n' + _role("ci", _fed_trust(op="StringEquals", cond='"${var.host}:sub"="repo:acme/app:ref:refs/heads/main"'), S3_READ)
+    db = _sync(tmp_path, tf)
+    [t] = _trusts(db)
+    assert t.sub_state == "unresolved"
+    [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
+    assert f.confidence == "possible"
