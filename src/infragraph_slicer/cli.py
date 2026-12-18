@@ -314,8 +314,13 @@ def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
         "--account-id", dest="account_id", action="append", default=None
     )
     exposure_parser.add_argument(
-        "--prod", action="append", default=None, metavar="ACCT",
-        help="narrow ACC002 to chains whose target role is in this account (repeatable); other rules are unchanged",
+        "--prod", action="append", nargs="?", const="", default=None, metavar="ACCT",
+        help="markdown only: hide findings tagged nonprod (unknown stays). ACCT (repeatable) names a prod account and "
+             "overrides path inference. JSON keeps every finding and its scope tag",
+    )
+    exposure_parser.add_argument(
+        "--nonprod", action="store_true",
+        help="markdown only: show only findings tagged nonprod (never unknown). JSON is unchanged",
     )
     exposure_parser.add_argument(
         "--min-severity", dest="min_severity", choices=SEVERITIES, default=None
@@ -578,6 +583,11 @@ def _cmd_route(args: argparse.Namespace) -> int:
 
 
 def _cmd_exposure(args: argparse.Namespace) -> int:
+    if args.prod is not None and args.nonprod:
+        print("error: --prod and --nonprod cannot be combined", file=sys.stderr)
+        return 2
+    prod_accounts = [a for a in (args.prod or []) if a]
+    scope = "nonprod" if args.nonprod else "prod" if args.prod is not None else None
     conn, _root = _load_snapshot(args)
     if conn is None:
         return 2
@@ -586,12 +596,12 @@ def _cmd_exposure(args: argparse.Namespace) -> int:
             with progress.session(quiet=args.quiet):
                 result = evaluate(
                     conn, args.spec, args.min_severity, args.account_id,
-                    prod_accounts=args.prod,
+                    prod_accounts=prod_accounts,
                 )
         except (OSError, ValueError) as exc:
             print(f"error: {safe_inline(exc)}", file=sys.stderr)
             return 2
-        print(render_exposure(result, args.format, args.expand), end="")
+        print(render_exposure(result, args.format, args.expand, scope), end="")
         return 1 if has_finding_at_or_above(result, args.fail_on) else 0
     finally:
         conn.close()

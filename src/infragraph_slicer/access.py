@@ -2290,16 +2290,6 @@ def _target_result(graph: "_Graph", ag: AccessGraph, W: "NodeRecord", w_hop: Hop
         "gaps": list(gaps_touching(graph, {A.id, B.id, W.id} | {h.node for h in path}))})
 
 
-def narrow_acc002(findings: list[Any], prod_accounts: set[str]) -> list[Any]:
-    """--prod: keep ACC002 findings whose target identity is in a named account (or whose account is unknown);
-    every other rule is untouched."""
-    return [
-        f for f in findings
-        if f.rule_id != "ACC002" or f.access is None
-        or f.access.get("target_account") is None or f.access["target_account"] in prod_accounts
-    ]
-
-
 # ---- gap records: what could not be resolved, the one read-only command that would settle it, and how much it matters ----
 
 _NAME_RE = re.compile(r"[\w+=,.@-]{1,64}", re.ASCII)

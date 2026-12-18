@@ -232,33 +232,31 @@ def _cli_json(db: Path, *extra: str, capsys: Any) -> list[dict[str, Any]]:
     return json.loads(out)["findings"] if out.lstrip().startswith("{") else json.loads(out)
 
 
-def test_prod_filter_narrows_only_acc002(tmp_path, capsys):
+def test_prod_flag_never_drops_findings_from_json(tmp_path, capsys):
     files = _two_account_files('["iam:PutRolePolicy"]')
     db = _sync(tmp_path, files)
     everything = _cli_json(db, capsys=capsys)
     assert {f["rule_id"] for f in everything} >= {"ACC001", "ACC002"}
-    other = _cli_json(db, "--prod", "111122223333", capsys=capsys)
-    assert not [f for f in other if f["rule_id"] == "ACC002"]
-    assert [f for f in other if f["rule_id"] == "ACC001"] == [f for f in everything if f["rule_id"] == "ACC001"]
-    assert len(other) == len(everything) - len([f for f in everything if f["rule_id"] == "ACC002"])
-    kept = _cli_json(db, "--prod", "111122223333", "--prod", "999988887777", capsys=capsys)
-    assert kept == everything
+    for extra in (("--prod", "111122223333"), ("--prod", "111122223333", "--prod", "999988887777"), ("--nonprod",)):
+        kept = _cli_json(db, *extra, capsys=capsys)
+        assert [f["id"] for f in kept] == [f["id"] for f in everything]
+    # the account list tags: an ACC002 whose target account is not named is nonprod, a named one is prod
+    tagged = {f["scope"] for f in _cli_json(db, "--prod", "111122223333", capsys=capsys) if f["rule_id"] == "ACC002"}
+    assert tagged == {"nonprod"}
+    tagged = {f["scope"] for f in _cli_json(db, "--prod", "111122223333", "--prod", "999988887777", capsys=capsys)
+              if f["rule_id"] == "ACC002"}
+    assert tagged == {"prod"}
 
 
-def test_prod_filter_says_how_many_acc002_findings_it_left_out(tmp_path, capsys):
+def test_prod_markdown_says_how_many_findings_it_hid(tmp_path, capsys):
     db = _sync(tmp_path, _two_account_files('["iam:PutRolePolicy"]'))
-
-    def run(*extra: str) -> dict[str, Any]:
-        main(["exposure", "--db", str(db), "--format", "json", *extra])
-        return json.loads(capsys.readouterr().out)
-
-    everything = run()
-    acc2 = len([f for f in everything["findings"] if f["rule_id"] == "ACC002"])
-    assert acc2 > 0 and "omitted" not in everything["coverage"]
-    assert run("--prod", "111122223333")["coverage"]["omitted"] == {"acc002_outside_prod": acc2}
-    assert run("--prod", "111122223333", "--prod", "999988887777")["coverage"]["omitted"] == {"acc002_outside_prod": 0}
+    main(["exposure", "--db", str(db), "--format", "json"])
+    assert "omitted" not in json.loads(capsys.readouterr().out)["coverage"]
+    main(["exposure", "--db", str(db), "--format", "json", "--prod", "111122223333"])
+    hidden = len([f for f in json.loads(capsys.readouterr().out)["findings"] if f["scope"] == "nonprod"])
+    assert hidden > 0
     main(["exposure", "--db", str(db), "--format", "markdown", "--prod", "111122223333"])
-    assert f"{acc2} ACC002 finding(s) whose target is outside the --prod accounts are not shown" in capsys.readouterr().out
+    assert f"{hidden} finding(s) tagged nonprod hidden by --prod" in capsys.readouterr().out
 
 
 def test_rank_tiers_are_ordered_and_stable():

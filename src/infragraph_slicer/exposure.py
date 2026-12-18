@@ -15,6 +15,7 @@ from typing import Any, Mapping
 from infragraph_slicer import confine, iam, netcheck, plan_ingest, progress, store, values, verdict
 from infragraph_slicer.netcheck import IngressRule
 from infragraph_slicer.refs import extract_refs
+from infragraph_slicer.scope import infer_scope
 from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 from infragraph_slicer.slicer import _Node
 from infragraph_slicer.store import DiagnosticRecord, NodeRecord
@@ -171,6 +172,8 @@ class Finding:
     mitigation: Hop | None = None
     access: dict[str, Any] | None = None  # ACC002: rank key, target identity and account, label, capabilities
     possible_reason: str = ""  # why confidence is "possible", set where it is decided; "" falls back to "value unresolved"
+    scope: str = "unknown"  # prod | nonprod | unknown, see scope.py; a tag only, never a reason to drop the finding
+    scope_evidence: str = ""
     module_src: str = ""  # module source@ref of the statement's module; presentation key only, not in to_dict
 
     def finding_id(self) -> str:
@@ -195,6 +198,8 @@ class Finding:
             "possible_reason": (self.possible_reason or "value unresolved") if self.confidence == "possible" else "",
             "id": self.finding_id(),
             "status": self.status,
+            "scope": self.scope,
+            "scope_evidence": self.scope_evidence,
         }
         if self.mitigation is not None:
             payload["mitigation"] = self.mitigation.to_dict()
@@ -3392,16 +3397,16 @@ def evaluate(
             unproven.add(id(finding))
     _apply_verdicts(graph, findings, unproven)
     omitted: dict[str, int] = {}
-    if prod_accounts:
-        from infragraph_slicer import access
-
-        before = len(findings)
-        findings = access.narrow_acc002(findings, {str(a).strip() for a in prod_accounts if str(a).strip()})
-        omitted["acc002_outside_prod"] = before - len(findings)
     findings = _filter_min_severity(findings, min_severity)
     findings = _annotate_sources(graph, findings)
     for finding in findings:
         finding.module_src = _module_src(graph, finding)
+    named = {str(a).strip() for a in prod_accounts or () if str(a).strip()}
+    for finding in findings:
+        hop = finding.path[0] if finding.path else None
+        target = (finding.access or {}).get("target_account")
+        finding.scope, finding.scope_evidence = infer_scope(
+            hop.file if hop else "", hop.line if hop else 0, target if isinstance(target, str) else None, named)
     findings.sort(
         key=lambda f: (
             f.anchor,
@@ -3561,14 +3566,6 @@ def render_markdown(result: ExposureResult) -> str:
                 "",
             ]
         )
-    if result.omitted.get("acc002_outside_prod"):
-        lines.extend(
-            [
-                f"{result.omitted['acc002_outside_prod']} ACC002 finding(s) whose target is outside the --prod "
-                "accounts are not shown",
-                "",
-            ]
-        )
     groups: dict[tuple[Any, ...], list[Finding]] = {}
     for finding in active:
         groups.setdefault(_finding_group_key(finding), []).append(finding)
@@ -3698,11 +3695,13 @@ def render_sarif(result: ExposureResult) -> str:
     return safe_json_dumps(payload, indent=2, sort_keys=True) + "\n"
 
 
-def render_exposure(result: ExposureResult, fmt: str = "markdown", expand: str | None = None) -> str:
+def render_exposure(
+    result: ExposureResult, fmt: str = "markdown", expand: str | None = None, scope: str | None = None,
+) -> str:
     if fmt == "markdown":
         from infragraph_slicer.exposure_view import render_compact
 
-        return render_compact(result, expand)
+        return render_compact(result, expand, scope)
     if fmt == "jsonl":
         from infragraph_slicer.exposure_view import render_jsonl
 

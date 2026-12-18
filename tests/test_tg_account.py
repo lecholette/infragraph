@@ -45,13 +45,14 @@ def test_stack_account_confirms_cross_account(tmp_path: Path, capsys: pytest.Cap
     assert not any("account of" in w and "unknown" in w for w in whats)
 
 
-def test_prod_filter_uses_stack_account(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_prod_list_tags_with_stack_account_and_hides_only_in_markdown(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     root = _tree(tmp_path)
     acc2, out = _exposure(tmp_path, capsys, root, "--prod", "999999999999")
-    assert acc2 == []
-    assert "1 ACC002 finding(s) whose target is outside the --prod accounts are not shown" in out
-    acc2, _ = _exposure(tmp_path, capsys, root, "--prod", "222222222222")
-    assert len(acc2) == 1 and acc2[0]["access"]["target_account"] == "222222222222"
+    assert len(acc2) == 1 and acc2[0]["scope"] == "nonprod"  # JSON keeps it, tagged
+    assert "finding(s) tagged nonprod hidden by --prod" in out
+    acc2, out = _exposure(tmp_path, capsys, root, "--prod", "222222222222")
+    assert len(acc2) == 1 and acc2[0]["access"]["target_account"] == "222222222222" and acc2[0]["scope"] == "prod"
+    assert "hidden by --prod" not in out
 
 
 def test_conflicting_stack_account_stays_unknown_with_gap(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

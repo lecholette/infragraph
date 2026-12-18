@@ -5,6 +5,7 @@ identity headline, counted in a one-line group (members listed with --expand), o
 from __future__ import annotations
 
 import collections
+from dataclasses import replace
 from typing import Any
 
 from infragraph_slicer.exposure import (
@@ -107,7 +108,17 @@ def _group_lines(findings: list[Finding], expand: bool, mitigated: bool) -> list
     return lines
 
 
-def render_compact(result: ExposureResult, expand: str | None = None) -> str:
+def _scope_filter(result: ExposureResult, scope: str | None) -> tuple[ExposureResult, int]:
+    """--prod hides findings tagged nonprod; --nonprod shows only nonprod. Unknown is never nonprod, so --prod keeps it."""
+    if scope not in ("prod", "nonprod"):
+        return result, 0
+    keep = (lambda f: f.scope != "nonprod") if scope == "prod" else (lambda f: f.scope == "nonprod")
+    kept = [f for f in result.findings if keep(f)]
+    return replace(result, findings=kept), len(result.findings) - len(kept)
+
+
+def render_compact(result: ExposureResult, expand: str | None = None, scope: str | None = None) -> str:
+    result, hidden = _scope_filter(result, scope)
     show_possible = expand in ("possible", "all")
     show_mitigated = expand in ("mitigated", "all")
     lines = ["# Exposure", ""]
@@ -115,9 +126,9 @@ def render_compact(result: ExposureResult, expand: str | None = None) -> str:
         lines.extend(["No findings.", ""])
     else:
         lines.extend(_counts(result))
-    if result.omitted.get("acc002_outside_prod"):
-        lines.extend([f"{result.omitted['acc002_outside_prod']} ACC002 finding(s) whose target is outside the --prod "
-                      "accounts are not shown", ""])
+    if hidden:
+        what = "tagged nonprod" if scope == "prod" else "not tagged nonprod (prod or unknown)"
+        lines.extend([f"{hidden} finding(s) {what} hidden by --{scope}; --format json keeps all", ""])
     active = result.active_findings()
     confirmed = [f for f in active if f.confidence == "confirmed"]
     possible = [f for f in active if f.confidence != "confirmed"]
