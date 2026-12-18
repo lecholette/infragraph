@@ -10,6 +10,10 @@ the same functions the CLI calls. No network, no AWS.
   `live/` + `modules/`). Findings are checked from `exposure`.
 - Delta case: `base/` and `head/`, each a tree. Runs both syncs, then `delta --fail-on widening`.
   A sync that raises counts as exit code 2. `findings` entries are checked against the head tree.
+- Drift case: a tree (`tf/` or the case dir) plus `live.json`, a saved IAM snapshot. Compared offline with
+  `drift`; no aws call. `expect.json` may add `account` (12 digits), `drift` (`items`: kind, name, facet, status;
+  `exit_code`) and `controls` (rule ACC001/ACC002, identity `kind:name`, optional `live` holds|fails|unresolved
+  and `relation` same|differs|unresolved). See docs/drift.md.
 
 ## expect.json
 

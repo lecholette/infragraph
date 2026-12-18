@@ -1,0 +1,232 @@
+"""drift CLI end to end: --from (offline, zero aws calls), live via the fake aws, output shape, exit codes."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from infragraph_slicer import deploy, store
+from infragraph_slicer.cli import main
+from infragraph_slicer.tf_extractor import sync_root
+
+ACCT = "111122223333"
+FAKE = Path(__file__).parent / "fakeaws" / "aws"
+TRUST = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
+TF = '''
+resource "aws_iam_role" "app" {
+  name = "app"
+  assume_role_policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Service="ec2.amazonaws.com"}, Action="sts:AssumeRole"}]})
+}
+resource "aws_iam_role_policy_attachment" "ro" {
+  role = aws_iam_role.app.name
+  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+}
+'''
+RO = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+ADMIN = "arn:aws:iam::aws:policy/AdministratorAccess"
+
+
+def role(name: str = "app", attached: tuple[str, ...] = (RO,), inline: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "RoleName": name, "Path": "/", "Arn": f"arn:aws:iam::{ACCT}:role/{name}",
+        "AssumeRolePolicyDocument": urllib.parse.quote(json.dumps(TRUST)),
+        "RolePolicyList": [{"PolicyName": n, "PolicyDocument": d} for n, d in (inline or {}).items()],
+        "AttachedManagedPolicies": [{"PolicyName": a.rsplit("/", 1)[1], "PolicyArn": a} for a in attached],
+    }
+
+
+def snap(*roles: dict[str, Any]) -> dict[str, Any]:
+    return {"RoleDetailList": list(roles), "UserDetailList": [], "GroupDetailList": [], "Policies": []}
+
+
+@pytest.fixture
+def tree(tmp_path):
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "main.tf").write_text(TF)
+    return root
+
+
+def write(tmp_path: Path, raw: dict[str, Any], name: str = "s.json") -> Path:
+    p = tmp_path / name
+    p.write_text(json.dumps(raw))
+    return p
+
+
+def drift(argv: list[str], capsys) -> tuple[int, str, str]:
+    rc = main(["drift", *argv])
+    cap = capsys.readouterr()
+    return rc, cap.out, cap.err
+
+
+def test_from_match_exits_0_and_makes_zero_aws_calls(tmp_path, tree, capsys, monkeypatch):
+    empty = tmp_path / "emptybin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))  # no aws anywhere: any call would be a FileNotFoundError, exit 2
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, snap(role())))], capsys)
+    assert rc == 0, out
+    assert "no drift found" in out and f"account {ACCT}" in out
+
+
+def test_from_extra_admin_is_drift_exit_1(tmp_path, tree, capsys):
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, snap(role(attached=(RO, ADMIN))))), "--json"], capsys)
+    assert rc == 1
+    payload = json.loads(out)
+    assert payload["exit"] == 1
+    assert any(i["kind"] == "role" and i["name"] == "app" and i["status"] == "drift" for i in payload["items"])
+
+
+def test_json_schema_keys_are_stable(tmp_path, tree, capsys):
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, snap(role()))), "--json"], capsys)
+    p = json.loads(out)
+    assert sorted(p) == ["account", "controls", "exit", "incomplete", "items", "rules", "schema", "snapshot", "summary", "unattributed", "unplaced"]
+    assert p["schema"] == 1 and p["snapshot"] == {"origin": "file"}
+    assert sorted(p["summary"]["role"]) == ["code_only", "drift", "live_only", "match", "unresolved"]
+    assert p["summary"]["role"]["match"] == 1
+    assert all(sorted(i) == ["detail", "facet", "kind", "name", "status"] for i in p["items"])
+    assert all(sorted(c) == ["identity", "live", "relation", "rule", "source"] for c in p["controls"])
+    assert out == json.dumps(p, indent=2, sort_keys=True) + "\n"
+
+
+def test_database_source_works_like_a_root(tmp_path, tree, capsys):
+    db = tmp_path / "g.db"
+    sync_root(tree, db)
+    rc, out, _ = drift([str(db), "--from", str(write(tmp_path, snap(role())))], capsys)
+    assert rc == 0, out
+
+
+def test_live_only_selfgrant_role_is_a_live_control_failure_exit_1(tmp_path, tree, capsys):
+    selfgrant = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "iam:PutRolePolicy", "Resource": f"arn:aws:iam::{ACCT}:role/ops"}]}
+    raw = snap(role(), role("ops", attached=(), inline={"p": selfgrant}))
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, raw)), "--json"], capsys)
+    p = json.loads(out)
+    assert rc == 1
+    assert any(c["rule"] == "ACC001" and c["identity"] == "role:ops" and c["live"] == "fails" for c in p["controls"])
+
+
+def test_unresolved_source_exits_0_but_says_incomplete(tmp_path, capsys):
+    root = tmp_path / "t"
+    root.mkdir()
+    (root / "main.tf").write_text(TF.replace('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Service="ec2.amazonaws.com"}, Action="sts:AssumeRole"}]})', "var.trust"))
+    rc, out, _ = drift([str(root), "--from", str(write(tmp_path, snap(role())))], capsys)
+    assert rc == 0
+    assert "INCOMPLETE" in out and "unresolved role app" in out
+    assert "match role app" not in out
+
+
+@pytest.mark.parametrize("argv_extra", [["--account", "222222222222"]])
+def test_from_with_a_different_account_is_exit_2(tmp_path, tree, capsys, argv_extra):
+    rc, _, err = drift([str(tree), "--from", str(write(tmp_path, snap(role()))), *argv_extra], capsys)
+    assert rc == 2 and "222222222222" in err
+
+
+def test_bad_snapshot_and_bad_source_are_exit_2(tmp_path, tree, capsys):
+    bad = tmp_path / "bad.json"
+    bad.write_text("not json")
+    assert drift([str(tree), "--from", str(bad)], capsys)[0] == 2
+    wrong = write(tmp_path, {"hello": 1}, "wrong.json")
+    assert drift([str(tree), "--from", str(wrong)], capsys)[0] == 2
+    assert drift([str(tmp_path / "nope"), "--from", str(write(tmp_path, snap(role())))], capsys)[0] == 2
+    assert drift([str(tree), "--from", str(tmp_path / "missing.json")], capsys)[0] == 2
+
+
+def test_terminal_control_chars_in_names_never_reach_output(tmp_path, tree, capsys):
+    doc = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}]}
+    raw = snap(role(inline={"x\x1b[31my\nINJECT": doc}))
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, raw))], capsys)
+    assert rc == 1 and "live-only role app" in out  # the run happened; the name is what is hostile
+    assert "\x1b" not in out and "\nINJECT" not in out and "INJECT" in out
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, raw)), "--json"], capsys)
+    assert rc == 1 and "\x1b" not in out
+
+
+def test_verify_is_an_alias_of_drift(tmp_path, tree, capsys):
+    rc = main(["verify", str(tree), "--from", str(write(tmp_path, snap(role())))])
+    assert rc == 0 and "no drift found" in capsys.readouterr().out
+
+
+def test_live_requires_account(tmp_path, tree, capsys):
+    rc, _, err = drift([str(tree)], capsys)
+    assert rc == 2 and "--account" in err
+    with pytest.raises(SystemExit):
+        main(["drift", str(tree), "--account", "123"])
+
+
+@pytest.fixture
+def fake(tmp_path, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "aws").write_text(FAKE.read_text().replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1))
+    (bindir / "aws").chmod(0o755)
+    log = tmp_path / "calls.log"
+
+    def configure(raw: dict[str, Any], caller: str = ACCT, **extra: Any) -> None:
+        cfg = {"log": str(log), "sts_stdout": json.dumps({"Account": caller, "Arn": f"arn:aws:iam::{caller}:user/u", "UserId": "X"}),
+               "iam_stdout": json.dumps(raw), **extra}
+        (bindir / "fakeaws.json").write_text(json.dumps(cfg))
+
+    monkeypatch.setenv("PATH", str(bindir))
+    for key in [k for k in os.environ if k.startswith("AWS_")]:
+        monkeypatch.delenv(key)
+    calls = lambda: [json.loads(x)["argv"] for x in log.read_text().splitlines()] if log.exists() else []  # noqa: E731
+    return configure, calls
+
+
+def test_live_run_makes_exactly_two_calls_and_writes_a_0600_snapshot(tmp_path, tree, capsys, fake):
+    configure, calls = fake
+    configure(snap(role(attached=(RO, ADMIN))))
+    out_dir = tmp_path / "out"
+    rc, out, err = drift([str(tree), "--account", ACCT, "--out", str(out_dir), "--json"], capsys)
+    assert rc == 1 and json.loads(out)["snapshot"] == {"origin": "live"}
+    assert [c[:2] for c in calls()] == [["sts", "get-caller-identity"], ["iam", "get-account-authorization-details"]]
+    snapfile = out_dir / f"drift-{ACCT}.json"
+    assert stat.S_IMODE(snapfile.stat().st_mode) == 0o600
+    assert json.loads(snapfile.read_text())["RoleDetailList"][0]["RoleName"] == "app"
+    # the saved file replays offline with zero calls
+    before = len(calls())
+    rc2, out2, _ = drift([str(tree), "--from", str(snapfile), "--json"], capsys)
+    assert rc2 == 1 and len(calls()) == before
+    assert json.loads(out2)["items"] == json.loads(out)["items"]
+
+
+def test_live_account_mismatch_is_exit_2_and_no_iam_call(tmp_path, tree, capsys, fake):
+    configure, calls = fake
+    configure(snap(role()), caller="999999999999")
+    rc, _, err = drift([str(tree), "--account", ACCT, "--out", str(tmp_path / "o")], capsys)
+    assert rc == 2 and "999999999999" in err
+    assert [c[:2] for c in calls()] == [["sts", "get-caller-identity"]]
+    assert not (tmp_path / "o").exists()
+
+
+def test_live_access_denied_names_the_permission(tmp_path, tree, capsys, fake):
+    configure, _ = fake
+    configure(snap(role()), iam_rc=254, iam_stderr="An error occurred (AccessDenied) ...", iam_stdout="")
+    rc, _, err = drift([str(tree), "--account", ACCT, "--out", str(tmp_path / "o")], capsys)
+    assert rc == 2 and "iam:GetAccountAuthorizationDetails" in err
+
+
+def test_live_missing_aws_cli_is_exit_2(tmp_path, tree, capsys, monkeypatch):
+    empty = tmp_path / "e"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    rc, _, err = drift([str(tree), "--account", ACCT, "--out", str(tmp_path / "o")], capsys)
+    assert rc == 2 and "aws" in err
+
+
+def test_deploy_verification_points_at_drift():
+    assert "drift" in deploy.VERIFICATION["note"] and "(verify)" not in deploy.VERIFICATION["note"]
+    assert deploy.VERIFICATION["live_verified"] is False
+
+
+def test_oversize_snapshot_file_is_refused(tmp_path, tree, capsys, monkeypatch):
+    from infragraph_slicer import drift_cmd
+
+    monkeypatch.setattr(drift_cmd, "MAX_SNAPSHOT_BYTES", 10)
+    rc, _, err = drift([str(tree), "--from", str(write(tmp_path, snap(role())))], capsys)
+    assert rc == 2 and "64 MiB" in err

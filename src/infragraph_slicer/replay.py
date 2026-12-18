@@ -20,7 +20,10 @@ from infragraph_slicer.exposure import evaluate, load_default_spec
 from infragraph_slicer.safe_text import safe_inline
 from infragraph_slicer.tf_extractor import sync_root
 
-TOP_KEYS = {"pending", "findings", "widening", "exit_code"}
+TOP_KEYS = {"pending", "findings", "widening", "exit_code", "account", "drift", "controls"}
+DRIFT_ITEM_KEYS = {"kind", "name", "facet", "status"}
+DRIFT_STATUSES = {"match", "drift", "live-only", "code-only", "unresolved"}
+CONTROL_KEYS = {"rule", "identity", "live", "relation"}
 FINDING_KEYS = {"rule", "anchor", "confidence", "present", "target_account"}
 CONFIDENCES = {"confirmed", "possible"}
 
@@ -35,6 +38,10 @@ class Expectation:
     widening: bool | None = None
     exit_code: int | None = None
     pending: str | None = None
+    account: str | None = None
+    drift_items: list[dict[str, Any]] | None = None
+    drift_exit: int | None = None
+    controls: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -84,7 +91,42 @@ def load_expectation(path: Path) -> Expectation:
         raise ExpectError("exit_code must be an integer")
     if pending is not None and (not isinstance(pending, str) or not pending):
         raise ExpectError("pending must be a non-empty string")
-    return Expectation(findings, widening, exit_code, pending)
+    account = raw.get("account")
+    if account is not None and not (isinstance(account, str) and account.isdigit() and len(account) == 12):
+        raise ExpectError("account must be a 12-digit string")
+    items, drift_exit, controls = _load_drift(raw)
+    return Expectation(findings, widening, exit_code, pending, account, items, drift_exit, controls)
+
+
+def _load_drift(raw: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, int | None, list[dict[str, Any]] | None]:
+    items: list[dict[str, Any]] | None = None
+    drift_exit: int | None = None
+    block = raw.get("drift")
+    if block is not None:
+        if not isinstance(block, dict) or set(block) - {"items", "exit_code"}:
+            raise ExpectError("drift: must be an object with only items and exit_code")
+        items = []
+        for index, entry in enumerate(block.get("items", [])):
+            if not isinstance(entry, dict) or set(entry) != DRIFT_ITEM_KEYS:
+                raise ExpectError(f"drift.items[{index}]: needs exactly {sorted(DRIFT_ITEM_KEYS)}")
+            if entry["status"] not in DRIFT_STATUSES or not all(isinstance(entry[k], str) for k in DRIFT_ITEM_KEYS):
+                raise ExpectError(f"drift.items[{index}]: status must be one of {sorted(DRIFT_STATUSES)}, other fields strings")
+            items.append(entry)
+        drift_exit = block.get("exit_code")
+        if drift_exit is not None and (isinstance(drift_exit, bool) or drift_exit not in (0, 1, 2)):
+            raise ExpectError("drift.exit_code must be 0, 1 or 2")
+    controls = raw.get("controls")
+    if controls is not None:
+        if not isinstance(controls, list):
+            raise ExpectError("controls must be a list")
+        for index, entry in enumerate(controls):
+            if not isinstance(entry, dict) or not {"rule", "identity"} <= set(entry) or set(entry) - CONTROL_KEYS:
+                raise ExpectError(f"controls[{index}]: needs rule and identity; other keys from {sorted(CONTROL_KEYS)}")
+            if entry["rule"] not in ("ACC001", "ACC002"):
+                raise ExpectError(f"controls[{index}]: rule must be ACC001 or ACC002")
+            if entry.get("live") not in (None, "holds", "fails", "unresolved") or entry.get("relation") not in (None, "same", "differs", "unresolved"):
+                raise ExpectError(f"controls[{index}]: bad live or relation value")
+    return items, drift_exit, controls
 
 
 def _tree_root(case: Path) -> Path:
@@ -144,6 +186,41 @@ def _run_delta(case: Path, expect: Expectation, tmp: Path) -> list[str]:
     return mismatches
 
 
+def _run_drift(case: Path, expect: Expectation, tmp: Path) -> list[str]:
+    """Offline drift case: sync the tree, compare against live.json (never an aws call)."""
+    from infragraph_slicer import drift as drift_mod
+    from infragraph_slicer.live_model import SnapshotError, parse_snapshot
+
+    try:
+        snapshot = parse_snapshot(json.loads((case / "live.json").read_text()), expect.account)
+    except (OSError, ValueError, SnapshotError) as exc:
+        return [f"live.json unusable: {safe_inline(exc)}"]
+    db = tmp / "g.db"
+    sync_root(_tree_root(case), db)
+    conn = store.connect(db)
+    try:
+        report = drift_mod.run(conn, snapshot, snapshot.account)
+        mismatches = _check_findings(conn, expect) if expect.findings else []
+    finally:
+        conn.close()
+    got = {(i.kind, i.name, i.facet): i.status for i in report.items}
+    for entry in expect.drift_items or []:
+        key = (entry["kind"], entry["name"], entry["facet"])
+        if got.get(key) != entry["status"]:
+            mismatches.append(f"expected {entry['status']} for {safe_inline('/'.join(key))}, got {got.get(key)}")
+    for entry in expect.controls or []:
+        rows = [c for c in report.controls if c.rule == entry["rule"] and c.identity == entry["identity"]]
+        if not rows:
+            mismatches.append(f"expected control {entry['rule']} {safe_inline(entry['identity'])}, no such row")
+            continue
+        for k in ("live", "relation"):
+            if k in entry and getattr(rows[0], k) != entry[k]:
+                mismatches.append(f"control {entry['rule']} {safe_inline(entry['identity'])} {k}: expected {entry[k]}, got {getattr(rows[0], k)}")
+    if expect.drift_exit is not None and report.exit_code != expect.drift_exit:
+        mismatches.append(f"expected drift exit_code {expect.drift_exit}, got {report.exit_code}")
+    return mismatches
+
+
 def _escapes(case: Path, root: Path | None) -> list[str]:
     """Case paths (the case dir itself, expect.json, tf/, base/, head/) that resolve outside where they belong,
     so a symlink cannot make replay sync and report on a tree outside the case."""
@@ -151,7 +228,7 @@ def _escapes(case: Path, root: Path | None) -> list[str]:
     if root is not None and not case.resolve().is_relative_to(root.resolve()):
         bad.append(case.name)
     home = case.resolve()
-    for name in ("expect.json", "tf", "base", "head"):
+    for name in ("expect.json", "live.json", "tf", "base", "head"):
         part = case / name
         if part.is_symlink() or part.exists():
             if not part.resolve().is_relative_to(home):
@@ -170,7 +247,11 @@ def run_case(case: Path, root: Path | None = None) -> CaseResult:
     with tempfile.TemporaryDirectory() as tmpname:
         tmp = Path(tmpname)
         try:
-            if (case / "base").is_dir() and (case / "head").is_dir():
+            if (case / "live.json").is_file():
+                mismatches = _run_drift(case, expect, tmp)
+            elif expect.drift_items is not None or expect.controls is not None:
+                mismatches = ["expect.json has drift/controls but the case has no live.json"]
+            elif (case / "base").is_dir() and (case / "head").is_dir():
                 mismatches = _run_delta(case, expect, tmp)
             else:
                 db = tmp / "g.db"

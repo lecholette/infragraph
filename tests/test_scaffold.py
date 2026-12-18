@@ -85,6 +85,7 @@ def test_subcommand_names():
         "impact",
         "exposure",
         "delta",
+        "drift",
         "verify",
         "replay",
     }
@@ -95,7 +96,7 @@ def test_subcommand_names():
     [
         c
         for c in SUBCOMMANDS
-        if c not in ("sync", "map", "slice", "route", "exposure", "impact", "delta", "replay")
+        if c not in ("sync", "map", "slice", "route", "exposure", "impact", "delta", "replay", "drift", "verify")
     ],
 )
 def test_subcommand_not_implemented(command, capsys):

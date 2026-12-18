@@ -1,0 +1,20 @@
+{
+ "account": "111122223333",
+ "drift": {
+  "items": [
+   {
+    "kind": "role",
+    "name": "app",
+    "facet": "identity",
+    "status": "drift"
+   },
+   {
+    "kind": "role",
+    "name": "app",
+    "facet": "attached:aws:policy/AdministratorAccess",
+    "status": "live-only"
+   }
+  ],
+  "exit_code": 1
+ }
+}

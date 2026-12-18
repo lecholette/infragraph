@@ -1,0 +1,28 @@
+{
+ "account": "111122223333",
+ "drift": {
+  "items": [
+   {
+    "kind": "role",
+    "name": "app",
+    "facet": "identity",
+    "status": "match"
+   },
+   {
+    "kind": "role",
+    "name": "ops",
+    "facet": "identity",
+    "status": "live-only"
+   }
+  ],
+  "exit_code": 1
+ },
+ "controls": [
+  {
+   "rule": "ACC001",
+   "identity": "role:ops",
+   "live": "fails",
+   "relation": "differs"
+  }
+ ]
+}

@@ -125,3 +125,76 @@ def test_symlinked_case_dir_leaving_the_replay_root_fails(tmp_path, capsys):
     (tmp_path / "cases" / "c2").symlink_to(real)
     assert main(["replay", str(tmp_path / "cases")]) == 1
     assert "FAIL c2" in capsys.readouterr().out
+
+
+def _drift_case(tmp_path, expect, raw=None):
+    import shutil
+
+    case = tmp_path / "c"
+    shutil.copytree(INCIDENTS / "drift_extra_admin", case)
+    (case / "expect.json").write_text(json.dumps(expect))
+    return case
+
+
+def test_drift_expectation_mismatch_fails(tmp_path):
+    from infragraph_slicer.replay import run_case
+
+    ok = {"account": "111122223333", "drift": {"items": [{"kind": "role", "name": "app", "facet": "identity", "status": "drift"}], "exit_code": 1}}
+    assert run_case(_drift_case(tmp_path, ok)).status == "PASS"
+    import shutil
+
+    shutil.rmtree(tmp_path / "c")
+    bad = {"account": "111122223333", "drift": {"items": [{"kind": "role", "name": "app", "facet": "identity", "status": "match"}], "exit_code": 0}}
+    res = run_case(_drift_case(tmp_path, bad))
+    assert res.status == "FAIL" and len(res.detail) == 2
+
+
+@pytest.mark.parametrize("block", [
+    {"drift": {"items": [{"kind": "role", "name": "a", "facet": "identity", "status": "weird"}]}},
+    {"drift": {"nope": 1}},
+    {"controls": [{"rule": "EXP001", "identity": "role:a"}]},
+    {"account": "12"},
+])
+def test_drift_expectation_validation(tmp_path, block):
+    from infragraph_slicer.replay import ExpectError, load_expectation
+
+    p = tmp_path / "expect.json"
+    p.write_text(json.dumps(block))
+    with pytest.raises(ExpectError):
+        load_expectation(p)
+
+
+def test_drift_expectation_without_live_json_fails(tmp_path):
+    import shutil
+
+    from infragraph_slicer.replay import run_case
+
+    case = _drift_case(tmp_path, {"drift": {"items": []}})
+    (case / "live.json").unlink()
+    assert run_case(case).status == "FAIL"
+
+
+def test_live_json_symlink_leaving_the_case_fails(tmp_path):
+    from infragraph_slicer.replay import run_case
+
+    case = _drift_case(tmp_path, {"account": "111122223333", "drift": {"exit_code": 1}})
+    outside = tmp_path / "outside.json"
+    outside.write_text((case / "live.json").read_text())
+    (case / "live.json").unlink()
+    (case / "live.json").symlink_to(outside)
+    assert run_case(case).status == "FAIL"
+
+
+def test_drift_control_expectation_mismatch_fails(tmp_path):
+    from infragraph_slicer.replay import run_case
+
+    case = tmp_path / "c"
+    shutil.copytree(INCIDENTS / "drift_live_only_selfgrant", case)
+    expect = json.loads((case / "expect.json").read_text())
+    expect["controls"][0]["live"] = "holds"
+    (case / "expect.json").write_text(json.dumps(expect))
+    res = run_case(case)
+    assert res.status == "FAIL" and any("ACC001" in d and "live" in d for d in res.detail)
+    expect["controls"] = [{"rule": "ACC001", "identity": "role:ghost"}]
+    (case / "expect.json").write_text(json.dumps(expect))
+    assert run_case(case).status == "FAIL"

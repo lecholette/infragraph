@@ -1,0 +1,159 @@
+"""`drift` command: load source, get a live IAM snapshot (live read or --from file), compare, render, exit.
+
+Exit codes: 0 no drift and no live-only control failure, 1 drift or a live control failure, 2 could not run.
+`unresolved` and `code-only` alone exit 0 but set `incomplete`, which both renderings state first."""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from . import drift, drift_live
+from .drift import CODE_ONLY, DRIFT, KINDS, LIVE_ONLY, UNRESOLVED, DriftReport
+from .live_model import SnapshotError, parse_snapshot
+from .safe_text import safe_inline, safe_json_dumps
+from .tf_extractor import sync_root
+
+SCHEMA = 1
+MAX_SNAPSHOT_BYTES = drift_live.MAX_OUTPUT_BYTES
+LoadDb = Callable[[str], "tuple[sqlite3.Connection | None, str | None]"]
+
+
+def add_parser(subparsers: argparse._SubParsersAction) -> None:
+    for name, help_text in (
+        ("drift", "compare Terraform source with the deployed IAM state (read-only; docs/drift.md)"),
+        ("verify", "alias of drift"),
+    ):
+        p = subparsers.add_parser(name, help=help_text)
+        p.add_argument("source", metavar="ROOT_OR_DB", help="a Terraform/Terragrunt root directory or a sync database")
+        p.add_argument("--account", type=drift_live.account_arg, default=None,
+                       help="12-digit account id, typed by you (required for a live read; with --from it must match the snapshot)")
+        p.add_argument("--from", dest="from_file", default=None, metavar="SNAPSHOT.json",
+                       help="offline: compare against a saved snapshot, no aws calls")
+        p.add_argument("--profile", default=None)
+        p.add_argument("--region", default=None)
+        p.add_argument("--out", default=".", help="directory for drift-<account>.json (mode 0600)")
+        p.add_argument("--json", dest="as_json", action="store_true", help="stable JSON instead of markdown")
+        p.set_defaults(command="drift")
+
+
+def report_payload(report: DriftReport, origin: str) -> dict[str, Any]:
+    summary = {k: {s.replace("-", "_"): n for s, n in v.items()} for k, v in report.summary().items()}
+    return {
+        "schema": SCHEMA,
+        "account": report.account,
+        "snapshot": {"origin": origin},
+        "incomplete": report.incomplete,
+        "summary": summary,
+        "items": [{"kind": i.kind, "name": i.name, "facet": i.facet, "status": i.status, "detail": i.detail}
+                  for i in report.items],
+        "controls": [{"rule": c.rule, "identity": c.identity, "live": c.live, "source": c.source, "relation": c.relation}
+                     for c in report.controls],
+        "rules": report.rules,
+        "unplaced": [{"kind": k, "name": n} for k, n in report.unplaced],
+        "unattributed": report.unattributed,
+        "exit": report.exit_code,
+    }
+
+
+def render_json(report: DriftReport, origin: str) -> str:
+    return safe_json_dumps(report_payload(report, origin), indent=2, sort_keys=True) + "\n"
+
+
+def render_markdown(report: DriftReport, origin: str) -> str:
+    s = safe_inline
+    lines = [f"# Drift: account {s(report.account)} ({origin} snapshot)", ""]
+    verdict = "DRIFT FOUND" if report.exit_code else "no drift found"
+    lines.append(f"Result: {verdict}." + (" INCOMPLETE: some values are unresolved, code-only or unplaced; that is not a clean bill." if report.incomplete else ""))
+    lines += ["", "## Summary", "", "| kind | match | drift | live-only | code-only | unresolved |", "|---|---|---|---|---|---|"]
+    for kind, row in report.summary().items():
+        lines.append(f"| {kind} | " + " | ".join(str(row[x]) for x in ("match", "drift", "live-only", "code-only", "unresolved")) + " |")
+    lines += ["", "## Controls (ACC001 self-escalation, ACC002 workload credentials)", ""]
+    for rule in drift.CONTROL_RULES:
+        r = report.rules.get(rule, {"live": "holds", "relation": "same"})
+        lines.append(f"- {rule}: live {r['live']}, versus source {r['relation']}")
+    bad = [c for c in report.controls if c.live != "holds" or c.relation != "same"]
+    if bad:
+        lines.append("")
+        for c in bad:
+            lines.append(f"  - {s(c.rule)} {s(c.identity)}: live {s(c.live)}, source {s(c.source)} ({s(c.relation)})")
+    notable = [i for i in report.items if i.status != "match"]
+    lines += ["", "## Items that are not a match", ""]
+    if not notable:
+        lines.append("None.")
+    for i in notable:
+        lines.append(f"- {s(i.status)} {s(i.kind)} {s(i.name)} [{s(i.facet)}] {s(i.detail)}".rstrip())
+    if report.unplaced:
+        lines += ["", "## Unplaced source identities (account or name unresolved)", ""]
+        lines += [f"- {s(k)} {s(n)}" for k, n in report.unplaced]
+    return "\n".join(lines) + "\n"
+
+
+def _fail(msg: str) -> int:
+    print(f"error: {safe_inline(msg)}", file=sys.stderr)
+    return 2
+
+
+def _read_snapshot_file(path: str) -> Any:
+    p = Path(path)
+    if p.stat().st_size > MAX_SNAPSHOT_BYTES:
+        raise SnapshotError("snapshot file is larger than 64 MiB")
+    try:
+        return json.loads(p.read_text())
+    except ValueError as exc:
+        raise SnapshotError(f"snapshot is not valid JSON ({exc})") from None
+
+
+def _open_source(source: str, load_db: LoadDb, tmp: Path) -> sqlite3.Connection | None:
+    from . import store
+
+    p = Path(source)
+    if p.is_dir():
+        db = tmp / "source.db"
+        sync_root(p, db)
+        return store.connect(db)
+    if p.is_file():
+        conn, _root = load_db(source)
+        return conn
+    print(f"error: not a directory or database: {safe_inline(source)}", file=sys.stderr)
+    return None
+
+
+def cmd(args: argparse.Namespace, load_db: LoadDb) -> int:
+    try:
+        if args.from_file:
+            origin = "file"
+            raw = _read_snapshot_file(args.from_file)
+            snapshot = parse_snapshot(raw, args.account)
+        else:
+            if not args.account:
+                return _fail("--account <12-digit id> is required for a live read")
+            origin = "live"
+            raw = drift_live.fetch_snapshot(args.account, args.profile, args.region)
+            path = drift_live.write_snapshot(raw, args.out, args.account)
+            print(f"snapshot written (mode 0600, contains policy text): {safe_inline(path)}", file=sys.stderr)
+            snapshot = parse_snapshot(raw, args.account)
+    except (drift_live.DriftRunError, SnapshotError, OSError) as exc:
+        return _fail(str(exc))
+    with tempfile.TemporaryDirectory() as tmpname:
+        try:
+            conn = _open_source(args.source, load_db, Path(tmpname))
+        except Exception as exc:  # noqa: BLE001 - CLI boundary: a source that will not sync is exit 2
+            return _fail(f"cannot load source: {exc}")
+        if conn is None:
+            return 2
+        try:
+            report = drift.run(conn, snapshot, snapshot.account)
+        except sqlite3.DatabaseError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return _fail(f"drift comparison failed: {type(exc).__name__}: {exc}")
+        finally:
+            conn.close()
+    print(render_json(report, origin) if args.as_json else render_markdown(report, origin), end="")
+    return report.exit_code

@@ -1,0 +1,58 @@
+# drift: source versus deployed IAM (read-only)
+
+```
+infragraph-slicer drift <root-or-db> --account <12-digit> [--profile P] [--region R] [--out DIR] [--json]
+infragraph-slicer drift <root-or-db> --from <snapshot.json> [--account <12-digit>] [--json]
+```
+
+`verify` is an alias of `drift`. `<root-or-db>` is a Terraform/Terragrunt root (synced to a temp database) or an
+existing sync database.
+
+## What it reads
+
+Live mode makes exactly two calls, as argv lists with no shell, and nothing else:
+
+1. `aws sts get-caller-identity --output json`
+2. `aws iam get-account-authorization-details --output json`
+
+You type `--account`. If the caller's account differs, the run stops with exit 2 and the IAM call is never made.
+The subprocess gets a scrubbed environment (PATH, HOME, the AWS credential/profile/region/SSO/CA variables);
+`AWS_ENDPOINT_URL*` is always stripped. Timeouts: 30s and 180s. Output over 64 MiB is refused. The permission
+needed is `iam:GetAccountAuthorizationDetails` (in SecurityAudit and ReadOnlyAccess).
+
+The raw response is saved to `<out>/drift-<account>.json`, mode 0600. It contains full policy text: treat it as
+sensitive and keep `--out` out of version control. `--from` re-reads that file and makes no aws call at all.
+
+## What it compares
+
+For the account's roles, users, groups and customer-managed policies: trust policy (roles), inline policies,
+attached managed policies, permissions boundary, path, and customer policy documents. Documents are compared
+semantically (URL-decoded; statement order, single versus list, action case, `*` versus `{"AWS":"*"}` ignored).
+AWS-managed policies are compared by attachment ARN only.
+
+Status per item: `match`, `drift`, `live-only`, `code-only`, `unresolved`. A source value that sync could not
+resolve is `unresolved`, never `match`. Identities whose account or name is unresolved are listed as `unplaced`.
+
+## Controls
+
+ACC001 (identity can grant itself more access) and ACC002 (workload can reach broader credentials) run on the live
+snapshot through the same code as `exposure`: the live data is rendered into the node shapes the extractor
+produces. Each row says whether the control holds live and whether that differs from source. A `possible` result
+is `unresolved`, never `holds`.
+
+## Exit codes and output
+
+- 0: no drift and no live-only control failure.
+- 1: an identity is `drift` or `live-only`, a control fails live but not in source, or a control differs.
+- 2: could not run (missing aws CLI, auth error, AccessDenied, account mismatch, bad snapshot or source).
+
+`unresolved` and `code-only` alone exit 0 but mark the report INCOMPLETE (`"incomplete": true` in JSON), because a
+clean exit with unresolved values is not a clean bill. JSON is `schema: 1`: account, snapshot.origin,
+incomplete, summary (per kind: match, drift, live_only, code_only, unresolved), items, controls, rules,
+unplaced, unattributed, exit.
+
+## Limits
+
+- Group membership is not compared between source and live as a facet (it is used for the live controls).
+- Instance profiles, S3/KMS resource policies, security groups and SCPs are out of scope (v7.1).
+- If any source side is unresolved the item is `unresolved` even when the known part already differs.

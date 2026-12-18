@@ -1,0 +1,14 @@
+{
+ "account": "111122223333",
+ "drift": {
+  "items": [
+   {
+    "kind": "role",
+    "name": "app",
+    "facet": "identity",
+    "status": "match"
+   }
+  ],
+  "exit_code": 0
+ }
+}

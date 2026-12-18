@@ -3,7 +3,7 @@
 Pure functions over what sync stored (stack metadata and provider nodes). Nothing here reads a file, calls AWS or
 decides what is secret: values arrive already scrubbed by the sensitivity closure, and a value that was never
 resolved stays UNRESOLVED instead of being guessed. `sync` is static; whether the account really is the one these
-files name is a separate live check (`verify`), which sync never runs."""
+files name is a separate read-only live check (`drift`, alias `verify`), which sync never runs."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 
 VERIFICATION = {
     "live_verified": False,
-    "note": "static answer from the files; sync never calls AWS. Whether the account and region are really in use is a separate live check (verify), not run here",
+    "note": "static answer from the files; sync never calls AWS. Whether the account and region are really in use is a separate read-only live check: run `infragraph-slicer drift <root> --account <id>` (not run here)",
 }
 
 _ACCOUNT_RE = re.compile(r"^\d{12}$")
