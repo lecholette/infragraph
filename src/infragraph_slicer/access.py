@@ -927,7 +927,8 @@ def _host(text: str) -> str:
 
 
 def _federated_trusts(graph: "_Graph", role: "NodeRecord", raw: iam.Statement, res: iam.Statement) -> list[FederatedTrust]:
-    if res.effect_unknown or res.effect.strip().lower() != "allow":
+    # A resolved Deny is no trust; an unresolved Effect may be Allow, so the source stays, as possible.
+    if not res.effect_unknown and res.effect.strip().lower() != "allow":
         return []
     # The same IAM wildcard matcher ACC001 uses: `sts:AssumeRoleWith*` covers web identity; unknown actions may.
     cover = max(_action_cover(res, a) for a in _WEB_IDENTITY_ACTIONS)
@@ -972,7 +973,7 @@ def _federated_trusts(graph: "_Graph", role: "NodeRecord", raw: iam.Statement, r
         else:
             kind = "oidc"
         out.append(FederatedTrust(role.id, kind, provider, sub_values, state if kind != "saml" else SUB_SCOPED,
-                                  auds, res.file, res.line, possible=not known or cover is Level.POSSIBLE))
+                                  auds, res.file, res.line, possible=not known or cover is Level.POSSIBLE or res.effect_unknown))
     return out
 
 
@@ -2228,7 +2229,7 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
                                 + (" (possible: the role is named by a literal that may match several identities or an unknown account)" if link_possible else ""))
             else:
                 w_hop = HopSpec(W.id, ci.file, ci.line, f"CI job of GitHub Actions ({ci_subject(ci)}) assumes {safe_inline(aid, 120)} through OIDC provider {safe_inline(ci.provider, 120)}"
-                                + (" (possible: the sub condition or provider is not resolved)" if link_possible else ""))
+                                + (" (possible: the trust statement, its sub condition or the provider is not resolved)" if link_possible else ""))
             if rA.credential_hops:
                 hops = sorted(rA.credential_hops.values(), key=lambda h: h.node.id)
                 path = [w_hop] + [HopSpec(h.node.id, h.node.file, h.node.start_line,

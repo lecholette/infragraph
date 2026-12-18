@@ -416,3 +416,25 @@ def test_sub_key_with_an_unresolved_host_is_unresolved_not_missing(tmp_path):
     assert t.sub_state == "unresolved"
     [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
     assert f.confidence == "possible"
+
+
+def _effect_trust(effect: str) -> str:
+    return ('jsonencode({Version="2012-10-17", Statement=[{Effect=' + effect + ', Principal={Federated="' + PROVIDER
+            + '"}, Action="sts:AssumeRoleWithWebIdentity"}]})')
+
+
+def test_unresolved_effect_keeps_the_federated_trust_as_possible(tmp_path):
+    tf = 'variable "eff" {}\n' + _role("ci", _effect_trust("var.eff"), S3_READ) + CI_ASSUMES + ADMIN
+    db = _sync(tmp_path, tf)
+    [t] = _trusts(db)
+    assert t.kind == "github_oidc" and t.possible and t.sub_state == "missing"
+    [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
+    assert f.anchor == "aws_iam_role.ci" and f.confidence == "possible"
+    admin = [f for f in _acc002(db, "aws_iam_role.ci") if f.access["target"] == "aws_iam_role.admin"]
+    assert admin and all(f.confidence == "possible" for f in admin)
+
+
+def test_resolved_deny_is_not_a_federated_trust(tmp_path):
+    db = _sync(tmp_path, _role("ci", _effect_trust('"Deny"'), S3_READ) + CI_ASSUMES + ADMIN)
+    assert not _trusts(db)
+    assert "EXP008" not in _rules(db, "aws_iam_role.ci") and not _acc002(db, "aws_iam_role.ci")
