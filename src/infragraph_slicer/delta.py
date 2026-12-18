@@ -163,6 +163,12 @@ def incomplete_files(base_conn: sqlite3.Connection, head_conn: sqlite3.Connectio
     in a file that still has resources at head. A vanished file reads as resolved findings otherwise."""
     head_failed = _failed_files(head_conn)
     base_failed = _failed_files(base_conn)
+    # A file that fails to parse with identical bytes on both sides contributes nothing to either graph,
+    # so it cannot make the diff of everything else untrustworthy. An edited one still can.
+    base_hash, head_hash = store.get_files(base_conn), store.get_files(head_conn)
+    same = {f for f in head_failed & base_failed if f in base_hash and base_hash.get(f) == head_hash.get(f)}
+    head_failed -= same
+    base_failed -= same
     return sorted(head_failed | _files_with_nodes(head_conn, base_failed))
 
 
@@ -257,6 +263,11 @@ def _port_key(
     return (rule.sg, rule.sg_instance, rule.from_port, rule.to_port)
 
 
+def _unresolved_identity(rule: IngressRule) -> tuple[object, ...]:
+    """An unresolved source is the same one only if its port AND what it could not resolve match."""
+    return (_port_key(rule), rule.unresolved_attr, rule.unresolved_value)
+
+
 def _port_classes(
     rules: list[IngressRule],
 ) -> dict[tuple[str, str, int | None, int | None], str]:
@@ -315,10 +326,10 @@ def _ingress_widening(
             widening = True
     # A source that was resolved (or absent) at base and is unresolved at head is a possible widening:
     # unresolved never reads as safe, so it is listed and trips --fail-on widening.
-    base_unresolved = {_port_key(rule) for rule in base_rules if rule.unresolved_attr}
+    base_unresolved = {_unresolved_identity(rule) for rule in base_rules if rule.unresolved_attr}
     newly_unresolved = tuple(
         rule for rule in head_rules
-        if rule.unresolved_attr and _port_key(rule) not in base_unresolved
+        if rule.unresolved_attr and _unresolved_identity(rule) not in base_unresolved
     )
     if newly_unresolved:
         widening = True

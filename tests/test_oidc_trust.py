@@ -165,7 +165,7 @@ def test_aud_only_condition_is_not_a_sub(tmp_path):
     assert "EXP008" in _rules(db, "aws_iam_role.ci")
 
 
-def test_unresolved_sub_is_not_flagged_and_not_scoped(tmp_path):
+def test_unresolved_sub_is_flagged_possible_and_not_scoped(tmp_path):
     tf = 'variable "repo" {}\n' + _role("ci", _gh_trust('"token.actions.githubusercontent.com:sub"=var.repo'))
     db = _sync(tmp_path, tf)
     conn = store.connect(db)
@@ -173,7 +173,29 @@ def test_unresolved_sub_is_not_flagged_and_not_scoped(tmp_path):
         [t] = access.federated_trusts(_Graph(conn))
     finally:
         conn.close()
-    assert t.sub_state == "unresolved" and "EXP008" not in _rules(db, "aws_iam_role.ci")
+    assert t.sub_state == "unresolved"
+    [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
+    assert f.confidence == "possible" and f.anchor == "aws_iam_role.ci"
+
+
+def test_sub_built_from_unset_var_is_flagged_possible(tmp_path):
+    tf = 'variable "org" {}\n' + _role("ci", _gh_trust('"token.actions.githubusercontent.com:sub"="repo:${var.org}/*"'), S3_READ)
+    [f] = [f for f in _findings(_sync(tmp_path, tf)) if f.rule_id == "EXP008"]
+    assert f.confidence == "possible"
+
+
+def test_null_operator_on_sub_does_not_pin_the_subject(tmp_path):
+    trust = ('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Federated="' + PROVIDER
+             + '"}, Action="sts:AssumeRoleWithWebIdentity", Condition={Null={"token.actions.githubusercontent.com:sub"="false"}}}]})')
+    db = _sync(tmp_path, _role("ci2", trust, S3_READ))
+    [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
+    assert f.anchor == "aws_iam_role.ci2" and f.confidence == "confirmed"
+
+
+def test_prefix_wildcard_in_the_org_segment_is_a_wildcard_sub(tmp_path):
+    for sub in ("repo:acme*", "repo:ac?e/app"):
+        db = _sync(tmp_path, _role("ci3", _gh_trust(f'"token.actions.githubusercontent.com:sub"="{sub}"'), S3_READ))
+        assert "EXP008" in _rules(db, "aws_iam_role.ci3"), sub
 
 
 def test_irsa_without_sub_is_flagged_naming_the_cluster_provider(tmp_path):
@@ -277,3 +299,18 @@ def test_coverage_has_a_meaning_for_every_access_gap_question(tmp_path, capsys):
     assert main(["coverage", "--db", str(db), "--format", "json"]) == 0
     causes = {c["cause"] for c in json.loads(capsys.readouterr().out)["access_gaps"]["by_cause"]}
     assert "access_workload_role_unresolved" in causes
+
+
+def test_host_exemption_needs_a_boundary_so_prefixed_keys_stay_secret(tmp_path):
+    for key in ("ci-token.actions.githubusercontent.com:sub", "auth-token.actions.githubusercontent.com:sub",
+                "my_token.actions.githubusercontent.com:sub", "token.actions.githubusercontent.com.evil:sub"):
+        assert sensitivity.key_is_secret(key, "x"), key
+    assert not sensitivity.key_is_secret("token.actions.githubusercontent.com:sub", "x")
+
+
+def test_prefixed_oidc_looking_key_is_redacted_end_to_end(tmp_path, capsys):
+    tf = 'locals {\n  cfg = {\n    "ci-token.actions.githubusercontent.com:sub" = "Zq9xRealSecretValue77"\n  }\n}\n'
+    db = _sync(tmp_path, tf)
+    assert main(["show", "--db", str(db), "local.cfg"]) == 0
+    assert "Zq9xRealSecretValue77" not in capsys.readouterr().out
+    assert b"Zq9xRealSecretValue77" not in db.read_bytes()

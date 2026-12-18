@@ -182,6 +182,9 @@ def test_catalog_has_the_new_ids():
     ("ESC-LAMBDA-CODE", "lambda:UpdateFunctionCode"), ("ESC-SSM-RUN", "ssm:SendCommand"),
     ("ESC-INSTANCE-PROFILE-SWAP", "ec2:AssociateIamInstanceProfile"), ("ESC-DETACH-POLICY", "iam:DetachRolePolicy"),
     ("ESC-CODEBUILD-RUN", "codebuild:StartBuild"),
+    # putting a boundary only restricts; deleting one matters only if a boundary exists: neither proves more access
+    ("ESC-BOUNDARY", "iam:PutRolePermissionsBoundary"), ("ESC-BOUNDARY", "iam:PutUserPermissionsBoundary"),
+    ("ESC-BOUNDARY", "iam:DeleteRolePermissionsBoundary"), ("ESC-BOUNDARY", "iam:DeleteUserPermissionsBoundary"),
 ])
 def test_paths_that_depend_on_what_the_target_holds_are_never_certain(tmp_path, eid, action):
     conn = store.connect(_sync(tmp_path, _role("r", "lambda.amazonaws.com") + _policy("r", json.dumps([action]))))
@@ -193,9 +196,9 @@ def test_paths_that_depend_on_what_the_target_holds_are_never_certain(tmp_path, 
 
 
 def test_certain_entries_stay_certain_on_a_star_resource(tmp_path):
-    conn = store.connect(_sync(tmp_path, _role("r", "lambda.amazonaws.com") + _policy("r", '["iam:DeleteRolePermissionsBoundary"]')))
+    conn = store.connect(_sync(tmp_path, _role("r", "lambda.amazonaws.com") + _policy("r", '["iam:PutRolePolicy"]')))
     try:
-        res = [r for r in access.escalation_results(_Graph(conn)) if r.entry.id == "ESC-BOUNDARY"]
+        res = [r for r in access.escalation_results(_Graph(conn)) if r.entry.id == "ESC-PUT-POLICY"]
     finally:
         conn.close()
     assert len(res) == 1 and res[0].possible is False

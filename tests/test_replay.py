@@ -103,3 +103,25 @@ def test_pending_case_that_still_mismatches_is_not_a_failure(tmp_path, capsys):
 
 def test_empty_dir_is_exit_2(tmp_path):
     assert main(["replay", str(tmp_path)]) == 2
+
+
+def test_symlink_out_of_the_case_dir_fails_instead_of_syncing_the_outside_tree(tmp_path, capsys):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "main.tf").write_text('resource "aws_s3_bucket" "b" {\n  bucket = "b"\n}\n')
+    case = tmp_path / "cases" / "c1"
+    case.mkdir(parents=True)
+    (case / "tf").symlink_to(outside)
+    (case / "expect.json").write_text(json.dumps({"findings": []}))
+    assert main(["replay", str(tmp_path / "cases")]) == 1
+    assert "FAIL c1: path leaves the case directory" in capsys.readouterr().out
+
+
+def test_symlinked_case_dir_leaving_the_replay_root_fails(tmp_path, capsys):
+    real = tmp_path / "elsewhere" / "c2"
+    real.mkdir(parents=True)
+    (real / "expect.json").write_text(json.dumps({"findings": []}))
+    (tmp_path / "cases").mkdir()
+    (tmp_path / "cases" / "c2").symlink_to(real)
+    assert main(["replay", str(tmp_path / "cases")]) == 1
+    assert "FAIL c2" in capsys.readouterr().out

@@ -50,7 +50,9 @@ NON_SECRET_KEYS = frozenset({"http_tokens"})
 _OIDC_CONDITION_KEY_RE = re.compile(
     r"^(?:\$\{[^}]*\}|[A-Za-z0-9.-]+\.[A-Za-z0-9-]+(?:/[A-Za-z0-9._/-]+)?):(?:sub|aud|amr|iss|azp|oaud)$"
 )
-_GITHUB_OIDC_HOST_RE = re.compile(r"token\.actions\.githubusercontent\.com", re.IGNORECASE)
+# The host must stand alone: `ci-token.actions...` or `token.actions....evil` are other names and stay judged.
+_GITHUB_OIDC_HOST_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])token\.actions\.githubusercontent\.com(?![A-Za-z0-9_-]|\.[A-Za-z0-9])", re.IGNORECASE)
 # raw expression text only: bare object keys (`pass`, `pwd`, `creds`, `db_pass`) have no anchor inside a larger text
 _RAW_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(?:pass|pwd|creds?)(?![A-Za-z0-9])", re.IGNORECASE)
 # IAM action and ARN literals name a service, not a secret: `secretsmanager:*`, `arn:...:secret:*`, `sts:ExternalId`

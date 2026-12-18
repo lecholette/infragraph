@@ -218,3 +218,36 @@ def test_unresolved_on_both_sides_is_not_new_widening(tmp_path: Path) -> None:
     base = _db_for(_tree(tmp_path / "b", {"main.tf": SG_BASE % "[var.c]"}), tmp_path / "b.db")
     head = _db_for(_tree(tmp_path / "h", {"main.tf": SG_BASE % "[var.c]"}), tmp_path / "h.db")
     assert _delta_payload(base, head)["widening"] is False
+
+
+SG_HEAD = SG_BASE.replace("%s", "[var.c1]") + (
+    'resource "aws_security_group_rule" "in2" {\n  type = "ingress"\n'
+    "  security_group_id = aws_security_group.app.id\n  from_port = 443\n  to_port = 443\n"
+    '  protocol = "tcp"\n  cidr_blocks = [var.c2]\n}\n'
+)
+
+
+def test_second_unresolved_source_on_same_port_is_new_widening(tmp_path: Path) -> None:
+    base = _db_for(_tree(tmp_path / "b", {"main.tf": SG_BASE % "[var.c1]"}), tmp_path / "b.db")
+    head = _db_for(_tree(tmp_path / "h", {"main.tf": SG_HEAD}), tmp_path / "h.db")
+    payload = _delta_payload(base, head)
+    assert payload["widening"] is True
+    assert [r["source"] for r in payload["unresolved_sg_rules"]] == ["aws_security_group_rule.in2"]
+    assert _delta_cli(base, head, "--fail-on", "widening") == 1
+
+
+BAD_TF = 'resource "aws_x" "a" {  = = \n'
+
+
+def test_unchanged_unparseable_file_does_not_block_delta(tmp_path: Path) -> None:
+    base = _db_for(_tree(tmp_path / "b", {"main.tf": SG_BASE % '["10.0.0.0/8"]', "bad.tf": BAD_TF}), tmp_path / "b.db")
+    head = _db_for(_tree(tmp_path / "h", {"main.tf": SG_BASE % '["0.0.0.0/0"]', "bad.tf": BAD_TF}), tmp_path / "h.db")
+    assert _delta_payload(base, head)["widening"] is True
+    assert _delta_cli(base, head, "--fail-on", "widening") == 1
+
+
+def test_changed_unparseable_file_still_blocks_delta(tmp_path: Path, capsys) -> None:
+    base = _db_for(_tree(tmp_path / "b", {"main.tf": BUCKET, "bad.tf": BAD_TF}), tmp_path / "b.db")
+    head = _db_for(_tree(tmp_path / "h", {"main.tf": BUCKET, "bad.tf": BAD_TF + "# edited\n"}), tmp_path / "h.db")
+    assert _delta_cli(base, head) == 2
+    assert "bad.tf" in capsys.readouterr().err

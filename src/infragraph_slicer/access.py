@@ -891,7 +891,10 @@ def _condition_entries(conditions: Any) -> list[tuple[str, str, list[str]]]:
 
 def _sub_is_wildcard(value: str) -> bool:
     v = value.strip()
-    return v.startswith("*") or v.startswith("repo:*") or v.startswith("system:serviceaccount:*")
+    if v.startswith("*") or v.startswith("repo:*") or v.startswith("system:serviceaccount:*"):
+        return True
+    # `repo:acme*` also matches `acme-evil/...`: a wildcard before the org/repo separator is not org-scoped.
+    return v.startswith("repo:") and any(c in v.split("/", 1)[0] for c in "*?")
 
 
 def _federated_provider(graph: "_Graph", role: "NodeRecord", principal: str) -> str | None:
@@ -926,7 +929,8 @@ def _federated_trusts(graph: "_Graph", role: "NodeRecord", raw: iam.Statement, r
         return []
     entries = _condition_entries(res.conditions)
     subs = [(op, key, vals) for op, key, vals in entries if key.lower().endswith(":sub")]
-    positive = [(op, key, vals) for op, key, vals in subs if "not" not in op.lower()]
+    # A Null check only tests that the key is present; it does not pin which subject. Negations pin nothing either.
+    positive = [(op, key, vals) for op, key, vals in subs if "not" not in op.lower() and not op.lower().endswith("null")]
     sub_values = tuple(v for _o, _k, vals in positive for v in vals)
     auds = tuple(v for _o, k, vals in entries if k.lower().endswith(":aud") for v in vals)
     if res.conditions_unknown or any("${" in v for v in sub_values):
@@ -1917,6 +1921,15 @@ class _Linked:
     literal: str = ""  # a literal that matched nothing (for the settle command)
 
 
+_BARE_REF_RE = re.compile(r"^\$\{\s*[A-Za-z_][\w.\[\]\"*-]*\s*\}$")
+
+
+def _bare_reference(raw: Any) -> bool:
+    """The attribute is one plain reference (`aws_iam_role.a.arn`), not a conditional or an interpolation."""
+    parts = [v for d in raw if isinstance(d, dict) for k, v in d.items() if k in ("name", "arn")] if isinstance(raw, list) else [raw]
+    return bool(parts) and all(isinstance(p, str) and _BARE_REF_RE.match(p.strip()) is not None for p in parts)
+
+
 def _literal_values(graph: "_Graph", node: "NodeRecord", attr: str) -> tuple[list[str], str]:
     """Every string the attribute can be, looking inside blocks (a launch template's iam_instance_profile {name/arn});
     the second item is why a part of it could not be read."""
@@ -1982,14 +1995,25 @@ def _link_workloads(graph: "_Graph", ag: AccessGraph) -> None:
         if attr not in node.attrs:
             return out
         targets = graph.resolved_targets(node, (attr,))
+        foreign: list[str] = []
         for t in targets:
             if t.id in ag.identities:
                 out.roles[t.id] = False
             elif t.type == "aws_iam_instance_profile":
                 out.profiles[t.id] = False
-        if targets:
+            else:
+                foreign.append(t.id)  # a data source or another type: not a role the code defines
+        bare = _bare_reference(node.attrs[attr])
+        if targets and bare and not foreign:
             return out
+        if targets and not bare:
+            # a conditional or interpolation naming a role in one branch: that link is possible, and what the
+            # other branches can be is read below, never dropped.
+            out.roles = {rid: True for rid in out.roles}
+            out.profiles = {pid: True for pid in out.profiles}
         lits, why = _literal_values(graph, node, attr)
+        if foreign:
+            why = f"{safe_inline(', '.join(foreign), 120)} is not a role or instance profile defined in the code"
         if why:
             out.unresolved = why
         for lit in lits:

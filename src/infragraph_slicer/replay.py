@@ -144,7 +144,25 @@ def _run_delta(case: Path, expect: Expectation, tmp: Path) -> list[str]:
     return mismatches
 
 
-def run_case(case: Path) -> CaseResult:
+def _escapes(case: Path, root: Path | None) -> list[str]:
+    """Case paths (the case dir itself, expect.json, tf/, base/, head/) that resolve outside where they belong,
+    so a symlink cannot make replay sync and report on a tree outside the case."""
+    bad: list[str] = []
+    if root is not None and not case.resolve().is_relative_to(root.resolve()):
+        bad.append(case.name)
+    home = case.resolve()
+    for name in ("expect.json", "tf", "base", "head"):
+        part = case / name
+        if part.is_symlink() or part.exists():
+            if not part.resolve().is_relative_to(home):
+                bad.append(name)
+    return bad
+
+
+def run_case(case: Path, root: Path | None = None) -> CaseResult:
+    out = _escapes(case, root)
+    if out:
+        return CaseResult(case.name, "FAIL", [f"path leaves the case directory (symlink?): {safe_inline(', '.join(out))}"])
     try:
         expect = load_expectation(case / "expect.json")
     except ExpectError as exc:
@@ -192,7 +210,7 @@ def cmd(args: argparse.Namespace) -> int:
         return 2
     failed = 0
     for case in cases:
-        result = run_case(case)
+        result = run_case(case, root)
         failed += result.failed
         tail = f": {'; '.join(result.detail)}" if result.detail else ""
         print(f"{result.status} {safe_inline(result.case)}{tail}")

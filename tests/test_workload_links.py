@@ -123,3 +123,31 @@ def test_launch_template_literal_profile_links(tmp_path):
 @pytest.mark.parametrize("value", ["fn", "my-fn_1"])
 def test_function_name_command_accepts_plain_names(value):
     assert access.gap_cmd(Q.WORKLOAD_ROLE_UNRESOLVED, value, "lambda")[:4] == ("aws", "lambda", "get-function-configuration", "--function-name")  # pyright: ignore[reportOptionalSubscript]
+
+
+COND = ('variable "r" {\n  type = string\n}\nvariable "o" {\n  type = string\n}\n'
+        'resource "aws_lambda_function" "cond" {\n  function_name = "cond"\n'
+        '  role = var.r == "" ? aws_iam_role.a.arn : var.o\n}\n')
+VIA_DATA = ('data "aws_iam_role" "ext" {\n  name = "ext"\n}\n'
+            'resource "aws_lambda_function" "viadata" {\n  function_name = "viadata"\n  role = data.aws_iam_role.ext.arn\n}\n')
+PURE = 'resource "aws_lambda_function" "pure" {\n  function_name = "pure"\n  role = aws_iam_role.a.arn\n}\n'
+
+
+def test_conditional_role_with_unresolved_branch_gets_a_gap_and_a_possible_link(tmp_path):
+    tf = _tf(COND)
+    assert [g.resource for g in _gaps(tmp_path, tf)] == ["aws_lambda_function.cond"]
+    (tmp_path / "two").mkdir()
+    [f] = _acc2(tmp_path / "two", tf)
+    assert f.anchor == "aws_lambda_function.cond" and f.confidence == "possible"
+
+
+def test_data_source_role_gets_a_gap(tmp_path):
+    [g] = _gaps(tmp_path, _tf(VIA_DATA))
+    assert g.resource == "aws_lambda_function.viadata" and "data.aws_iam_role.ext" in g.why_unresolved
+
+
+def test_plain_reference_to_a_role_has_no_gap_and_stays_confirmed(tmp_path):
+    assert _gaps(tmp_path, _tf(PURE)) == []
+    (tmp_path / "two").mkdir()
+    [f] = _acc2(tmp_path / "two", _tf(PURE))
+    assert f.confidence == "confirmed"
