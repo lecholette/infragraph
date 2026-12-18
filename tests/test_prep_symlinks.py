@@ -219,3 +219,16 @@ def test_reused_checkout_is_swept_and_pre_sweep_markers_are_rebuilt(tmp_path: Pa
     marker.write_text(json.dumps(info))
     _out3, report3 = _prepare(tmp_path, repo)
     assert report3["commits"][0]["reused"] is False
+
+
+@pytest.mark.parametrize("method", ["archive", "full"])
+def test_dangling_in_repo_link_is_reported_and_not_left_in_the_tree(tmp_path: Path, method: str) -> None:
+    repo = _repo(tmp_path, {"modules/a/gone.tf": "./../common/./missing.tf", "modules/a/ok.tf": "./../common/shared.tf"})
+    out, report = _prepare(tmp_path, repo, method)
+    notes = report["commits"][0]["symlink_diagnostics"]
+    assert [(n["link"], n["code"]) for n in notes] == [("modules/a/gone.tf", modules_prep.LINK_DANGLING)]
+    dest = _dest(report)
+    assert not os.path.lexists(dest / "modules" / "a" / "gone.tf")
+    assert (dest / "modules" / "a" / "ok.tf").read_text() == SHARED  # "./" segments resolve like the plain form
+    conn = _sync(tmp_path, out)
+    assert _unreadable(conn) == 0 and _complete(conn)

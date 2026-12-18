@@ -519,19 +519,37 @@ def _link_text(clone: Path, commit: str, path: str) -> str | None:
     return done.stdout if done.returncode == 0 and len(done.stdout) <= 4096 else None
 
 
+def _read_link(clone: Path, commit: str, path: str) -> tuple[str, list[str]]:
+    """(problem code or "", target path segments) of the committed link at `path`; an absolute target is a problem."""
+    text = _link_text(clone, commit, path)
+    if not text:
+        return LINK_UNREADABLE, []
+    if text.startswith("/"):
+        return LINK_ABSOLUTE, []
+    return "", text.split("/")
+
+
+def _target_needs(tree: Tree, cur: list[str]) -> tuple[str, set[str]]:
+    """What a resolved in-repo path needs checked out: a directory itself, a file its parent; missing is dangling."""
+    final = "/".join(cur)
+    if final in tree.dirs:
+        return "", {final}
+    if final in tree.sizes:
+        return "", {"/".join(cur[:-1])}
+    return LINK_DANGLING, set()
+
+
 def _resolve_link(clone: Path, tree: Tree, commit: str, link: str) -> tuple[str, set[str], str]:
     """Follow one committed symlink inside the repository tree of `commit`: (problem code or "", directories the
     result needs, resolved in-repo path). Only blob contents of that commit are read; the host filesystem is never
     consulted, and a target that leaves the repository or is absolute is a problem, not a path."""
     needs: set[str] = set()
     cur = link.split("/")[:-1]
-    text = _link_text(clone, commit, link)
+    code, parts = _read_link(clone, commit, link)
+    if code:
+        return code, needs, ""
+    pending = deque(parts)
     hops = 1
-    if not text:
-        return LINK_UNREADABLE, needs, ""
-    if text.startswith("/"):
-        return LINK_ABSOLUTE, needs, ""
-    pending = deque(text.split("/"))
     while pending:
         part = pending.popleft()
         if part in ("", "."):
@@ -542,27 +560,17 @@ def _resolve_link(clone: Path, tree: Tree, commit: str, link: str) -> tuple[str,
             cur.pop()
             continue
         cur.append(part)
-        here = "/".join(cur)
-        if here in tree.links:
-            hops += 1
-            if hops > MAX_LINK_HOPS:
-                return LINK_TOO_DEEP, needs, ""
-            nxt = _link_text(clone, commit, here)
-            if not nxt:
-                return LINK_UNREADABLE, needs, ""
-            if nxt.startswith("/"):
-                return LINK_ABSOLUTE, needs, ""
-            needs.add("/".join(cur[:-1]))
-            cur.pop()
-            pending.extendleft(reversed(nxt.split("/")))
-    final = "/".join(cur)
-    if final in tree.dirs:
-        needs.add(final)
-    elif final in tree.sizes:
-        needs.add("/".join(cur[:-1]))
-    else:
-        return LINK_DANGLING, needs, final
-    return "", needs, final
+        if "/".join(cur) not in tree.links:
+            continue
+        hops += 1
+        code, parts = (LINK_TOO_DEEP, []) if hops > MAX_LINK_HOPS else _read_link(clone, commit, "/".join(cur))
+        if code:
+            return code, needs, ""
+        cur.pop()
+        needs.add("/".join(cur))
+        pending.extendleft(reversed(parts))
+    code, target = _target_needs(tree, cur)
+    return code, needs | target, "/".join(cur)
 
 
 def close_symlinks(clone: Path, tree: Tree, commit: str, dirs: list[str], full: bool = False) -> tuple[list[str], list[tuple[str, str]], list[str]]:
