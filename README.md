@@ -148,6 +148,17 @@ infragraph-slicer drift graph.db --account 123456789012 --profile my-readonly-pr
 
 If you use AWS SSO and see "Token has expired", run `aws sso login --profile <profile>` first.
 
+## Code plus real state
+
+infragraph reads code, so it tells you what's *declared*. Pair it with read-only cloud reads to check what's *real*. It's built for that split: the graph narrows a question down to the exact resource, file and line, and a handful of targeted reads confirm it, so you don't have to dump a whole account.
+
+- **Plan and state.** `sync --plan plan.json --state state.json` (from `terraform show -json`) adds values that are only known after apply, so fewer things show as unresolved.
+- **Settle commands.** A "possible" finding says what evidence would settle it and, where it can, prints the read-only `aws` command to run (for example `aws iam get-role-policy ...` or `aws s3api get-bucket-policy ...`). Run it yourself or let your agent run it.
+- **`drift`.** One command that reads an account's IAM (two read-only calls) and compares it with the code. See above.
+- **Your own scripts.** Shell scripts that call `aws` are parsed into the graph too (`query --kind cli_call`), so out-of-band changes made by scripts show up next to the Terraform.
+
+With an agent, a good loop is: ask infragraph, take the few resources it points at, confirm each with a read-only `aws ... get`/`describe`/`list` call under a read-only role (the AWS managed `ReadOnlyAccess` or `SecurityAudit` policy), and report what matched and what didn't. Keep write permissions out of the agent's credentials.
+
 ## Limits
 
 - Static analysis: values only known after apply, or computed by helpers that aren't executed, show as unresolved.
