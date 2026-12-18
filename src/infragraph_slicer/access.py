@@ -352,6 +352,8 @@ class AccessGraph:
     edges: dict[str, list[Edge]] = field(default_factory=dict)
     gaps: list[Gap] = field(default_factory=list)
     hubs: dict[str, Hub] = field(default_factory=dict)
+    attached: dict[str, list[str]] = field(default_factory=dict)  # identity -> customer-managed policies it carries
+    policy_targets: dict[str, arnmatch.Target] = field(default_factory=dict)  # those policies as ARN targets
 
     _edge_at: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
     _reach: dict[str, "Reach"] = field(default_factory=dict, repr=False)
@@ -560,18 +562,21 @@ def _managed_grants(att: "NodeRecord", arn: str) -> list[Grant]:
     return [Grant(s, att.id, att.file, att.start_line, f"{arn}", res.approx) for s in res.statements]
 
 
+def _policy_arn_target(graph: "_Graph", pol: "NodeRecord") -> arnmatch.Target:
+    facts = _provider_facts(graph, pol)
+    path = _literal(graph, pol, "path") if "path" in pol.attrs else "/"
+    partition, assumed = facts.partition
+    return arnmatch.policy_target(
+        facts.account, None if path is None else ("" if path == "/" else path.strip("/") + "/"),
+        _literal(graph, pol, "name"), pol.id, partition, assumed)
+
+
 def _customer_policies(graph: "_Graph", arn: str) -> list[tuple["NodeRecord", Level]]:
     """aws_iam_policy resources the ARN may name, through the one matcher."""
     sel = arnmatch.selector(arn)
     out: list[tuple["NodeRecord", Level]] = []
     for pol in graph.resources("aws_iam_policy"):
-        facts = _provider_facts(graph, pol)
-        path = _literal(graph, pol, "path") if "path" in pol.attrs else "/"
-        partition, assumed = facts.partition
-        target = arnmatch.policy_target(
-            facts.account, None if path is None else ("" if path == "/" else path.strip("/") + "/"),
-            _literal(graph, pol, "name"), pol.id, partition, assumed)
-        level = arnmatch.match(sel, target).level
+        level = arnmatch.match(sel, _policy_arn_target(graph, pol)).level
         if level is not Level.NONE:
             out.append((pol, level))
     return out
@@ -675,12 +680,18 @@ def _build_grants(graph: "_Graph", ag: AccessGraph) -> None:
 
 # ---- assume-role edges ----
 
+def _uncertain(stmt: iam.Statement) -> bool:
+    """Unresolved in any way that matters to a proof. A Resource that is only `<identity>.arn` references is not
+    uncertain: the operands are proven (they are in `_operands`), only their text is not known."""
+    return stmt.uncertain_beyond_refs if stmt.ref_only_resources else _unresolved(stmt)
+
+
 def _operands(stmt: iam.Statement) -> tuple[list[arnmatch.Selector], bool]:
     """The Resource operands of a statement as typed selectors: proven references first, then every resolved
     string, never one instead of the other. The flag says an unresolved remainder exists."""
-    sels = [arnmatch.ref_selector(n) for n in dict.fromkeys(stmt.resolved_nodes)]
+    sels = [arnmatch.ref_selector(n) for n in dict.fromkeys([*stmt.resolved_nodes, *stmt.ref_resources])]
     sels.extend(arnmatch.selector(r) for r in dict.fromkeys(stmt.resources) if r.strip())
-    return sels, stmt.resources_unknown or stmt.not_resources_unknown
+    return sels, (stmt.resources_unknown and not stmt.ref_only_resources) or stmt.not_resources_unknown
 
 
 def _assume_operands(g: Grant) -> list[tuple[arnmatch.Selector, bool]]:
@@ -694,7 +705,7 @@ def _assume_operands(g: Grant) -> list[tuple[arnmatch.Selector, bool]]:
     cover = statement_covers_action(s, "sts:AssumeRole")
     if cover is Level.NONE:
         return []
-    uncertain = cover is Level.POSSIBLE or _unresolved(s) or bool(s.conditions) or g.approx
+    uncertain = cover is Level.POSSIBLE or _uncertain(s) or bool(s.conditions) or g.approx
     sels, unknown = _operands(s)
     out = [(sel, uncertain) for sel in sels]
     if unknown or s.not_resources or (not sels and s.actions_unknown):
@@ -987,9 +998,24 @@ def build_access_graph(graph: "_Graph") -> AccessGraph:
     _build_grants(graph, ag)
     _build_resource_policy_grants(graph, ag)
     _apply_denies(ag)
+    _index_attached_policies(graph, ag)
     _build_edges(graph, ag)
     _permission_gaps(graph, ag)
     return ag
+
+
+def _index_attached_policies(graph: "_Graph", ag: AccessGraph) -> None:
+    """Which customer-managed policies each identity carries, as ARN targets: what a policy-version write can bind to."""
+    for iid, grants in ag.grants.items():
+        for g in grants:
+            pol = graph.by_id.get(g.via)
+            if pol is None or pol.type != "aws_iam_policy":
+                continue
+            if g.via not in ag.policy_targets:
+                ag.policy_targets[g.via] = _policy_arn_target(graph, pol)
+            bucket = ag.attached.setdefault(iid, [])
+            if g.via not in bucket:
+                bucket.append(g.via)
 
 
 def cached_access_graph(graph: "_Graph") -> AccessGraph:
@@ -1202,6 +1228,142 @@ class EscalationResult:
     gaps: tuple[dict[str, Any], ...] = ()
 
 
+# catalog entry id -> what its resource operand must bind to for the hit to be CERTAIN rather than possible
+_BIND_KINDS: dict[str, tuple[str, ...]] = {
+    "ESC-PUT-POLICY": ("principal",), "ESC-ATTACH-POLICY": ("principal",), "ESC-POLICY-VERSION": ("policy",),
+    "ESC-ASSUME-ROLE-POLICY": ("role",), "ESC-KEY-OTHERS": ("other-user",), "ESC-ADD-TO-GROUP": ("group",),
+    "ESC-PASSROLE-COMPUTE": ("role",),
+}
+_ACTION_KIND = (("user", "user"), ("role", "role"), ("group", "group"))
+_PASS_ROLE = "iam:PassRole"
+
+
+def _stmt_level(g: Grant, actions: tuple[str, ...]) -> tuple[Level, tuple[str, ...]]:
+    """Effect, action, condition and resolution of one grant against these actions; the Resource is not looked at."""
+    s = g.statement
+    eff = _effect_level(s)
+    if eff is Level.NONE:
+        return Level.NONE, ()
+    matched: list[str] = []
+    best = Level.NONE
+    for action in actions:
+        c = _action_cover(s, action)
+        if c is not Level.NONE:
+            matched.append(action)
+            best = max(best, c)
+    if not matched:
+        # an unresolved statement is never read as safe: it may hold any of these actions
+        return (Level.POSSIBLE, ()) if _uncertain(s) else (Level.NONE, ())
+    level = min(eff, best)
+    if _uncertain(s) or g.approx or s.conditions or g.scope:  # a resource policy's `*` names only the one resource
+        level = min(level, Level.POSSIBLE)
+    return level, tuple(matched)
+
+
+def _kinds_of(matched: tuple[str, ...]) -> set[str]:
+    """Identity kinds the matched actions write to (`iam:PutRolePolicy` -> role); a wildcard action names them all."""
+    out: set[str] = set()
+    for action in matched:
+        low = action.lower()
+        hit = {kind for word, kind in _ACTION_KIND if word in low.split(":", 1)[-1]}
+        out |= hit or {"user", "role", "group"}
+    return out
+
+
+def _bind_candidates(ag: AccessGraph, holder: str, kind: str, kinds: set[str]) -> list[tuple[arnmatch.Target, Level]]:
+    """Targets a recipe operand can bind to, each with how sure the identity is to be able to use it."""
+    if kind == "policy":
+        out: list[tuple[arnmatch.Target, Level]] = []
+        seen: dict[str, Level] = {}
+        for pid in ag.attached.get(holder, ()):
+            seen[pid] = Level.CERTAIN
+        for rid, edges in reach(ag, holder).paths.items():
+            lvl = Level.POSSIBLE if any(e.possible for e in edges) else Level.CERTAIN
+            for pid in ag.attached.get(rid, ()):
+                seen[pid] = max(seen.get(pid, Level.NONE), lvl)
+        for pid, lvl in seen.items():
+            out.append((ag.policy_targets[pid], lvl))
+        return out
+    if kind == "principal":
+        reachable = {holder: Level.CERTAIN}
+        for rid, edges in reach(ag, holder).paths.items():
+            if rid in ag.identities and rid != holder:
+                reachable[rid] = Level.POSSIBLE if any(e.possible for e in edges) else Level.CERTAIN
+        return [(ag.identities[i].target, lv) for i, lv in reachable.items() if ag.identities[i].kind in kinds]
+    want = {"role": "role", "other-user": "user", "group": "group"}[kind]
+    return [(i.target, Level.CERTAIN) for i in ag.identities.values() if i.kind == want and not (kind == "other-user" and i.id == holder)]
+
+
+def _bind_level(ag: AccessGraph, holder: str, kind: str, g: Grant, matched: tuple[str, ...]) -> Level:
+    """CERTAIN when one Resource operand of the grant is proven to name a target the recipe needs; POSSIBLE when
+    an operand may; NONE otherwise (the caller keeps the action hit as POSSIBLE: it is never dropped)."""
+    s = g.statement
+    if g.scope or s.not_resources or s.not_resources_unknown:
+        return Level.NONE
+    sels, unknown = _operands(s)
+    best = Level.POSSIBLE if unknown else Level.NONE
+    if not sels:
+        return best
+    for target, how in _bind_candidates(ag, holder, kind, _kinds_of(matched)):
+        for sel in sels:
+            lvl = min(arnmatch.match(sel, target).level, how)
+            if lvl > best:
+                best = lvl
+                if best is Level.CERTAIN:
+                    return best
+    return best
+
+
+def _entry_hit(ag: AccessGraph, holder: str, entry: EscalationEntry, grants: list[Grant]
+               ) -> tuple[Level, tuple[Grant, ...], tuple[str, ...]] | None:
+    """Does this identity hold the catalog entry, and how surely. An action hit alone is POSSIBLE; CERTAIN needs the
+    recipe's operands to bind (the target is self, something it reaches, a policy it carries, a role...). Entries
+    without a binder keep the statement-level answer."""
+    binder = _BIND_KINDS.get(entry.id)
+    if binder is None:
+        best: tuple[Level, tuple[Grant, ...], tuple[str, ...]] | None = None
+        for g in grants:
+            m = explain(entry, g.statement)
+            level = min(m.level, Level.POSSIBLE) if g.scope else m.level
+            if level is not Level.NONE and (best is None or level > best[0]):
+                best = (level, (g,), m.matched_actions)
+        if best is None and entry.requires:
+            composed = _compose(entry, grants)
+            if composed is not None:
+                best = composed
+        return best
+    # every `requires` action must be held (the first is the one whose Resource names the target); then any action
+    needs = [(req, req == _PASS_ROLE) for req in entry.requires]
+    chosen: list[Grant] = []
+    level = Level.CERTAIN
+    for req, bound in needs:
+        top: tuple[Level, Grant] | None = None
+        for g in grants:
+            lvl, matched = _stmt_level(g, (req,))
+            if lvl is Level.NONE:
+                continue
+            if bound:
+                lvl = min(lvl, max(_bind_level(ag, holder, binder[0], g, matched), Level.POSSIBLE))
+            if top is None or lvl > top[0]:
+                top = (lvl, g)
+        if top is None:
+            return None
+        level = min(level, top[0])
+        chosen.append(top[1])
+    top_act: tuple[Level, Grant, tuple[str, ...]] | None = None
+    for g in grants:
+        lvl, matched = _stmt_level(g, entry.actions)
+        if lvl is Level.NONE:
+            continue
+        if not entry.requires:
+            lvl = min(lvl, max(_bind_level(ag, holder, binder[0], g, matched), Level.POSSIBLE))
+        if top_act is None or lvl > top_act[0]:
+            top_act = (lvl, g, matched)
+    if top_act is None:
+        return None
+    return min(level, top_act[0]), tuple(chosen) + (top_act[1],), top_act[2]
+
+
 def _identity_matches(ag: AccessGraph, ident_id: str, catalog: tuple[EscalationEntry, ...]
                       ) -> dict[str, tuple[Level, tuple[Grant, ...], tuple[str, ...]]]:
     cached = ag._matches.get(ident_id)
@@ -1211,18 +1373,9 @@ def _identity_matches(ag: AccessGraph, ident_id: str, catalog: tuple[EscalationE
     out: dict[str, tuple[Level, tuple[Grant, ...], tuple[str, ...]]] = {}
     ag._matches[ident_id] = out
     for entry in catalog:
-        best: tuple[Level, tuple[Grant, ...], tuple[str, ...]] | None = None
-        for g in grants:
-            m = explain(entry, g.statement)
-            level = min(m.level, Level.POSSIBLE) if g.scope else m.level  # `Resource: *` there means that one resource
-            if level is not Level.NONE and (best is None or level > best[0]):
-                best = (level, (g,), m.matched_actions)
-        if best is None and entry.requires:
-            composed = _compose(entry, grants)
-            if composed is not None:
-                best = composed
-        if best is not None:
-            out[entry.id] = best
+        hit = _entry_hit(ag, ident_id, entry, grants)
+        if hit is not None:
+            out[entry.id] = hit
     return out
 
 
@@ -1829,14 +1982,15 @@ def _on_path_ids(graph: "_Graph", ag: AccessGraph) -> set[str]:
     starts = {a for a in ag.identities if idx.every.caps_from(a) >> idx.interesting_bit & 1}
     if starts:
         out |= starts | (_closure(starts, succ) & _closure(set(idx.interesting), pred))
-    by_account: dict[str, set[str]] = {}
-    for aid, A in ag.identities.items():
-        if A.account is not None and any(x != A.account for x in idx.every.accounts_from(aid)):
-            by_account.setdefault(A.account, set()).add(aid)
-    for account, crossing in by_account.items():
-        fwd = _closure(crossing, succ)
-        ends = {n for n in fwd if n in ag.identities and ag.identities[n].account not in (None, account)}
-        out |= crossing | (fwd & _closure(ends, pred))
+    # an account crossing: a node lies on a walk from an identity of one account to an identity of another when the
+    # accounts that reach it and the accounts it reaches are not one and the same single account
+    nodes = list(ag.identities) + list(ag.hubs)
+    accounts = {i: ident.account for i, ident in ag.identities.items()}
+    back = reachindex.summarize(nodes, pred, {}, accounts)
+    for n in nodes:
+        fwd, src = idx.every.accounts_from(n), back.accounts_from(n)
+        if fwd and src and not (len(fwd) == 1 and fwd == src):
+            out.add(n)
     return out
 
 
@@ -1941,22 +2095,26 @@ def _growth_items(graph: "_Graph") -> tuple[dict[tuple[str, ...], GrowthItem], d
             if B is None:
                 continue
             cross = _cross_account(A, B)
+            via_possible = any(e.possible for e in edges)  # a capability reached only through a possible path is possible
             if bid != aid:
                 put((aid, "can_assume", bid), GrowthItem(
                     aid, "can_assume", "account" if cross else "other",
-                    f"can assume {safe_inline(bid, 120)}", bid, any(e.possible for e in edges)))
+                    f"can assume {safe_inline(bid, 120)}", bid, via_possible))
             rB = own(bid)
             for eid, lvl in rB.escalations.items():
                 put((aid, "escalation", eid), GrowthItem(
-                    aid, "escalation", "escalation", f"{eid} via {safe_inline(bid, 120)}", bid, lvl is Level.POSSIBLE))
+                    aid, "escalation", "escalation", f"{eid} via {safe_inline(bid, 120)}", bid,
+                    via_possible or lvl is Level.POSSIBLE))
             for nid, hop in rB.credential_hops.items():
                 put((aid, "credential", nid), GrowthItem(
-                    aid, "credential", "sensitive", f"can obtain stored credentials in {safe_inline(nid, 120)}", nid, hop.possible))
+                    aid, "credential", "sensitive", f"can obtain stored credentials in {safe_inline(nid, 120)}", nid,
+                    via_possible or hop.possible))
             for e in rB.resources:
                 ents.append(e)
                 tier = "sensitive" if e.resource in sensitive else "account" if cross else "other"
                 put((aid, "resource", e.resource, e.action), GrowthItem(
-                    aid, "resource", tier, f"{safe_inline(e.action, 80)} on {safe_inline(e.resource, 160)}", e.resource, e.possible, e.is_ref))
+                    aid, "resource", tier, f"{safe_inline(e.action, 80)} on {safe_inline(e.resource, 160)}", e.resource,
+                    via_possible or e.possible, e.is_ref))
         if A.kind == "role":
             for W in workloads_for_role(graph, A.node):
                 for bid in rc.paths:
@@ -1971,13 +2129,15 @@ def _growth_items(graph: "_Graph") -> tuple[dict[tuple[str, ...], GrowthItem], d
 
 
 def reach_growth(base: "_Graph", head: "_Graph") -> list[GrowthItem]:
-    """Items in reach(head) that are not in reach(base), ranked most serious first. A base item that was only
-    possible and is now certain is not growth; a head item that is possible still counts."""
+    """Items in reach(head) that are not in reach(base) or that were only possible there and are certain now,
+    ranked most serious first. A head item that is possible still counts. Both sides come from the same analysis,
+    so an item's confidence is comparable across them."""
     base_items, base_entries = _growth_items(base)
     head_items, _ = _growth_items(head)
     out: list[GrowthItem] = []
     for key, item in head_items.items():
-        if key in base_items:
+        before = base_items.get(key)
+        if before is not None and not (before.possible and not item.possible):
             continue
         if item.kind == "resource":
             status = entry_status(Entry(item.resource, key[3], item.possible, None, item.is_ref), base_entries.get(item.identity, []))

@@ -212,3 +212,49 @@ def test_account_crossing_makes_gap_on_path(tmp_path):
     sync_root(root, db)
     recs = [r for r in _records(db) if r.resource == "aws_iam_role.a" and r.question is Q.TRUST_UNRESOLVED]
     assert recs and recs[0].on_path
+
+
+def _prov(account: str) -> str:
+    return f'provider "aws" {{\n  allowed_account_ids = ["{account}"]\n}}\n'
+
+
+def _named_role(name: str, caller: str, account: str, assume: str = "") -> str:
+    trust = (f'jsonencode({{Version="2012-10-17", Statement=[{{Effect="Allow", Principal={{AWS="arn:aws:iam::{caller}"}}, '
+             'Action="sts:AssumeRole"}]})')
+    out = f'resource "aws_iam_role" "{name}" {{\n  name = "{name}"\n  assume_role_policy = {trust}\n}}\n'
+    if assume:
+        out += (f'resource "aws_iam_role_policy" "{name}_go" {{\n  role = aws_iam_role.{name}.id\n  policy = jsonencode({{Version="2012-10-17", '
+                f'Statement=[{{Effect="Allow", Action="sts:AssumeRole", Resource="{assume}"}}]}})\n}}\n')
+    return out
+
+
+def _unresolved_policy(name: str) -> str:
+    return (f'resource "aws_iam_role_policy" "{name}_unk" {{\n  role = aws_iam_role.{name}.id\n  policy = var.pol\n}}\n')
+
+
+def test_on_path_is_every_node_between_two_accounts_and_nothing_off_the_walk(tmp_path):
+    # r1 (acct 1) -> r2 (acct 2) -> r3 (acct 3), each with an unresolved extra trust principal; d has one too and nobody reaches it
+    a1, a2, a3 = "111122223333", "999988887777", "555566667777"
+    extra = ', "arn:aws:iam::${var.acct}:role/x"'
+
+    def role(name: str, caller: str, assume: str = "") -> str:
+        trust = (f'jsonencode({{Version="2012-10-17", Statement=[{{Effect="Allow", Principal={{AWS=["arn:aws:iam::{caller}"{extra}]}}, '
+                 'Action="sts:AssumeRole"}]})')
+        out = f'resource "aws_iam_role" "{name}" {{\n  name = "{name}"\n  assume_role_policy = {trust}\n}}\n'
+        if assume:
+            out += (f'resource "aws_iam_role_policy" "{name}_go" {{\n  role = aws_iam_role.{name}.id\n  policy = jsonencode({{Version="2012-10-17", '
+                    f'Statement=[{{Effect="Allow", Action="sts:AssumeRole", Resource="{assume}"}}]}})\n}}\n')
+        return out
+
+    main = (_prov(a1) + 'variable "acct" {}\nmodule "two" {\n  source = "./two"\n  acct = var.acct\n}\nmodule "three" {\n  source = "./three"\n  acct = var.acct\n}\n'
+            + role("r1", f"{a2}:root", f"arn:aws:iam::{a2}:role/r2") + role("d", f"{a3}:root"))
+    two = _prov(a2) + 'variable "acct" {}\n' + role("r2", f"{a1}:role/r1", f"arn:aws:iam::{a3}:role/r3")
+    three = _prov(a3) + 'variable "acct" {}\n' + role("r3", f"{a2}:role/r2")
+    root = tmp_path / "tree"
+    for name, body in {"main.tf": main, "two/main.tf": two, "three/main.tf": three}.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(body)
+    db = tmp_path / "g.db"
+    sync_root(root, db)
+    on = {r.resource: r.on_path for r in _records(db)}
+    assert on == {"aws_iam_role.r1": True, "module.two.aws_iam_role.r2": True, "module.three.aws_iam_role.r3": True, "aws_iam_role.d": False}

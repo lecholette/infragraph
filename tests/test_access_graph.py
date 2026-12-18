@@ -195,7 +195,7 @@ resource "aws_iam_group_policy" "gp" {
     assert {f.anchor for f in _acc(_run(tmp_path, tf))} == {"aws_iam_user.u"}
 
 
-def test_passrole_composed_across_statements_is_possible(tmp_path):
+def test_passrole_composed_across_statements_is_confirmed_when_its_operands_bind(tmp_path):
     tf = _role("a") + '''
 resource "aws_iam_role_policy" "p" {
   role = aws_iam_role.a.id
@@ -205,7 +205,7 @@ resource "aws_iam_role_policy" "p" {
 }
 '''
     [f] = _acc(_run(tmp_path, tf))
-    assert f.confidence == "possible" and len(f.path) >= 3
+    assert f.confidence == "confirmed" and len(f.path) >= 3  # PassRole on `*` names a role, CreateFunction exists
 
 
 def test_deny_statement_does_not_grant(tmp_path):

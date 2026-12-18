@@ -405,6 +405,10 @@ def _load_root_tfvars(conn: sqlite3.Connection) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+_ARN_REF_RE = re.compile(r"(?:\$\{\s*([A-Za-z0-9_.\-]+)\.arn\s*\}|([A-Za-z0-9_.\-]+)\.arn)")
+_ARN_REF_TYPES = frozenset({"aws_iam_role", "aws_iam_user", "aws_iam_group", "aws_iam_policy"})
+
+
 class _Graph:
     def __init__(
         self, conn: sqlite3.Connection, accounts: Iterable[str] | None = None
@@ -788,10 +792,12 @@ class _Graph:
             "resources": ("resource", statement.resources),
             "not_resources": ("not_resource", statement.not_resources),
         }
+        unresolved_raws: dict[str, list[str]] = {name: [] for name in fields}
         resolved = {
-            name: self._resolve_text_field(source, raws, label, statement.line, env)
+            name: self._resolve_text_field(source, raws, label, statement.line, env, unresolved_raws[name])
             for name, (label, raws) in fields.items()
         }
+        ref_nodes, ref_only = self._arn_reference_operands(source, unresolved_raws["resources"], env)
         principals, arns, p_unk, p_pos, p_why = self._resolve_principals(
             source, statement.principals, statement.line, env
         )
@@ -818,7 +824,12 @@ class _Graph:
             "conditions_unknown": c_unk,
             "unresolved_reason": next((r for r in reasons if r), ""),
             "possible": any(flags),
+            "ref_resources": ref_nodes,
+            "ref_only_resources": ref_only,
         }
+        if ref_only:
+            rest = [v[2] for v in resolved.values()] + [v[1] for n, v in resolved.items() if n != "resources"]
+            out["uncertain_beyond_refs"] = any(rest + flags[2 * len(resolved):])
         for name, (items, unknown, _possible, _reason) in resolved.items():
             out[name] = items
             out[f"{name}_unknown"] = unknown
@@ -831,6 +842,7 @@ class _Graph:
         field_name: str,
         line: int,
         env: dict[str, Any] | None = None,
+        unresolved_raws: list[str] | None = None,
     ) -> tuple[list[str], bool, bool, str]:
         out: list[str] = []
         unknown = False
@@ -840,6 +852,8 @@ class _Graph:
             result = self.resolve_value(source, raw, env)
             if result.unresolved:
                 unknown = True
+                if unresolved_raws is not None:
+                    unresolved_raws.append(raw)
                 reason = reason or result.reason
                 continue
             possible = possible or len(result.values) > 1
@@ -855,6 +869,25 @@ class _Graph:
                 line,
             )
         return out, unknown, possible, reason
+
+    def _arn_reference_operands(
+        self, source: NodeRecord, raws: list[str], env: dict[str, Any] | None
+    ) -> tuple[list[str], bool]:
+        """The unresolved Resource entries that are exactly `<role|user|group|policy>.arn`: those nodes, and whether
+        every unresolved entry is such a reference (so the only thing unknown about Resource is which ARN it holds)."""
+        nodes: list[str] = []
+        only = bool(raws)
+        for raw in raws:
+            text = raw.strip() if isinstance(raw, str) else ""
+            m = _ARN_REF_RE.fullmatch(text)
+            targets = self.resolved_refs(source, text) if m else []
+            if (len(targets) == 1 and targets[0].type in _ARN_REF_TYPES and targets[0].kind == "resource"
+                    and not values.has_static_repeat(targets[0])):
+                if targets[0].id not in nodes:
+                    nodes.append(targets[0].id)
+            else:
+                only = False
+        return nodes, only
 
     def _append_text_values(self, out: list[str], item: Any) -> bool:
         if isinstance(item, values.AccountArn):

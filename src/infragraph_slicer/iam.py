@@ -126,6 +126,10 @@ class Statement:
     effect_unknown: bool = False
     possible: bool = False
     account_arns: list[Any] = field(default_factory=list)
+    # Resource entries that are exactly `<identity or policy>.arn`: proven operands though their value is computed.
+    ref_resources: list[str] = field(default_factory=list)
+    ref_only_resources: bool = False  # resources_unknown is explained by ref_resources alone
+    uncertain_beyond_refs: bool = False  # the statement is uncertain for any reason other than those references
 
 
 @dataclass
