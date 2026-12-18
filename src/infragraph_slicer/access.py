@@ -266,6 +266,7 @@ MAX_PATH_HOPS = 24  # rendering only: the hops of one path shown before the midd
 IDENTITY_TYPES = {"aws_iam_role": "role", "aws_iam_user": "user", "aws_iam_group": "group"}
 _ACCOUNT_RE = re.compile(r"^\d{12}$")
 _REGION_RE = re.compile(r"^[a-z]+(-[a-z]+)+-\d+$")
+_SINGLE_REF_RE = re.compile(r"^\$\{\s*[^${}]+?\s*\}$")  # the whole string is one interpolation: `${var.x}`, `${module.m.out}`
 _PURE_REF_RE = re.compile(r"^\$\{\s*([^}]+?)\.(?:arn|unique_id)\s*\}$")
 _INLINE_TYPES = ("aws_iam_role_policy", "aws_iam_user_policy", "aws_iam_group_policy")
 
@@ -902,15 +903,18 @@ def _sub_is_wildcard(value: str) -> bool:
 
 def _federated_provider(graph: "_Graph", role: "NodeRecord", principal: str) -> str | None:
     """The OIDC host / SAML provider a Federated principal names, or None when it cannot be read."""
-    ref = _PURE_REF_RE.match(principal.strip())
-    if ref:
-        for t in graph.resolved_refs(role, principal.strip()):
-            if t.type == "aws_iam_openid_connect_provider":
-                url = _literal(graph, t, "url")
-                return re.sub(r"^https?://", "", url).rstrip("/") if url else None
-            if t.type == "aws_iam_saml_provider":
-                return f"saml-provider/{_literal(graph, t, 'name') or t.name}"
-        return None
+    if _SINGLE_REF_RE.match(principal.strip()):
+        # One ref (a resource attribute, a var, a module output, a Terragrunt dependency): follow it through the
+        # graph, and accept it only when exactly one provider node is reachable. Two candidates or none stay unread.
+        providers = [t for t in graph.resolved_refs(role, principal.strip())
+                     if t.type in ("aws_iam_openid_connect_provider", "aws_iam_saml_provider")]
+        if len(providers) != 1:
+            return None
+        t = providers[0]
+        if t.type == "aws_iam_openid_connect_provider":
+            url = _literal(graph, t, "url")
+            return re.sub(r"^https?://", "", url).rstrip("/") if url else None
+        return f"saml-provider/{_literal(graph, t, 'name') or t.name}"
     text = principal.strip()
     if "${" in text:
         return None

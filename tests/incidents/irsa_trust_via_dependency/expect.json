@@ -1,0 +1,3 @@
+{"findings": [
+  {"rule": "EXP008", "anchor": "stack.live/dev/iam.aws_iam_role.irsa", "present": false}
+]}
