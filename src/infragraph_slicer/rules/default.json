@@ -94,8 +94,8 @@
     {
       "id": "HRD006",
       "severity": "low",
-      "title": "S3 bucket has no server-side encryption configuration",
-      "remediation": "Attach an aws_s3_bucket_server_side_encryption_configuration resource.",
+      "title": "S3 bucket has no explicit server-side encryption configuration",
+      "remediation": "Declare SSE explicitly (inline block or an aws_s3_bucket_server_side_encryption_configuration resource), for example with a customer-managed KMS key if policy requires it.",
       "enabled": true
     },
     {
@@ -110,6 +110,13 @@
       "severity": "medium",
       "title": "KMS key policy grants kms:* to all principals",
       "remediation": "Restrict kms:* to specific principals and actions in the key policy.",
+      "enabled": true
+    },
+    {
+      "id": "HRD009",
+      "severity": "medium",
+      "title": "WAFv2 logging does not redact the Authorization or Cookie header",
+      "remediation": "Add redacted_fields with single_header name = \"authorization\" and name = \"cookie\" to the logging configuration.",
       "enabled": true
     },
     {

@@ -2494,7 +2494,23 @@ def _pab_protection(graph: _Graph, config: NodeRecord) -> tuple[bool, bool]:
     return (False, True) if uncertain else (True, False)
 def _sse_protection(graph: _Graph, config: NodeRecord) -> tuple[bool, bool]: return True, False
 
-def _bucket_rule(graph: _Graph, meta: RuleMeta, out: list[Finding], config_type: str, protection: Callable[[_Graph, NodeRecord], tuple[bool, bool]], why: str) -> None:
+def _inline_sse(graph: _Graph, variant: NodeRecord) -> tuple[bool, bool]:
+    blocks = _as_dicts(variant.attrs.get("server_side_encryption_configuration"))
+    if not blocks: return False, False
+    protected = uncertain = False
+    for block in blocks:
+        for rule in _as_dicts(block.get("rule")):
+            for default in _as_dicts(rule.get("apply_server_side_encryption_by_default")):
+                raw = default.get("sse_algorithm")
+                if raw is None: continue
+                result = graph.resolve_value(variant, raw)
+                if result.unresolved or len(result.values) != 1: uncertain = True
+                elif str(result.values[0]).strip(): protected = True
+    if protected and not uncertain: return True, False
+    graph.note_unknown(variant, "inline server_side_encryption_configuration unresolved")
+    return False, True
+
+def _bucket_rule(graph: _Graph, meta: RuleMeta, out: list[Finding], config_type: str, protection: Callable[[_Graph, NodeRecord], tuple[bool, bool]], why: str, inline: Callable[[_Graph, NodeRecord], tuple[bool, bool]] | None = None) -> None:
     pairs = [(b, [l for l, _ in graph.instance_nodes(b)]) for b in graph.resources("aws_s3_bucket")]
     buckets = {b.id: (b, labels) for b, labels in pairs if labels}
     confirmed: set[tuple[str, str]] = set(); possible: set[tuple[str, str]] = set()
@@ -2505,8 +2521,12 @@ def _bucket_rule(graph: _Graph, meta: RuleMeta, out: list[Finding], config_type:
         if protects: confirmed |= definite; possible |= maybe
         else: possible |= definite | maybe
     for bid, (bucket, labels) in buckets.items():
-        for label in labels:
+        for label, variant in graph.instance_nodes(bucket):
             key = (bid, label)
+            if inline is not None and label in labels:
+                safe, unsure = inline(graph, variant)
+                if safe: confirmed.add(key)
+                elif unsure: possible.add(key)
             if key not in confirmed:
                 address = _instance_address(bucket.id, label)
                 out.append(_finding(meta, address, [Hop(address, bucket.file, bucket.start_line, why)], possible=key in possible))
@@ -2842,8 +2862,34 @@ def _rule_hrd006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         out,
         "aws_s3_bucket_server_side_encryption_configuration",
         _sse_protection,
-        "S3 bucket has no server-side encryption configuration",
+        "S3 bucket has no explicit SSE config (AWS default SSE-S3 applies to new objects since 2023-01)",
+        _inline_sse,
     )
+
+
+def _wafv2_header_names(graph: _Graph, node: NodeRecord) -> tuple[set[str], bool]:
+    names: set[str] = set(); uncertain = False
+    for field in _as_dicts(node.attrs.get("redacted_fields")):
+        for header in _as_dicts(field.get("single_header")):
+            raw = header.get("name")
+            if raw is None: continue
+            result = graph.resolve_value(node, raw)
+            if result.unresolved or len(result.values) != 1: uncertain = True
+            else: names.add(str(result.values[0]).strip().lower())
+    return names, uncertain
+
+
+def _rule_hrd009(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    for node in graph.resources("aws_wafv2_web_acl_logging_configuration"):
+        for _label, variant in graph.instance_nodes(node):
+            names, uncertain = _wafv2_header_names(graph, variant)
+            missing = [h for h in ("authorization", "cookie") if h not in names]
+            if not missing: continue
+            dests = variant.attrs.get("log_destination_configs")
+            dest = ", ".join(str(v) for v in graph.resolve_value(variant, dests).values) if dests is not None else "unknown"
+            why = f"WAF logging to {dest} does not redact header(s): missing {', '.join(missing)}"
+            if uncertain: why += WORST_CASE_NOTE; graph.note_unknown(variant, "redacted_fields unresolved")
+            out.append(_finding(meta, node.id, [_hop(variant, why)], possible=uncertain, reason="redacted_fields unresolved" if uncertain else ""))
 
 
 def _root_node(graph: _Graph) -> NodeRecord | None:
@@ -3155,6 +3201,7 @@ _RULES = {
     "HRD006": _rule_hrd006,
     "HRD007": _rule_hrd007,
     "HRD008": _rule_hrd008,
+    "HRD009": _rule_hrd009,
     "CLI001": _rule_cli001,
     "CLI002": _rule_cli002,
     "CLI003": _rule_cli003,
