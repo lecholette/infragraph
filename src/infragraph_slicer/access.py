@@ -290,12 +290,26 @@ class Edge:
     evidence: tuple[Evidence, ...]
 
 
+class GapQuestion(enum.Enum):
+    """Closed set of questions static analysis could not answer; each maps to at most one read-only settle command."""
+    TRUST_UNRESOLVED = "trust_unresolved"  # who can assume R
+    PERMISSION_UNRESOLVED = "permission_unresolved"  # what can R do
+    MANAGED_POLICY_UNKNOWN = "managed_policy_unknown"  # contents of an attached managed/customer policy
+    ARN_UNRESOLVED = "arn_unresolved"  # which identity is this
+    CHAIN_TRUNCATED = "chain_truncated"  # assume-role chain longer than MAX_DEPTH
+    RESOURCE_POLICY_UNRESOLVED = "resource_policy_unresolved"  # bucket / key policy not readable
+
+
 @dataclass(frozen=True)
 class Gap:
     identity: str
     why: str
     file: str = ""
     line: int = 0
+    question: GapQuestion | None = None
+    value: str = ""  # literal the settle command would name (role name, ARN, bucket); "" when not known
+    kind: str = ""  # role | user | bucket | key
+    quiet: bool = False  # derived from statements that already read POSSIBLE; not a new unknown-value note
 
 
 @dataclass(frozen=True)
@@ -448,7 +462,7 @@ def _build_grants(graph: "_Graph", ag: AccessGraph) -> None:
             if owners:
                 give(owners, _statement_grants(graph, node))
             else:
-                ag.gaps.append(Gap(node.id, "policy principal not resolved", node.file, node.start_line))
+                ag.gaps.append(Gap(node.id, "policy principal not resolved", node.file, node.start_line, GapQuestion.ARN_UNRESOLVED))
         elif node.type in IDENTITY_TYPES and node.type == "aws_iam_role":
             for arn in graph._literal_candidates(node, ("managed_policy_arns",)):
                 give([node.id], _managed_grants(node, arn))
@@ -459,7 +473,7 @@ def _build_grants(graph: "_Graph", ag: AccessGraph) -> None:
     for att in graph._attachments():
         owners = _owners(graph, graph.direct_principals(att), ag)
         if not owners:
-            ag.gaps.append(Gap(att.id, "attachment principal not resolved", att.file, att.start_line))
+            ag.gaps.append(Gap(att.id, "attachment principal not resolved", att.file, att.start_line, GapQuestion.ARN_UNRESOLVED))
             continue
         policies = by_att.get(att.id, [])
         grants: list[Grant] = []
@@ -617,7 +631,7 @@ def _build_edges(graph: "_Graph", ag: AccessGraph) -> None:
             continue
         pairs = _trust_pairs(graph, role)
         if not pairs and "assume_role_policy" in role.attrs:
-            ag.gaps.append(Gap(B.id, "trust policy not resolved", role.file, role.start_line))
+            ag.gaps.append(Gap(B.id, "trust policy not resolved", role.file, role.start_line, GapQuestion.TRUST_UNRESOLVED, B.name or "", B.kind))
             pairs = [(
                 iam.Statement("Allow", ["sts:AssumeRole"], [], [], [("AWS", "${unresolved}")], {}, role.file, role.start_line,
                               source_node=role.id, principals_unknown=True, possible=True),
@@ -642,7 +656,7 @@ def _build_edges(graph: "_Graph", ag: AccessGraph) -> None:
 def _apply_source(ag: AccessGraph, B: Identity, src: _Source, tpos: bool, trust_ev: Evidence,
                   assumers: dict[str, list[Grant]], res: iam.Statement) -> None:
     if src.overflow:
-        ag.gaps.append(Gap(B.id, f"trust principal {safe_inline(src.text, 160)} matches more than {MAX_CANDIDATES} identities", res.file, res.line))
+        ag.gaps.append(Gap(B.id, f"trust principal {safe_inline(src.text, 160)} matches more than {MAX_CANDIDATES} identities", res.file, res.line, GapQuestion.ARN_UNRESOLVED))
         return
     if src.kind in ("node", "arn"):
         for m in src.identities:
@@ -650,7 +664,7 @@ def _apply_source(ag: AccessGraph, B: Identity, src: _Source, tpos: bool, trust_
             ag.add_edge(Edge(m.identity.id, B.id, tpos or src.possible or m.possible, ev))
         return
     if src.kind == "unresolved":
-        ag.gaps.append(Gap(B.id, f"trust principal unresolved ({safe_inline(src.text, 160)}); any identity that may assume the role is a possible source", res.file, res.line))
+        ag.gaps.append(Gap(B.id, f"trust principal unresolved ({safe_inline(src.text, 160)}); any identity that may assume the role is a possible source", res.file, res.line, GapQuestion.TRUST_UNRESOLVED, B.name or "", B.kind))
     for aid, grants in assumers.items():
         A = ag.identities[aid]
         if A.id == B.id:
@@ -676,6 +690,7 @@ def build_access_graph(graph: "_Graph") -> AccessGraph:
     _build_grants(graph, ag)
     _build_resource_policy_grants(graph, ag)
     _build_edges(graph, ag)
+    _permission_gaps(graph, ag)
     return ag
 
 
@@ -710,7 +725,13 @@ def _build_resource_policy_grants(graph: "_Graph", ag: AccessGraph) -> None:
         if node.kind != "resource" or node.type not in RESOURCE_POLICIES:
             continue
         owner = _policy_owner(graph, node)
-        for raw, stmt in _trust_pairs(graph, node):
+        pairs = _trust_pairs(graph, node)
+        if owner is None or (not pairs and "policy" in node.attrs):
+            is_bucket = node.type == "aws_s3_bucket_policy"
+            bucket = (_literal(graph, owner, "bucket") if owner is not None else None) or _literal(graph, node, "bucket") if is_bucket else None
+            ag.gaps.append(Gap(node.id, "resource policy not resolved", node.file, node.start_line,
+                               GapQuestion.RESOURCE_POLICY_UNRESOLVED, bucket or "", "bucket" if is_bucket else "key", True))
+        for raw, stmt in pairs:
             if _effect_level(stmt) is Level.NONE:
                 continue
             scoped = replace(
@@ -720,13 +741,13 @@ def _build_resource_policy_grants(graph: "_Graph", ag: AccessGraph) -> None:
             )
             pids = [pid for t, pid in raw.principals if str(t) in ("AWS", "*")]
             if raw.principals_unknown and not pids:
-                ag.gaps.append(Gap(node.id, "resource policy principal not resolved", stmt.file, stmt.line))
+                ag.gaps.append(Gap(node.id, "resource policy principal not resolved", stmt.file, stmt.line, GapQuestion.ARN_UNRESOLVED))
             for pid in pids:
                 for src in _classify_principal(graph, ag, node, pid):
                     if src.kind == "unresolved":
-                        ag.gaps.append(Gap(node.id, f"resource policy principal unresolved ({safe_inline(src.text, 160)})", stmt.file, stmt.line))
+                        ag.gaps.append(Gap(node.id, f"resource policy principal unresolved ({safe_inline(src.text, 160)})", stmt.file, stmt.line, GapQuestion.ARN_UNRESOLVED))
                     if src.overflow:
-                        ag.gaps.append(Gap(node.id, f"resource policy principal {safe_inline(src.text, 160)} matches more than {MAX_CANDIDATES} identities", stmt.file, stmt.line))
+                        ag.gaps.append(Gap(node.id, f"resource policy principal {safe_inline(src.text, 160)} matches more than {MAX_CANDIDATES} identities", stmt.file, stmt.line, GapQuestion.ARN_UNRESOLVED))
                     for m in src.identities:
                         poss = src.possible or m.possible or stmt.principals_unknown or raw.principals_unknown
                         g = Grant(replace(scoped, possible=scoped.possible or poss), node.id, stmt.file, stmt.line, node.id)
@@ -780,6 +801,7 @@ class EscalationResult:
     entry: EscalationEntry
     path: tuple[HopSpec, ...]
     possible: bool
+    gaps: tuple[dict[str, Any], ...] = ()
 
 
 def _identity_matches(ag: AccessGraph, ident_id: str, catalog: tuple[EscalationEntry, ...]
@@ -821,7 +843,7 @@ def escalation_results(graph: "_Graph") -> list[EscalationResult]:
     catalog = load_escalation()
     for gap in ag.gaps:
         node = graph.by_id.get(gap.identity)
-        if node is not None:
+        if node is not None and not gap.quiet:
             graph.note_unknown(node, f"access graph: {gap.why}", gap.line or None)
     matches = {i: _identity_matches(ag, i, catalog) for i in ag.identities}
     results: list[EscalationResult] = []
@@ -840,7 +862,9 @@ def escalation_results(graph: "_Graph") -> list[EscalationResult]:
             if not cands:
                 continue
             key, rid, path, hit = min(cands, key=lambda c: c[0])
-            results.append(EscalationResult(ident, entry, _hops(ag, ident, entry, rid, path, hit), key[0]))
+            hops = _hops(ag, ident, entry, rid, path, hit)
+            touched = {ident.id, rid} | {h.node for h in hops}
+            results.append(EscalationResult(ident, entry, hops, key[0], gaps_touching(graph, touched)))
     return results
 
 
@@ -1141,7 +1165,8 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
                                   for h in hops]
                 out.append(Acc002Result(W, tuple(path), True, {
                     "rank_key": f"{TIERS['sensitive']}|{W.id}|{aid}", "target": aid, "target_account": A.account,
-                    "adds": [], "credential_hops": [h.node.id for h in hops]}))
+                    "adds": [], "credential_hops": [h.node.id for h in hops],
+                    "gaps": list(gaps_touching(graph, {aid, W.id} | {h.node.id for h in hops}))}))
             for bid, edges in rc.paths.items():
                 B = ag.identities.get(bid)
                 if B is None or bid == aid:
@@ -1163,7 +1188,8 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
                 out.append(Acc002Result(W, tuple(path), unsure or any(a.possible for a in adds), {
                     "rank_key": f"{best}|{W.id}|{bid}", "target": bid, "target_account": B.account,
                     "adds": [{"tier": a.tier, "what": a.what, "resource": a.resource, "possible": a.possible} for a in adds],
-                    "credential_hops": sorted(rB.credential_hops)}))
+                    "credential_hops": sorted(rB.credential_hops),
+                    "gaps": list(gaps_touching(graph, {aid, bid, W.id} | {h.node for h in path}))}))
     return out
 
 
@@ -1175,3 +1201,184 @@ def narrow_acc002(findings: list[Any], prod_accounts: set[str]) -> list[Any]:
         if f.rule_id != "ACC002" or f.access is None
         or f.access.get("target_account") is None or f.access["target_account"] in prod_accounts
     ]
+
+
+# ---- gap records: what could not be resolved, the one read-only command that would settle it, and how much it matters ----
+
+_NAME_RE = re.compile(r"[\w+=,.@-]{1,64}", re.ASCII)
+_ARN_VALUE_RE = re.compile(r"arn:aws[a-z-]*:(?:iam|kms|s3)::?\d{0,12}:[\w+=,./@:-]+", re.ASCII)
+_BUCKET_RE = re.compile(r"[a-z0-9.-]{3,63}", re.ASCII)
+_KEY_ID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|alias/[\w/+=,.@-]{1,250}", re.ASCII)
+
+# question -> kind -> (fixed argv prefix, value regex); the value is always the last argv element
+_TEMPLATES: dict[GapQuestion, dict[str, tuple[tuple[str, ...], re.Pattern[str], tuple[str, ...]]]] = {
+    GapQuestion.TRUST_UNRESOLVED: {
+        "role": (("aws", "iam", "get-role", "--role-name"), _NAME_RE, ()),
+    },
+    GapQuestion.PERMISSION_UNRESOLVED: {
+        "role": (("aws", "iam", "list-attached-role-policies", "--role-name"), _NAME_RE, ()),
+        "user": (("aws", "iam", "list-attached-user-policies", "--user-name"), _NAME_RE, ()),
+    },
+    GapQuestion.MANAGED_POLICY_UNKNOWN: {
+        "": (("aws", "iam", "get-policy", "--policy-arn"), _ARN_VALUE_RE, ()),
+    },
+    GapQuestion.RESOURCE_POLICY_UNRESOLVED: {
+        "bucket": (("aws", "s3api", "get-bucket-policy", "--bucket"), _BUCKET_RE, ()),
+        "key": (("aws", "kms", "get-key-policy", "--key-id"), _KEY_ID_RE, ("--policy-name", "default")),
+    },
+}
+
+_NO_COMMAND = {
+    GapQuestion.ARN_UNRESOLVED: "which identity an ARN names cannot be asked of AWS; pin the ARN or the reference in the code",
+    GapQuestion.CHAIN_TRUNCATED: "a longer assume-role chain has no single question; review the roles along the chain",
+}
+
+
+def gap_cmd(question: GapQuestion, value: str, kind: str = "") -> tuple[str, ...] | None:
+    """The only place a settle command is built: fixed argv template, one substituted value that must full-match an
+    anchored pattern. Anything else (empty, leading '-', URL, space, shell syntax, endpoint override) is None."""
+    template = _TEMPLATES.get(question, {}).get(kind if kind in _TEMPLATES.get(question, {}) else "")
+    if template is None:
+        return None
+    prefix, pattern, suffix = template
+    if not isinstance(value, str) or value.startswith("-") or pattern.fullmatch(value) is None:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return None
+    return prefix + (value,) + suffix
+
+
+def _no_cmd_reason(question: GapQuestion, value: str, kind: str) -> str:
+    if question in _NO_COMMAND:
+        return _NO_COMMAND[question]
+    if kind not in _TEMPLATES.get(question, {}) and "" not in _TEMPLATES.get(question, {}):
+        return f"no read-only command applies to a {safe_inline(kind or 'unknown', 20)} here"
+    if not value:
+        return "the name is not a literal in the code (known only after apply); read it from the plan or state first"
+    return f"the value {safe_inline(value, 80)} is not a plain AWS name, so no command is built from it"
+
+
+_NEEDED = {
+    GapQuestion.TRUST_UNRESOLVED: "the role's trust policy (who may assume it)",
+    GapQuestion.PERMISSION_UNRESOLVED: "the policies attached to the identity (what it may do)",
+    GapQuestion.MANAGED_POLICY_UNKNOWN: "the managed policy's current document",
+    GapQuestion.ARN_UNRESOLVED: "which identity the ARN or reference names",
+    GapQuestion.CHAIN_TRUNCATED: "the roles beyond the depth limit",
+    GapQuestion.RESOURCE_POLICY_UNRESOLVED: "the resource policy of the bucket or key",
+}
+QUESTION_ORDER = {q: i for i, q in enumerate(GapQuestion)}
+
+
+@dataclass(frozen=True)
+class GapRecord:
+    resource: str
+    question: GapQuestion
+    why_unresolved: str
+    evidence_needed: str
+    settle_cmd: tuple[str, ...] | None
+    file: str
+    line: int
+    on_path: bool
+    rank_key: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resource": safe_inline(self.resource, 160), "question": self.question.value,
+            "why_unresolved": safe_inline(self.why_unresolved, 240), "evidence_needed": safe_inline(self.evidence_needed, 400),
+            "settle_cmd": [safe_inline(a, 300) for a in self.settle_cmd] if self.settle_cmd else None,
+            "file": safe_inline(self.file, 300), "line": self.line, "on_path": self.on_path, "rank_key": safe_inline(self.rank_key, 400),
+        }
+
+
+def _permission_gaps(graph: "_Graph", ag: AccessGraph) -> None:
+    """Identities whose effective statements are unresolved or reference a policy the built-in table cannot read."""
+    seen: set[tuple[str, GapQuestion, str]] = set()
+
+    def add(ident: Identity, q: GapQuestion, why: str, g: Grant, value: str, kind: str) -> None:
+        key = (ident.id, q, value)
+        if key not in seen:
+            seen.add(key)
+            ag.gaps.append(Gap(ident.id, why, g.file, g.line, q, value, kind, True))
+
+    for iid, grants in ag.grants.items():
+        ident = ag.identities.get(iid)
+        if ident is None:
+            continue
+        for g in grants:
+            s = g.statement
+            if s.file.startswith("managed-policy:"):
+                add(ident, GapQuestion.MANAGED_POLICY_UNKNOWN, s.unresolved_reason or "managed policy not resolved", g, s.file[len("managed-policy:"):], "")
+            elif s.unresolved_reason.startswith("policy ARN is not an AWS managed"):
+                node = graph.by_id.get(g.node_id)
+                arns = [a for a in graph._literal_candidates(node, ("policy_arn",)) if not a.startswith(AWS_MANAGED_PREFIX)] if node else []  # pyright: ignore[reportPrivateUsage]
+                for arn in arns or [""]:
+                    add(ident, GapQuestion.MANAGED_POLICY_UNKNOWN, s.unresolved_reason, g, arn, "")
+            elif _unresolved(s) and not s.file.startswith("aws-managed:"):
+                add(ident, GapQuestion.PERMISSION_UNRESOLVED, s.unresolved_reason or "policy statement not fully resolved", g, ident.name or "", ident.kind)
+
+
+def _on_path_ids(graph: "_Graph", ag: AccessGraph) -> tuple[set[str], dict[str, "Reach"]]:
+    """Identities on a reach path that ends at an escalation, a sensitive resource or credentials, or an account crossing."""
+    sensitive = _sensitive_ids(graph)
+    interesting: set[str] = set()
+    for i in ag.identities:
+        r = identity_reach(graph, ag, i)
+        if r.escalations or r.credential_hops or any(e.resource in sensitive for e in r.resources):
+            interesting.add(i)
+    out = set(interesting)
+    reaches: dict[str, Reach] = {}
+    for aid, A in ag.identities.items():
+        rc = reaches[aid] = reach(ag, aid)
+        for bid, edges in rc.paths.items():
+            B = ag.identities.get(bid)
+            if B is None or bid == aid:
+                continue
+            crossing = A.account is not None and B.account is not None and A.account != B.account
+            if bid in interesting or crossing:
+                out.add(aid)
+                out.update(e.dst for e in edges)
+    return out, reaches
+
+
+def _record(graph: "_Graph", gap: Gap, on_path: bool) -> GapRecord:
+    q = gap.question or GapQuestion.ARN_UNRESOLVED
+    cmd = gap_cmd(q, gap.value, gap.kind)
+    needed = _NEEDED[q]
+    if cmd is not None:
+        evidence = f"{needed}: run {' '.join(cmd)} and compare it with the code"
+    else:
+        evidence = f"{needed}: {_no_cmd_reason(q, gap.value, gap.kind)}"
+    return GapRecord(
+        gap.identity, q, gap.why, evidence, cmd, gap.file, gap.line, on_path,
+        f"{0 if on_path else 1}|{QUESTION_ORDER[q]:02d}|{gap.identity}|{gap.line}",
+    )
+
+
+def gap_records(graph: "_Graph") -> list[GapRecord]:
+    """Every unresolved question of the access graph as a typed record, on-path gaps first. Cached per run."""
+    cached = getattr(graph, "_gap_records", None)
+    if cached is not None:
+        return cached
+    ag = cached_access_graph(graph)
+    gaps = list(ag.gaps)
+    if not gaps and not ag.identities:
+        setattr(graph, "_gap_records", [])
+        return []
+    on_path, reaches = _on_path_ids(graph, ag)
+    for aid, rc in reaches.items():
+        if rc.truncated:
+            ident = ag.identities[aid]
+            gaps.append(Gap(aid, f"assume-role chain exceeds depth {MAX_DEPTH}", ident.node.file, ident.node.start_line,
+                            GapQuestion.CHAIN_TRUNCATED, "", ident.kind, True))
+    sensitive = _sensitive_ids(graph)
+    records: dict[tuple[str, GapQuestion, str], GapRecord] = {}
+    for gap in gaps:
+        rec = _record(graph, gap, gap.identity in on_path or gap.identity in sensitive)
+        records.setdefault((rec.resource, rec.question, gap.value), rec)  # one question per resource and value
+    out = sorted(records.values(), key=lambda r: (r.rank_key, r.file, r.why_unresolved))
+    setattr(graph, "_gap_records", out)
+    return out
+
+
+def gaps_touching(graph: "_Graph", node_ids: set[str]) -> tuple[dict[str, Any], ...]:
+    """Gap records whose resource is one of the nodes a finding's path runs through."""
+    return tuple(r.to_dict() for r in gap_records(graph) if r.resource in node_ids)

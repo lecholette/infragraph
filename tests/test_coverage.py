@@ -342,3 +342,38 @@ def test_markdown_is_safe_inline(tmp_path: Path) -> None:
     }
     text = coverage.render_coverage_markdown(payload)
     assert "\nINJECT" not in text and "a\\|b\\nINJECT" in text
+
+
+GAP_MODULE = """\
+variable "trust" {}
+resource "aws_iam_role" "b" {
+  name = "svc-b"
+  assume_role_policy = var.trust
+}
+resource "aws_iam_role_policy" "b_p" {
+  role = aws_iam_role.b.id
+  policy = jsonencode({Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = ["iam:PutRolePolicy"], Resource = "*" }]})
+}
+"""
+
+
+def test_on_path_settle_command_outranks_a_wider_non_path_fix(tmp_path: Path) -> None:
+    root = tmp_path / "live"
+    _w(root / "terragrunt.hcl", ROOT_HCL)
+    _w(root / "prod" / "account.hcl", 'locals {\n  account_id = "111122223333"\n}\n')
+    _w(root / "prod" / "us-east-1" / "region.hcl", 'locals {\n  region = "us-east-1"\n}\n')
+    _w(tmp_path / "mods" / "gap" / "main.tf", GAP_MODULE)
+    _stack(root, "prod/us-east-1/gap", "../../../../mods/gap", inputs='trust = "x"')
+    remote = "git::ssh://git@github.com/acme/mods.git//app?ref=v9.9.9"
+    _stack(root, "prod/us-east-1/r1", remote)
+    _stack(root, "prod/us-east-1/r2", remote)
+    db = tmp_path / "g.db"
+    sync_root(root.parent, db)
+    payload = _cov(db)
+    keys = [f["key"] for f in payload["actions"]]
+    assert any(k.startswith("map:") for k in keys)
+    map_fix = next(f for f in payload["actions"] if f["key"].startswith("map:"))
+    assert map_fix["stacks"] == 2
+    assert payload["best_action"]["cause"].startswith("access_")
+    assert "get-role --role-name svc-b" in payload["best_action"]["action"]
+    assert payload["best_action"]["on_path"] >= 1

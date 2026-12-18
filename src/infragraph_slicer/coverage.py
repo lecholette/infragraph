@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import shlex
 import sqlite3
 from collections import Counter
 from typing import Any
 
-from infragraph_slicer import deploy, iam, progress, store, terragrunt, tg_source, values
+from infragraph_slicer import access, deploy, iam, progress, store, terragrunt, tg_source, values
 from infragraph_slicer.query import Entity, _computed_by, _flatten, _raw_text, _strip_expr, entities_of  # pyright: ignore[reportPrivateUsage]
 from infragraph_slicer.exposure import _Graph  # pyright: ignore[reportPrivateUsage]
 from infragraph_slicer.refs import extract_refs
@@ -36,6 +37,12 @@ CAUSES: dict[str, str] = {
     "redacted": "value withheld by the sensitivity closure",
     "outside_boundary": "read outside the sync boundary or of an unreadable file",
     "other": "not classified",
+    "access_trust_unresolved": "who can assume a role is not resolved (trust policy)",
+    "access_permission_unresolved": "what an identity may do is not resolved (attached policies)",
+    "access_managed_policy_unknown": "an attached managed or customer policy whose document is unknown",
+    "access_arn_unresolved": "an ARN or reference that does not name one identity",
+    "access_chain_truncated": "an assume-role chain longer than the depth limit",
+    "access_resource_policy_unresolved": "a bucket or key policy that is not resolved",
 }
 
 _HELPERS = frozenset({
@@ -153,6 +160,44 @@ def classify_diagnostic(code: str, message: str) -> Cause:
         "MODULE_OUTPUT": "dependency_output",
     }
     return Cause(simple.get(code, "other"), code)
+
+
+def classify_gap(rec: "access.GapRecord") -> Cause:
+    """One access gap as a cause; its action is the read-only command that settles it (none when no command applies)."""
+    cause = f"access_{rec.question.value}"
+    if rec.settle_cmd is None:
+        return Cause(cause, rec.question.value)
+    cmd = shlex.join(rec.settle_cmd)
+    return Cause(cause, rec.question.value, f"settle:{cmd}", f"run {cmd} and compare the answer with the code")
+
+
+def _access_gaps(graph: _Graph, stacks: "_Stacks") -> dict[str, Any]:
+    """Access-graph gaps grouped per question, plus one fix per distinct settle command (on-path ones first)."""
+    by_cause: dict[str, dict[str, Any]] = {}
+    fixes: dict[str, dict[str, Any]] = {}
+    listed: list[dict[str, Any]] = []
+    for rec in access.gap_records(graph):
+        cause = classify_gap(rec)
+        node = graph.by_id.get(rec.resource)
+        sid = stacks.of_module_path(node.module_path) if node else ""
+        entry = by_cause.setdefault(cause.cause, {"cause": cause.cause, "meaning": CAUSES[cause.cause], "gaps": 0, "on_path": 0, "commands": set(), "examples": []})
+        entry["gaps"] += 1
+        entry["on_path"] += 1 if rec.on_path else 0
+        if rec.settle_cmd:
+            entry["commands"].add(shlex.join(rec.settle_cmd))
+        if len(entry["examples"]) < EXAMPLES:
+            entry["examples"].append(rec.to_dict())
+        listed.append(rec.to_dict())
+        if cause.action_key:
+            fix = fixes.setdefault(cause.action_key, {"action": cause.action, "cause": cause.cause, "stacks": set(), "diagnostics": 0, "on_path": 0})
+            fix["stacks"] |= {sid} if sid else set()
+            fix["diagnostics"] += 1
+            fix["on_path"] += 1 if rec.on_path else 0
+    groups = [
+        {**e, "commands": sorted(e["commands"])[:EXAMPLES]}
+        for e in sorted(by_cause.values(), key=lambda e: (-e["on_path"], -e["gaps"], e["cause"]))
+    ]
+    return {"by_cause": groups, "gaps": listed, "fixes": fixes}
 
 
 # ------------------------------------------------------------------------------------------------ stacks
@@ -419,6 +464,8 @@ def build_coverage(conn: sqlite3.Connection, stack_glob: str | None = None) -> d
     diags = _scan_diagnostics(conn, stacks, rows)
     progress.phase("coverage: deployments", f"{len(stacks.path_of)} stacks")
     deployments = stack_deployments(conn, graph)
+    progress.phase("coverage: access gaps")
+    access_gaps = _access_gaps(graph, stacks)
     incomplete = store.incomplete_codes(conn)
 
     stack_rows: list[dict[str, Any]] = []
@@ -460,8 +507,12 @@ def build_coverage(conn: sqlite3.Connection, stack_glob: str | None = None) -> d
     causes.sort(key=lambda c: (-c["diagnostics"], c["cause"]))
 
     fixes = sorted(
-        ({"action": f["action"], "cause": f["cause"], "stacks": len(f["stacks"]), "diagnostics": f["diagnostics"], "key": k} for k, f in diags["fixes"].items()),
-        key=lambda f: (-f["stacks"], -f["diagnostics"], f["key"]),
+        (
+            {"action": f["action"], "cause": f["cause"], "stacks": len(f["stacks"]), "diagnostics": f["diagnostics"], "key": k,
+             **({"on_path": f["on_path"]} if "on_path" in f else {})}
+            for k, f in {**diags["fixes"], **access_gaps["fixes"]}.items()
+        ),
+        key=lambda f: (-f.get("on_path", 0), -f["stacks"], -f["diagnostics"], f["key"]),
     )
     attr_causes = [
         {"cause": c, "meaning": CAUSES[c], "attributes": n, "top": [{"detail": d, "attributes": k} for d, k in attr_details[c].most_common(5)],
@@ -481,6 +532,7 @@ def build_coverage(conn: sqlite3.Connection, stack_glob: str | None = None) -> d
         },
         "diagnostics_by_cause": causes,
         "attributes_by_cause": attr_causes,
+        "access_gaps": {"total": len(access_gaps["gaps"]), "by_cause": access_gaps["by_cause"], "gaps": access_gaps["gaps"]},
         "best_action": fixes[0] if fixes else None,
         "actions": fixes[:10],
         "unresolved_policies": policies,
@@ -556,6 +608,14 @@ def render_coverage_markdown(payload: dict[str, Any], top: int = 10, stacks_show
         lines.append("## Actions, by stacks fixed")
         for f in payload["actions"][:top]:
             lines.append(f"- {si(f['action'])}: {f['stacks']} stacks, {f['diagnostics']} diagnostics")
+        lines.append("")
+    ag = payload.get("access_gaps") or {"total": 0, "by_cause": []}
+    if ag["total"]:
+        lines.append("## Access gaps (on the path to an escalation, sensitive data or another account first)")
+        for c in ag["by_cause"]:
+            lines.append(f"- {si(c['cause'])}: {c['gaps']} gaps, {c['on_path']} on path ({si(c['meaning'])})")
+            for cmd in c["commands"]:
+                lines.append(f"  - settle: {si(cmd)}")
         lines.append("")
     lines.append("## Unresolved attributes by cause")
     if payload["attributes_by_cause"]:

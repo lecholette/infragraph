@@ -3035,7 +3035,10 @@ def _rule_acc001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
 
     for res in access.escalation_results(graph):
         path = [Hop(h.node, h.file, h.line, h.why) for h in res.path]
-        out.append(_finding(meta, res.identity.id, path, possible=res.possible))
+        finding = _finding(meta, res.identity.id, path, possible=res.possible)
+        if res.gaps:
+            finding.access = {"gaps": list(res.gaps)}
+        out.append(finding)
 
 
 def _rule_acc002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
