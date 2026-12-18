@@ -168,6 +168,7 @@ class Finding:
     confidence: str = "confirmed"
     status: str = "active"
     mitigation: Hop | None = None
+    access: dict[str, Any] | None = None  # ACC002: rank key, target identity and account, what it adds
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -183,6 +184,8 @@ class Finding:
         }
         if self.mitigation is not None:
             payload["mitigation"] = self.mitigation.to_dict()
+        if self.access is not None:
+            payload["access"] = self.access
         return payload
 
 
@@ -3035,6 +3038,16 @@ def _rule_acc001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         out.append(_finding(meta, res.identity.id, path, possible=res.possible))
 
 
+def _rule_acc002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    from infragraph_slicer import access
+
+    for res in access.acc002_results(graph):
+        path = [Hop(h.node, h.file, h.line, h.why) for h in res.path]
+        finding = _finding(meta, res.workload.id, path, possible=res.possible)
+        finding.access = res.payload
+        out.append(finding)
+
+
 _RULES = {
     "EXP001": _rule_exp001,
     "EXP002": _rule_exp002,
@@ -3058,6 +3071,7 @@ _RULES = {
     "CLI005": _rule_cli005,
     "CLI006": _rule_cli006,
     "ACC001": _rule_acc001,
+    "ACC002": _rule_acc002,
 }
 
 
@@ -3130,6 +3144,7 @@ def evaluate(
     spec_path: str | Path | None = None,
     min_severity: str | None = None,
     owned_accounts: Iterable[str] | None = None,
+    prod_accounts: Iterable[str] | None = None,
 ) -> ExposureResult:
     payload = _read_spec_payload(spec_path)
     spec = load_default_spec()
@@ -3160,6 +3175,10 @@ def evaluate(
             finding.confidence = "possible"
             unproven.add(id(finding))
     _apply_verdicts(graph, findings, unproven)
+    if prod_accounts:
+        from infragraph_slicer import access
+
+        findings = access.narrow_acc002(findings, {str(a).strip() for a in prod_accounts if str(a).strip()})
     findings = _filter_min_severity(findings, min_severity)
     findings = _annotate_sources(graph, findings)
     findings.sort(

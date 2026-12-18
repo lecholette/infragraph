@@ -153,6 +153,13 @@
       "title": "Identity can grant itself more access",
       "remediation": "Remove the IAM write actions (policy attach/put, policy versions, trust updates, key creation, PassRole to compute) from this identity and from every role it can assume, or scope them to specific resources with a permissions boundary.",
       "enabled": true
+    },
+    {
+      "id": "ACC002",
+      "severity": "high",
+      "title": "Workload can obtain credentials with broader access",
+      "remediation": "Scope the workload role so it cannot assume roles, or read secrets, that carry more access than it needs; split the broader role's duties or add a permissions boundary.",
+      "enabled": true
     }
   ]
 }

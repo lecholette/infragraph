@@ -674,8 +674,63 @@ def build_access_graph(graph: "_Graph") -> AccessGraph:
         if node.kind == "resource" and node.type in IDENTITY_TYPES:
             ag.identities[node.id] = _identity(graph, node)
     _build_grants(graph, ag)
+    _build_resource_policy_grants(graph, ag)
     _build_edges(graph, ag)
     return ag
+
+
+def cached_access_graph(graph: "_Graph") -> AccessGraph:
+    """One access graph per exposure run, shared by ACC001 and ACC002."""
+    ag = getattr(graph, "_access_graph", None)
+    if ag is None:
+        ag = build_access_graph(graph)
+        setattr(graph, "_access_graph", ag)
+    return ag
+
+
+# ---- resource policies: grants that name a principal ----
+
+# policy-bearing resource type -> attribute naming the resource it protects (None: the policy's own node)
+RESOURCE_POLICIES: dict[str, str | None] = {"aws_s3_bucket_policy": "bucket", "aws_kms_key": None}
+
+
+def _policy_owner(graph: "_Graph", node: "NodeRecord") -> "NodeRecord | None":
+    attr = RESOURCE_POLICIES[node.type]
+    if attr is None:
+        return node
+    targets = graph.resolved_targets(node, (attr,))
+    return targets[0] if len(targets) == 1 else None
+
+
+def _build_resource_policy_grants(graph: "_Graph", ag: AccessGraph) -> None:
+    """Allow statements of bucket/key policies that name a principal become extra grants of that identity, scoped
+    to the protected resource. Account-root and wildcard principals add nothing (they still need the identity half,
+    which is already counted); an ARN that cannot be pinned to one identity grants its candidates as POSSIBLE."""
+    for node in graph.nodes:
+        if node.kind != "resource" or node.type not in RESOURCE_POLICIES:
+            continue
+        owner = _policy_owner(graph, node)
+        for raw, stmt in _trust_pairs(graph, node):
+            if _effect_level(stmt) is Level.NONE:
+                continue
+            scoped = replace(
+                stmt, resources=[owner.id] if owner else [], resolved_nodes=[owner.id] if owner else [],
+                resources_unknown=owner is None, not_resources=[], not_resources_unknown=False,
+                possible=stmt.possible or owner is None,
+            )
+            pids = [pid for t, pid in raw.principals if str(t) in ("AWS", "*")]
+            if raw.principals_unknown and not pids:
+                ag.gaps.append(Gap(node.id, "resource policy principal not resolved", stmt.file, stmt.line))
+            for pid in pids:
+                for src in _classify_principal(graph, ag, node, pid):
+                    if src.kind == "unresolved":
+                        ag.gaps.append(Gap(node.id, f"resource policy principal unresolved ({safe_inline(src.text, 160)})", stmt.file, stmt.line))
+                    if src.overflow:
+                        ag.gaps.append(Gap(node.id, f"resource policy principal {safe_inline(src.text, 160)} matches more than {MAX_CANDIDATES} identities", stmt.file, stmt.line))
+                    for m in src.identities:
+                        poss = src.possible or m.possible or stmt.principals_unknown or raw.principals_unknown
+                        g = Grant(replace(scoped, possible=scoped.possible or poss), node.id, stmt.file, stmt.line, node.id)
+                        ag.grants.setdefault(m.identity.id, []).append(g)
 
 
 # ---- reach ----
@@ -762,7 +817,7 @@ def _compose(entry: EscalationEntry, grants: list[Grant]) -> tuple[Level, tuple[
 
 
 def escalation_results(graph: "_Graph") -> list[EscalationResult]:
-    ag = build_access_graph(graph)
+    ag = cached_access_graph(graph)
     catalog = load_escalation()
     for gap in ag.gaps:
         node = graph.by_id.get(gap.identity)
@@ -808,3 +863,315 @@ def _hops(ag: AccessGraph, ident: Identity, entry: EscalationEntry, rid: str, pa
             why += f" (worst case: {safe_inline(g.statement.unresolved_reason, 160)})"
         hops.append(HopSpec(g.node_id, g.file, g.line, why))
     return tuple(hops)
+
+
+# ---- ACC002: workload -> role -> credentials with broader access ----
+
+# workload type -> attributes that link it to its role (directly, or through an instance profile).
+# One row per workload type; ECS/EKS/OIDC are later rows.
+WORKLOAD_LINKS: dict[str, tuple[str, ...]] = {
+    "aws_instance": ("iam_instance_profile", "role"),
+    "aws_launch_template": ("iam_instance_profile", "role"),
+    "aws_launch_configuration": ("iam_instance_profile", "role"),
+    "aws_lambda_function": ("iam_instance_profile", "role"),
+}
+
+# stored-credential source type -> (read actions, attribute naming its customer key)
+CREDENTIAL_SOURCES: dict[str, tuple[tuple[str, ...], str]] = {
+    "aws_secretsmanager_secret": (("secretsmanager:GetSecretValue",), "kms_key_id"),
+    "aws_ssm_parameter": (("ssm:GetParameter", "ssm:GetParameters"), "key_id"),
+}
+DECRYPT_ACTION = "kms:Decrypt"
+_AWS_KEY_RE = re.compile(r"^(alias/)?aws/", re.I)
+
+TIERS = {"escalation": 0, "sensitive": 1, "account": 2, "other": 3}
+MAX_ADD_HOPS = 5
+
+
+def rank_tier(tier: str) -> int:
+    return TIERS[tier]
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One (resource, action) an identity is granted. possible: the statement behind it is unresolved."""
+    resource: str
+    action: str
+    possible: bool
+    grant: Grant | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class Add:
+    tier: str
+    what: str
+    resource: str
+    possible: bool = False
+    grant: Grant | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class CredHop:
+    node: "NodeRecord"
+    possible: bool
+    grant: Grant | None = field(default=None, compare=False)
+
+
+@dataclass
+class IdentityReach:
+    resources: list[Entry]
+    escalations: dict[str, Level]
+    credential_hops: dict[str, CredHop]
+
+    @property
+    def has_possible(self) -> bool:
+        return (any(e.possible for e in self.resources) or Level.POSSIBLE in self.escalations.values()
+                or any(h.possible for h in self.credential_hops.values()))
+
+
+def _glob(pattern: str, text: str) -> bool:
+    return fnmatch.fnmatchcase(text.lower(), _INTERP_RE.sub("*", pattern).lower())
+
+
+def entry_covered(entry: Entry, against: list[Entry]) -> bool:
+    """A certain entry is subtracted when a certain entry of the other side covers its resource and action."""
+    if entry.possible:
+        return False
+    for a in against:
+        if a.possible:
+            continue
+        if (a.resource == "*" or a.resource == entry.resource or _glob(a.resource, entry.resource)) and \
+                (a.action == "*" or _glob(a.action, entry.action)):
+            return True
+    return False
+
+
+def rank_adds(adds: list[Add]) -> list[Add]:
+    return sorted(adds, key=lambda a: (TIERS[a.tier], a.resource, a.what))
+
+
+def _entries(ag: AccessGraph, ident_id: str) -> list[Entry]:
+    out: list[Entry] = []
+    for g in ag.grants.get(ident_id, []):
+        s = g.statement
+        if _effect_level(s) is Level.NONE:
+            continue
+        if _unresolved(s) and (s.actions_unknown or s.effect_unknown or not s.actions and not s.not_actions):
+            out.append(Entry("?", "?", True, g))
+            continue
+        keys = list(dict.fromkeys(s.resolved_nodes or s.resources)) or ["?"]
+        res_poss = _unresolved(s) or s.resources_unknown or bool(s.not_resources) or not (s.resolved_nodes or s.resources)
+        for key in keys:
+            for action in s.actions or ["notaction:" + ",".join(s.not_actions)]:
+                out.append(Entry(key, action, res_poss or not s.actions, g))
+    return out
+
+
+def _node_cover(stmt: iam.Statement, node: "NodeRecord", pattern_of: Any) -> Level:
+    """How well the statement's resource scope names this node: '*', a reference to it, or an ARN pattern."""
+    if stmt.resources_unknown or stmt.not_resources_unknown or stmt.not_resources:
+        return Level.POSSIBLE
+    best = Level.NONE
+    for res in stmt.resources:
+        res = res.strip()
+        if res == "*" or res == node.id:
+            return Level.CERTAIN
+        tail = pattern_of(res)
+        if tail is not None:
+            best = max(best, Level.POSSIBLE if "${" in res else Level.CERTAIN)
+        elif "${" in res:
+            best = max(best, Level.POSSIBLE)
+    if node.id in stmt.resolved_nodes:
+        return Level.CERTAIN
+    if not stmt.resources and stmt.actions_unknown:
+        return Level.POSSIBLE
+    return best
+
+
+def _covering(graph: "_Graph", ag: AccessGraph, ident_id: str, node: "NodeRecord", actions: tuple[str, ...]
+              ) -> tuple[Level, Grant | None]:
+    name = _literal(graph, node, "name")
+
+    def matcher(res: str) -> str | None:
+        if name is None:
+            return res  # name unknown: any ARN of this service could be it
+        if node.type == "aws_secretsmanager_secret":
+            tail = res.split(":", 6)[-1] if res.count(":") >= 6 else res
+            return res if _glob(tail, name) or _glob(tail, name + "-XXXXXX") else None
+        tail = res.split(":", 5)[-1] if res.count(":") >= 5 else res
+        want = "parameter" + (name if name.startswith("/") else "/" + name)
+        return res if _glob(tail, want) else None
+
+    best: tuple[Level, Grant | None] = (Level.NONE, None)
+    for g in ag.grants.get(ident_id, []):
+        s = g.statement
+        act = max((statement_covers_action(s, a) for a in actions), default=Level.NONE)
+        if act is Level.NONE:
+            continue
+        if node.type == "aws_kms_key":
+            res = _node_cover(s, node, lambda r: r if _glob(r, "arn:aws:kms:x:x:key/x") else None)
+        else:
+            res = _node_cover(s, node, matcher)
+        lvl = min(act, res)
+        if lvl is not Level.NONE and _unresolved(s):
+            lvl = Level.POSSIBLE
+        if lvl > best[0]:
+            best = (lvl, g)
+    return best
+
+
+def _credential_hops(graph: "_Graph", ag: AccessGraph, ident_id: str) -> dict[str, CredHop]:
+    out: dict[str, CredHop] = {}
+    for node in graph.nodes:
+        spec = CREDENTIAL_SOURCES.get(node.type) if node.kind == "resource" else None
+        if spec is None:
+            continue
+        actions, key_attr = spec
+        lvl, grant = _covering(graph, ag, ident_id, node, actions)
+        if lvl is Level.NONE:
+            continue
+        if key_attr in node.attrs:
+            key = _literal(graph, node, key_attr)
+            keys = graph.resolved_targets(node, (key_attr,))
+            if keys:
+                dec = max((_covering(graph, ag, ident_id, k, (DECRYPT_ACTION,))[0] for k in keys), default=Level.NONE)
+                if dec is Level.NONE:
+                    continue
+                lvl = min(lvl, dec)
+            elif key is None:
+                lvl = Level.POSSIBLE  # customer key not resolved: decrypt rights unknown
+            elif not _AWS_KEY_RE.match(key):
+                lvl = min(lvl, Level.POSSIBLE)
+        out[node.id] = CredHop(node, lvl is Level.POSSIBLE, grant)
+    return out
+
+
+def identity_reach(graph: "_Graph", ag: AccessGraph, ident_id: str) -> IdentityReach:
+    """What an identity can touch by its own statements (inline, attached, managed, resource policies): resource
+    entries, escalation catalog ids hit, and stored credentials it can read (a hop, never followed further)."""
+    catalog = load_escalation()
+    esc = {eid: lvl for eid, (lvl, _g, _a) in _identity_matches(ag, ident_id, catalog).items()}
+    return IdentityReach(_entries(ag, ident_id), esc, _credential_hops(graph, ag, ident_id))
+
+
+def workloads_for_role(graph: "_Graph", role: "NodeRecord") -> list["NodeRecord"]:
+    carriers = {role.id} | {p.id for p in graph.profiles_for_role(role)}
+    out: list["NodeRecord"] = []
+    for node in graph.nodes:
+        attrs = WORKLOAD_LINKS.get(node.type) if node.kind == "resource" else None
+        if attrs is None:
+            continue
+        if any(t.id in carriers for t in graph.resolved_targets(node, attrs)):
+            out.append(node)
+    return out
+
+
+def _sensitive_ids(graph: "_Graph") -> frozenset[str]:
+    """Resources the sensitivity closure found secret attributes on; sensitivity.compute alone decides."""
+    cached = getattr(graph, "_sensitive_ids", None)
+    if cached is None:
+        from . import sensitivity
+
+        closure = sensitivity.compute(list(graph.nodes))
+        cached = frozenset(i for i, attrs in closure.secret_attrs.items() if attrs)
+        setattr(graph, "_sensitive_ids", cached)
+    return cached
+
+
+def _compute_adds(graph: "_Graph", A: Identity, B: Identity, rA: IdentityReach, rB: IdentityReach
+                  ) -> list[Add]:
+    cross = A.account is not None and B.account is not None and A.account != B.account
+    sensitive = _sensitive_ids(graph)
+    adds: list[Add] = []
+    for eid, lvl in rB.escalations.items():
+        if eid not in rA.escalations:
+            adds.append(Add("escalation", eid, B.id, lvl is Level.POSSIBLE))
+    for nid, hop in rB.credential_hops.items():
+        if nid not in rA.credential_hops:
+            adds.append(Add("sensitive", f"can obtain stored credentials in {safe_inline(nid, 120)}", nid, hop.possible, hop.grant))
+    seen: set[tuple[str, str]] = set()
+    for e in rB.resources:
+        if entry_covered(e, rA.resources) or (e.resource, e.action) in seen:
+            continue
+        seen.add((e.resource, e.action))
+        tier = "sensitive" if e.resource in sensitive else "account" if cross else "other"
+        adds.append(Add(tier, f"{safe_inline(e.action, 80)} on {safe_inline(e.resource, 160)}", e.resource, e.possible, e.grant))
+    return rank_adds(adds)
+
+
+@dataclass(frozen=True)
+class Acc002Result:
+    workload: "NodeRecord"
+    path: tuple[HopSpec, ...]
+    possible: bool
+    payload: dict[str, Any]
+
+
+def _add_hop(add: Add, who: str, fallback: "NodeRecord") -> HopSpec:
+    g = add.grant
+    node, file, line = (g.node_id, g.file, g.line) if g else (fallback.id, fallback.file, fallback.start_line)
+    return HopSpec(node, file, line, f"{safe_inline(who, 120)} adds [{add.tier}] {add.what}" + (" (possible)" if add.possible else ""))
+
+
+def acc002_results(graph: "_Graph") -> list[Acc002Result]:
+    ag = cached_access_graph(graph)
+    out: list[Acc002Result] = []
+    reaches: dict[str, IdentityReach] = {}
+
+    def get(i: str) -> IdentityReach:
+        if i not in reaches:
+            reaches[i] = identity_reach(graph, ag, i)
+        return reaches[i]
+
+    for aid, A in ag.identities.items():
+        if A.kind != "role":
+            continue
+        workloads = workloads_for_role(graph, A.node)
+        if not workloads:
+            continue
+        rA = get(aid)
+        rc = reach(ag, aid)
+        for W in workloads:
+            w_hop = HopSpec(W.id, W.file, W.start_line, f"{safe_inline(W.type, 60)} {safe_inline(W.id, 120)} runs as {safe_inline(aid, 120)}")
+            if rA.credential_hops:
+                hops = sorted(rA.credential_hops.values(), key=lambda h: h.node.id)
+                path = [w_hop] + [HopSpec(h.node.id, h.node.file, h.node.start_line,
+                                          f"{safe_inline(aid, 120)} can obtain stored credentials in {safe_inline(h.node.id, 120)}"
+                                          + (" (possible)" if h.possible else ""))
+                                  for h in hops]
+                out.append(Acc002Result(W, tuple(path), True, {
+                    "rank_key": f"{TIERS['sensitive']}|{W.id}|{aid}", "target": aid, "target_account": A.account,
+                    "adds": [], "credential_hops": [h.node.id for h in hops]}))
+            for bid, edges in rc.paths.items():
+                B = ag.identities.get(bid)
+                if B is None or bid == aid:
+                    continue
+                rB = get(bid)
+                adds = _compute_adds(graph, A, B, rA, rB)
+                path_poss = any(e.possible for e in edges)
+                unsure = rA.has_possible or rB.has_possible or path_poss or rc.truncated
+                if not adds and not unsure:
+                    continue
+                path = [w_hop]
+                for edge in edges:
+                    for file, line, why in edge.evidence:
+                        path.append(HopSpec(edge.dst, file, line, why + (" (possible)" if edge.possible else "")))
+                path.extend(_add_hop(a, bid, B.node) for a in adds[:MAX_ADD_HOPS])
+                if not adds:
+                    path.append(HopSpec(bid, B.node.file, B.node.start_line, f"{safe_inline(bid, 120)} may add access; policies not fully resolved"))
+                best = TIERS[adds[0].tier] if adds else TIERS["other"]
+                out.append(Acc002Result(W, tuple(path), unsure or any(a.possible for a in adds), {
+                    "rank_key": f"{best}|{W.id}|{bid}", "target": bid, "target_account": B.account,
+                    "adds": [{"tier": a.tier, "what": a.what, "resource": a.resource, "possible": a.possible} for a in adds],
+                    "credential_hops": sorted(rB.credential_hops)}))
+    return out
+
+
+def narrow_acc002(findings: list[Any], prod_accounts: set[str]) -> list[Any]:
+    """--prod: keep ACC002 findings whose target identity is in a named account (or whose account is unknown);
+    every other rule is untouched."""
+    return [
+        f for f in findings
+        if f.rule_id != "ACC002" or f.access is None
+        or f.access.get("target_account") is None or f.access["target_account"] in prod_accounts
+    ]

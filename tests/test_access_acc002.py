@@ -1,0 +1,286 @@
+"""ACC002 (workload can obtain credentials with broader access), through the exposure entry point and the CLI."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from infragraph_slicer import access, store
+from infragraph_slicer.cli import main
+from infragraph_slicer.exposure import ExposureResult, evaluate
+from infragraph_slicer.tf_extractor import sync_root
+
+ACCT = 'provider "aws" {\n  allowed_account_ids = ["111122223333"]\n}\n'
+B_ARN = "arn:aws:iam::111122223333:role/b"
+
+
+def _sync(tmp_path: Path, files: dict[str, str]) -> Path:
+    root = tmp_path / "tree"
+    for name, body in files.items():
+        p = root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body)
+    db = tmp_path / "g.db"
+    sync_root(root, db)
+    return db
+
+
+def _run(tmp_path: Path, tf: str, extra: dict[str, str] | None = None) -> ExposureResult:
+    db = _sync(tmp_path, {"main.tf": tf, **(extra or {})})
+    conn = store.connect(db)
+    try:
+        return evaluate(conn)
+    finally:
+        conn.close()
+
+
+def _acc2(result: ExposureResult) -> list[Any]:
+    return [f for f in result.findings if f.rule_id == "ACC002"]
+
+
+def _role(name: str, trust: str = "") -> str:
+    trust = trust or '{Service="ec2.amazonaws.com"}'
+    return f'''
+resource "aws_iam_role" "{name}" {{
+  name = "{name}"
+  assume_role_policy = jsonencode({{Version="2012-10-17", Statement=[{{Effect="Allow", Principal={trust}, Action="sts:AssumeRole"}}]}})
+}}
+'''
+
+
+def _policy(role: str, actions: str, resource: str = '"*"', label: str = "") -> str:
+    return f'''
+resource "aws_iam_role_policy" "{label or role}_p" {{
+  role = aws_iam_role.{role}.id
+  policy = jsonencode({{Version="2012-10-17", Statement=[{{Effect="Allow", Action={actions}, Resource={resource}}}]}})
+}}
+'''
+
+
+EC2_A = '''
+resource "aws_iam_instance_profile" "ip" {
+  role = aws_iam_role.a.name
+}
+resource "aws_instance" "web" {
+  iam_instance_profile = aws_iam_instance_profile.ip.name
+}
+'''
+LAMBDA_A = '''
+resource "aws_lambda_function" "fn" {
+  function_name = "fn"
+  role = aws_iam_role.a.arn
+}
+'''
+B_TRUST = '{AWS="arn:aws:iam::111122223333:role/a"}'
+
+
+def _chain(a_actions: str, b_actions: str, workload: str = EC2_A, b_resource: str = '"*"') -> str:
+    return (ACCT + workload + _role("a") + _role("b", B_TRUST)
+            + _policy("a", a_actions, '"*"') + _policy("a", '["sts:AssumeRole"]', f'"{B_ARN}"', "a_assume")
+            + _policy("b", b_actions, b_resource))
+
+
+def test_ec2_role_assuming_broader_role_is_acc002(tmp_path):
+    [f] = _acc2(_run(tmp_path, _chain('["s3:GetObject"]', '["s3:*"]')))
+    assert f.anchor == "aws_instance.web" and f.severity == "high"
+    assert f.title == "Workload can obtain credentials with broader access"
+    assert f.confidence == "confirmed"
+    hops = " | ".join(h.why for h in f.path)
+    assert "aws_iam_role.a" in hops and "aws_iam_role.b" in hops and "s3:*" in hops
+    assert f.path[-1].file == "main.tf" and f.path[-1].line > 0
+    assert f.to_dict()["access"]["target"] == "aws_iam_role.b"
+
+
+def test_same_reach_is_not_acc002(tmp_path):
+    assert _acc2(_run(tmp_path, _chain('["s3:GetObject"]', '["s3:GetObject"]'))) == []
+
+
+def test_narrower_target_is_not_acc002(tmp_path):
+    assert _acc2(_run(tmp_path, _chain('["s3:*"]', '["s3:GetObject"]'))) == []
+
+
+def test_escalation_hit_ranks_before_plain_adds(tmp_path):
+    tf = _chain('["s3:GetObject"]', '["iam:PutRolePolicy","s3:*"]')
+    [f] = _acc2(_run(tmp_path, tf))
+    acc = f.to_dict()["access"]
+    assert acc["adds"][0]["tier"] == "escalation" and "ESC-PUT-POLICY" in acc["adds"][0]["what"]
+    assert acc["rank_key"].startswith("0|")
+
+
+def test_lambda_secret_read_lists_credential_hop(tmp_path):
+    tf = (ACCT + LAMBDA_A + _role("a", '{Service="lambda.amazonaws.com"}')
+          + 'resource "aws_secretsmanager_secret" "db" {\n  name = "prod/db"\n}\n'
+          + _policy("a", '["secretsmanager:GetSecretValue"]', '"*"'))
+    [f] = _acc2(_run(tmp_path, tf))
+    assert f.anchor == "aws_lambda_function.fn" and f.confidence == "possible"
+    assert any("can obtain stored credentials in aws_secretsmanager_secret.db" in h.why for h in f.path)
+    assert f.to_dict()["access"]["credential_hops"] == ["aws_secretsmanager_secret.db"]
+
+
+def test_ssm_parameter_read_is_credential_hop(tmp_path):
+    tf = (ACCT + LAMBDA_A + _role("a", '{Service="lambda.amazonaws.com"}')
+          + 'resource "aws_ssm_parameter" "p" {\n  name = "/prod/key"\n  type = "SecureString"\n  value = "x"\n}\n'
+          + _policy("a", '["ssm:GetParameter"]', '"arn:aws:ssm:us-east-1:111122223333:parameter/prod/*"'))
+    [f] = _acc2(_run(tmp_path, tf))
+    assert f.to_dict()["access"]["credential_hops"] == ["aws_ssm_parameter.p"]
+
+
+def test_secret_scoped_to_other_name_is_no_hop(tmp_path):
+    tf = (ACCT + LAMBDA_A + _role("a", '{Service="lambda.amazonaws.com"}')
+          + 'resource "aws_secretsmanager_secret" "db" {\n  name = "prod/db"\n}\n'
+          + _policy("a", '["secretsmanager:GetSecretValue"]',
+                    '"arn:aws:secretsmanager:us-east-1:111122223333:secret:staging/*"'))
+    assert _acc2(_run(tmp_path, tf)) == []
+
+
+def test_cmk_secret_needs_decrypt_on_the_key(tmp_path):
+    base = (ACCT + LAMBDA_A + _role("a", '{Service="lambda.amazonaws.com"}')
+            + 'resource "aws_kms_key" "k" {\n  description = "k"\n}\n'
+            + 'resource "aws_secretsmanager_secret" "db" {\n  name = "prod/db"\n  kms_key_id = aws_kms_key.k.arn\n}\n'
+            + _policy("a", '["secretsmanager:GetSecretValue"]', '"*"'))
+    assert _acc2(_run(tmp_path, base)) == []
+    tmp2 = tmp_path / "two"
+    tmp2.mkdir()
+    withdec = base + _policy("a", '["kms:Decrypt"]', '"*"', "a_dec")
+    [f] = _acc2(_run(tmp2, withdec))
+    assert f.to_dict()["access"]["credential_hops"] == ["aws_secretsmanager_secret.db"]
+
+
+def test_unresolved_target_policy_is_possible_not_dropped(tmp_path):
+    tf = (ACCT + EC2_A + 'variable "pol" {}\n' + _role("a") + _role("b", B_TRUST)
+          + _policy("a", '["s3:GetObject"]') + _policy("a", '["sts:AssumeRole"]', f'"{B_ARN}"', "a_assume")
+          + '''
+resource "aws_iam_role_policy" "b_p" {
+  role = aws_iam_role.b.id
+  policy = var.pol
+}
+''')
+    [f] = _acc2(_run(tmp_path, tf))
+    assert f.confidence == "possible" and f.anchor == "aws_instance.web"
+
+
+def test_bucket_policy_grant_to_target_counts(tmp_path):
+    tf = (_chain('["s3:GetObject"]', '["s3:GetObject"]', b_resource='"arn:aws:s3:::mine/*"')
+          + 'resource "aws_s3_bucket" "other" {\n  bucket = "other"\n}\n'
+          + '''
+resource "aws_s3_bucket_policy" "bp" {
+  bucket = aws_s3_bucket.other.id
+  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={AWS="arn:aws:iam::111122223333:role/b"}, Action="s3:DeleteObject", Resource="arn:aws:s3:::other/*"}]})
+}
+''')
+    [f] = _acc2(_run(tmp_path, tf))
+    assert "s3:DeleteObject" in " | ".join(h.why for h in f.path)
+    assert any(a["resource"] == "aws_s3_bucket.other" for a in f.to_dict()["access"]["adds"])
+
+
+def test_kms_key_policy_grant_to_target_counts(tmp_path):
+    tf = (_chain('["s3:GetObject"]', '["s3:GetObject"]')
+          + '''
+resource "aws_kms_key" "k" {
+  description = "k"
+  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={AWS="arn:aws:iam::111122223333:role/b"}, Action="kms:Decrypt", Resource="*"}]})
+}
+''')
+    [f] = _acc2(_run(tmp_path, tf))
+    assert any(a["resource"] == "aws_kms_key.k" for a in f.to_dict()["access"]["adds"])
+
+
+def test_unresolved_bucket_policy_principal_is_possible_grant(tmp_path):
+    tf = (_chain('["s3:GetObject"]', '["s3:GetObject"]')
+          + 'variable "acct" {}\nresource "aws_s3_bucket" "other" {\n  bucket = "other"\n}\n'
+          + '''
+resource "aws_s3_bucket_policy" "bp" {
+  bucket = aws_s3_bucket.other.id
+  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={AWS="arn:aws:iam::${var.acct}:role/b"}, Action="s3:DeleteObject", Resource="arn:aws:s3:::other/*"}]})
+}
+''')
+    [f] = _acc2(_run(tmp_path, tf))
+    assert f.confidence == "possible"
+
+
+def _two_account_files(b_actions: str) -> dict[str, str]:
+    root = (ACCT + EC2_A + _role("a") + _policy("a", '["s3:GetObject"]')
+            + _policy("a", '["sts:AssumeRole"]', '"arn:aws:iam::999988887777:role/b"', "a_assume")
+            + 'module "bm" {\n  source = "./bm"\n}\n')
+    child = ('provider "aws" {\n  allowed_account_ids = ["999988887777"]\n}\n'
+             + _role("b", '{AWS="arn:aws:iam::111122223333:role/a"}') + _policy("b", b_actions))
+    return {"main.tf": root, "bm/main.tf": child}
+
+
+def test_cross_account_target_is_ranked_as_account_crossing(tmp_path):
+    db = _sync(tmp_path, _two_account_files('["s3:PutObject"]'))
+    conn = store.connect(db)
+    try:
+        r = evaluate(conn)
+    finally:
+        conn.close()
+    [f] = _acc2(r)
+    acc = f.to_dict()["access"]
+    assert acc["target_account"] == "999988887777"
+    assert acc["rank_key"].startswith("2|") and acc["adds"][0]["tier"] == "account"
+
+
+def _cli_json(db: Path, *extra: str, capsys: Any) -> list[dict[str, Any]]:
+    main(["exposure", "--db", str(db), "--format", "json", *extra])
+    out = capsys.readouterr().out
+    return json.loads(out)["findings"] if out.lstrip().startswith("{") else json.loads(out)
+
+
+def test_prod_filter_narrows_only_acc002(tmp_path, capsys):
+    files = _two_account_files('["iam:PutRolePolicy"]')
+    db = _sync(tmp_path, files)
+    everything = _cli_json(db, capsys=capsys)
+    assert {f["rule_id"] for f in everything} >= {"ACC001", "ACC002"}
+    other = _cli_json(db, "--prod", "111122223333", capsys=capsys)
+    assert not [f for f in other if f["rule_id"] == "ACC002"]
+    assert [f for f in other if f["rule_id"] == "ACC001"] == [f for f in everything if f["rule_id"] == "ACC001"]
+    assert len(other) == len(everything) - len([f for f in everything if f["rule_id"] == "ACC002"])
+    kept = _cli_json(db, "--prod", "111122223333", "--prod", "999988887777", capsys=capsys)
+    assert kept == everything
+
+
+def test_rank_tiers_are_ordered_and_stable():
+    assert access.rank_tier("escalation") < access.rank_tier("sensitive") < access.rank_tier("account") < access.rank_tier("other")
+    adds = [access.Add("other", "s3:x on *", "*"), access.Add("escalation", "ESC-1", "r"),
+            access.Add("account", "cross", "r"), access.Add("sensitive", "db", "n")]
+    assert [a.tier for a in access.rank_adds(adds)] == ["escalation", "sensitive", "account", "other"]
+
+
+def test_entry_cover_subtracts_narrower_entries():
+    a = [access.Entry("*", "s3:*", False)]
+    assert access.entry_covered(access.Entry("arn:aws:s3:::b/*", "s3:GetObject", False), a)
+    assert not access.entry_covered(access.Entry("*", "iam:PutRolePolicy", False), a)
+    assert not access.entry_covered(access.Entry("*", "s3:GetObject", True), [access.Entry("x", "s3:GetObject", False)])
+
+
+def test_equal_reach_with_unresolved_source_side_is_possible_not_dropped(tmp_path):
+    tf = (_chain('["s3:GetObject"]', '["s3:GetObject"]') + 'variable "pol" {}\n'
+          + '''
+resource "aws_iam_role_policy" "a_unknown" {
+  role = aws_iam_role.a.id
+  policy = var.pol
+}
+''')
+    [f] = _acc2(_run(tmp_path, tf))
+    assert f.confidence == "possible"
+
+
+def test_same_escalation_on_both_sides_adds_nothing(tmp_path):
+    assert _acc2(_run(tmp_path, _chain('["iam:PutRolePolicy"]', '["iam:PutRolePolicy"]'))) == []
+
+
+def test_bucket_policy_deny_does_not_grant(tmp_path):
+    tf = (_chain('["s3:GetObject"]', '["s3:GetObject"]')
+          + 'resource "aws_s3_bucket" "other" {\n  bucket = "other"\n}\n'
+          + '''
+resource "aws_s3_bucket_policy" "bp" {
+  bucket = aws_s3_bucket.other.id
+  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Deny", Principal={AWS="arn:aws:iam::111122223333:role/b"}, Action="s3:DeleteObject", Resource="arn:aws:s3:::other/*"}]})
+}
+''')
+    assert _acc2(_run(tmp_path, tf)) == []
+
+
+def test_possible_entry_never_covers():
+    cover = [access.Entry("*", "*", True)]
+    assert not access.entry_covered(access.Entry("*", "s3:GetObject", False), cover)
