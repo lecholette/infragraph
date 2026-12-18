@@ -1,0 +1,80 @@
+{
+  "UserDetailList": [
+    {
+      "Path": "/",
+      "UserName": "alice",
+      "UserId": "AIDAEXAMPLE1",
+      "Arn": "arn:aws:iam::111122223333:user/alice",
+      "GroupList": ["devs"],
+      "UserPolicyList": [],
+      "AttachedManagedPolicies": [],
+      "PermissionsBoundary": {"PermissionsBoundaryArn": "arn:aws:iam::111122223333:policy/boundary"}
+    }
+  ],
+  "GroupDetailList": [
+    {
+      "Path": "/",
+      "GroupName": "devs",
+      "GroupId": "AGPAEXAMPLE1",
+      "Arn": "arn:aws:iam::111122223333:group/devs",
+      "GroupPolicyList": [
+        {
+          "PolicyName": "read",
+          "PolicyDocument": "%7B%22Version%22%3A%222012-10-17%22%2C%22Statement%22%3A%5B%7B%22Effect%22%3A%22Allow%22%2C%22Action%22%3A%22s3%3AGetObject%22%2C%22Resource%22%3A%22*%22%7D%5D%7D"
+        }
+      ],
+      "AttachedManagedPolicies": []
+    }
+  ],
+  "RoleDetailList": [
+    {
+      "Path": "/",
+      "RoleName": "app",
+      "RoleId": "AROAEXAMPLE1",
+      "Arn": "arn:aws:iam::111122223333:role/app",
+      "AssumeRolePolicyDocument": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}
+        ]
+      },
+      "RolePolicyList": [
+        {
+          "PolicyName": "inline-s3",
+          "PolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::bkt/*"}]
+          }
+        }
+      ],
+      "AttachedManagedPolicies": [
+        {"PolicyName": "AmazonS3ReadOnlyAccess", "PolicyArn": "arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"},
+        {"PolicyName": "custom", "PolicyArn": "arn:aws:iam::111122223333:policy/custom"}
+      ]
+    }
+  ],
+  "Policies": [
+    {
+      "PolicyName": "custom",
+      "PolicyId": "ANPAEXAMPLE1",
+      "Arn": "arn:aws:iam::111122223333:policy/custom",
+      "Path": "/",
+      "DefaultVersionId": "v2",
+      "AttachmentCount": 1,
+      "PolicyVersionList": [
+        {"Document": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sqs:*", "Resource": "*"}]}, "VersionId": "v1", "IsDefaultVersion": false},
+        {"Document": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sns:Publish", "Resource": "*"}]}, "VersionId": "v2", "IsDefaultVersion": true}
+      ]
+    },
+    {
+      "PolicyName": "AmazonS3ReadOnlyAccess",
+      "PolicyId": "ANPAEXAMPLE2",
+      "Arn": "arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess",
+      "Path": "/",
+      "DefaultVersionId": "v1",
+      "PolicyVersionList": [
+        {"Document": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["s3:Get*", "s3:List*"], "Resource": "*"}]}, "VersionId": "v1", "IsDefaultVersion": true}
+      ]
+    }
+  ]
+}

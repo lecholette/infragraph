@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Fake `aws` for tests: prints recorded JSON fixtures and logs every call. Never contacts AWS.
+
+Config lives in fakeaws.json next to this script (the code under test scrubs the environment, so env vars cannot carry it).
+"""
+import json
+import os
+import sys
+import time
+
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "fakeaws.json")) as handle:
+    cfg = json.load(handle)
+with open(cfg["log"], "a") as log:
+    log.write(json.dumps({"argv": sys.argv[1:], "env": sorted(os.environ)}) + "\n")
+args = sys.argv[1:]
+if args[:2] == ["sts", "get-caller-identity"]:
+    sys.stderr.write(cfg.get("sts_stderr", ""))
+    sys.stdout.write(cfg["sts_stdout"])
+    sys.exit(cfg.get("sts_rc", 0))
+if args[:2] == ["iam", "get-account-authorization-details"]:
+    time.sleep(cfg.get("iam_sleep", 0))
+    sys.stderr.write(cfg.get("iam_stderr", ""))
+    sys.stdout.write(cfg["iam_stdout"])
+    sys.exit(cfg.get("iam_rc", 0))
+sys.stderr.write("fakeaws: call not allowed\n")
+sys.exit(99)
