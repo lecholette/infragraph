@@ -9,14 +9,21 @@ X reach" by walking out from every X is quadratic. Here the graph is condensed i
 
 Paths are not stored. `witness(bit)` builds, once per bit, a next-hop pointer for every node that can reach a holder
 (reverse breadth-first search from the holders); a path is then reconstructed on demand by following pointers.
+
+For questions whose answers are not a fixed set of bits (which resources, which identities), `closure_sets` gives
+every component the set of keys held by anything reachable from it, built bottom-up so each component is computed
+once; on graphs that are one big component (every role reaches every other through a hub) that is one set, not one
+per node. `nearest` is the keyed version of `witness`: next-hop pointers to the closest holder of a key.
 """
 from __future__ import annotations
 
+import heapq
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Collection, Iterable, Mapping, Sequence, TypeVar
 
 Node = str
+T = TypeVar("T")
 
 
 def condense(nodes: Sequence[Node], succ: Callable[[Node], Iterable[Node]]) -> tuple[dict[Node, int], list[list[Node]]]:
@@ -151,3 +158,51 @@ def summarize(nodes: Sequence[Node], succ: dict[Node, list[Node]], local_caps: d
         caps[i], accounts[i] = mask, frozenset(accts)
     return Condensed(succ, comp_of, comps, caps, accounts, _local=dict(local_caps))
 
+
+
+def closure_sets(c: Condensed, local: Mapping[Node, Collection[T]]) -> list[frozenset[T]]:
+    """Per component: the union of `local` over every node reachable from it, itself included. Components come sinks
+    first, so every child's set is ready; a component that adds nothing to a single child shares that child's set."""
+    out: list[frozenset[T]] = []
+    for i, members in enumerate(c.comps):
+        own: set[T] = set()
+        children: set[int] = set()
+        for m in members:
+            own.update(local.get(m, ()))
+            for v in c.succ.get(m, ()):
+                j = c.comp_of[v]
+                if j != i:
+                    children.add(j)
+        if not own and len(children) == 1:
+            out.append(out[next(iter(children))])
+            continue
+        acc = own
+        for j in children:
+            acc |= out[j]
+        out.append(frozenset(acc))
+    return out
+
+
+def nearest(c: Condensed, holders: Collection[Node], cost: Callable[[Node, Node], int]) -> dict[Node, Node]:
+    """next[u] = the node after u on the path to a holder that is least by (sum of edge costs, hops); holders and
+    nodes that reach no holder have no entry. One multi-source search backwards from the holders."""
+    if c._pred is None:
+        pred: dict[Node, list[Node]] = {}
+        for u, vs in c.succ.items():
+            for v in vs:
+                pred.setdefault(v, []).append(u)
+        c._pred = pred
+    best: dict[Node, tuple[int, int]] = {h: (0, 0) for h in holders}
+    nxt: dict[Node, Node] = {}
+    heap: list[tuple[int, int, Node]] = [(0, 0, h) for h in sorted(best)]
+    while heap:
+        w, d, v = heapq.heappop(heap)
+        if best.get(v) != (w, d):
+            continue
+        for u in c._pred.get(v, ()):
+            key = (w + cost(u, v), d + 1)
+            if u not in best or key < best[u]:
+                best[u] = key
+                nxt[u] = v
+                heapq.heappush(heap, (key[0], key[1], u))
+    return nxt

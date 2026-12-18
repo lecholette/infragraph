@@ -194,6 +194,7 @@ class ExposureResult:
     findings: list[Finding] = field(default_factory=list)
     unknown_values: list[dict[str, Any]] = field(default_factory=list)
     policy_diagnostics: list[DiagnosticRecord] = field(default_factory=list)
+    omitted: dict[str, int] = field(default_factory=dict)  # findings a narrowing option left out, by reason
 
     def active_findings(self) -> list[Finding]:
         return [finding for finding in self.findings if finding.status == "active"]
@@ -211,6 +212,8 @@ class ExposureResult:
         }
         if self.unknown_values:
             coverage["unknown_values"] = self.unknown_values
+        if self.omitted:
+            coverage["omitted"] = dict(self.omitted)
         if self.policy_diagnostics:
             coverage["policy_unparsed"] = [
                 {
@@ -3218,10 +3221,13 @@ def evaluate(
             finding.confidence = "possible"
             unproven.add(id(finding))
     _apply_verdicts(graph, findings, unproven)
+    omitted: dict[str, int] = {}
     if prod_accounts:
         from infragraph_slicer import access
 
+        before = len(findings)
         findings = access.narrow_acc002(findings, {str(a).strip() for a in prod_accounts if str(a).strip()})
+        omitted["acc002_outside_prod"] = before - len(findings)
     findings = _filter_min_severity(findings, min_severity)
     findings = _annotate_sources(graph, findings)
     findings.sort(
@@ -3236,6 +3242,7 @@ def evaluate(
         findings=findings,
         unknown_values=graph.unknowns,
         policy_diagnostics=graph.policy_diagnostics,
+        omitted=omitted,
     )
 
 
@@ -3377,6 +3384,14 @@ def render_markdown(result: ExposureResult) -> str:
         lines.extend(
             [
                 f"{len(mitigated)} mitigated finding(s) hidden; see --format json",
+                "",
+            ]
+        )
+    if result.omitted.get("acc002_outside_prod"):
+        lines.extend(
+            [
+                f"{result.omitted['acc002_outside_prod']} ACC002 finding(s) whose target is outside the --prod "
+                "accounts are not shown",
                 "",
             ]
         )

@@ -245,6 +245,22 @@ def test_prod_filter_narrows_only_acc002(tmp_path, capsys):
     assert kept == everything
 
 
+def test_prod_filter_says_how_many_acc002_findings_it_left_out(tmp_path, capsys):
+    db = _sync(tmp_path, _two_account_files('["iam:PutRolePolicy"]'))
+
+    def run(*extra: str) -> dict[str, Any]:
+        main(["exposure", "--db", str(db), "--format", "json", *extra])
+        return json.loads(capsys.readouterr().out)
+
+    everything = run()
+    acc2 = len([f for f in everything["findings"] if f["rule_id"] == "ACC002"])
+    assert acc2 > 0 and "omitted" not in everything["coverage"]
+    assert run("--prod", "111122223333")["coverage"]["omitted"] == {"acc002_outside_prod": acc2}
+    assert run("--prod", "111122223333", "--prod", "999988887777")["coverage"]["omitted"] == {"acc002_outside_prod": 0}
+    main(["exposure", "--db", str(db), "--format", "markdown", "--prod", "111122223333"])
+    assert f"{acc2} ACC002 finding(s) whose target is outside the --prod accounts are not shown" in capsys.readouterr().out
+
+
 def test_rank_tiers_are_ordered_and_stable():
     assert access.rank_tier("escalation") < access.rank_tier("sensitive") < access.rank_tier("account") < access.rank_tier("other")
     caps = [access.Capability("other", "s3:x on *", "*"), access.Capability("escalation", "ESC-1", "r"),

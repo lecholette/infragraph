@@ -2078,81 +2078,188 @@ def _cross_account(a: Identity, b: Identity) -> bool:
     return a.account is not None and b.account is not None and a.account != b.account
 
 
-def _growth_items(graph: "_Graph") -> tuple[dict[tuple[str, ...], GrowthItem], dict[str, list[Entry]]]:
+GrowthKey = tuple[str, ...]  # ("can_assume", B) | ("escalation", eid) | ("credential", node) | ("resource", res, action)
+
+
+@dataclass
+class _GrowthView:
+    """One snapshot's reach for the delta, condensed. Every identity B holds a set of keys locally (itself, the
+    escalations, credential hops and resource entries of its own statements), at any level and certain-only. The
+    keys an identity A reaches are the union over everything reachable from it, which the condensed assume graph
+    gives per component: over all edges for "reachable at all", over certain edges and certain keys for "certain".
+    A reaches B certainly exactly when a path of certain edges exists, which is when the per-identity search found a
+    path with no possible hop. Nothing here walks out from each identity."""
+    ag: AccessGraph
+    index: ReachIndex
+    local: dict[bool, dict[str, set[GrowthKey]]]  # certain? -> identity -> keys it holds itself
+    closed: dict[bool, list[frozenset[GrowthKey]]]  # certain? -> component -> keys reachable from it
+    is_ref: dict[tuple[str, str], bool]
+    roles_of: dict[str, list[str]]  # workload id -> roles it runs as, in identity order
+    resources: dict[str, list[Entry]]
+    _entries: list[frozenset[Entry]] | None = field(default=None, repr=False)
+    _holders: dict[bool, dict[GrowthKey, frozenset[str]]] = field(default_factory=dict, repr=False)
+    _holder_accounts: dict[tuple[bool, GrowthKey], frozenset[str]] = field(default_factory=dict, repr=False)
+    _nearest: dict[tuple[bool, frozenset[str]], dict[str, str]] = field(default_factory=dict, repr=False)
+
+    def cond(self, certain: bool) -> reachindex.Condensed:
+        return self.index.certain if certain else self.index.every
+
+    def comps(self, ids: list[str], certain: bool) -> tuple[int, ...]:
+        c = self.cond(certain).comp_of
+        return tuple(sorted({c[i] for i in ids}))
+
+    def keys(self, comps: tuple[int, ...], certain: bool) -> frozenset[GrowthKey]:
+        sets = self.closed[certain]
+        if len(comps) == 1:
+            return sets[comps[0]]
+        return frozenset().union(*(sets[c] for c in comps))
+
+    def entries(self, comps: tuple[int, ...]) -> frozenset[Entry]:
+        """Every resource entry of every identity reachable over any edge: what a head entry is checked against."""
+        if self._entries is None:
+            self._entries = reachindex.closure_sets(self.index.every, self.resources)
+        return frozenset().union(*(self._entries[c] for c in comps))
+
+    def holders(self, key: GrowthKey, certain: bool) -> frozenset[str]:
+        table = self._holders.get(certain)
+        if table is None:
+            inv: dict[GrowthKey, set[str]] = {}
+            for iid, ks in self.local[certain].items():
+                for k in ks:
+                    if k[0] != "can_assume":
+                        inv.setdefault(k, set()).add(iid)
+            table = self._holders[certain] = {k: frozenset(v) for k, v in inv.items()}
+        return table.get(key, frozenset())
+
+    def holder_accounts(self, key: GrowthKey, certain: bool) -> frozenset[str]:
+        hit = self._holder_accounts.get((certain, key))
+        if hit is None:
+            accts = (self.ag.identities[i].account for i in self.holders(key, certain))
+            hit = self._holder_accounts[(certain, key)] = frozenset(a for a in accts if a is not None)
+        return hit
+
+    def witness(self, start: str, key: GrowthKey, certain: bool) -> str:
+        """The holder of `key` that `start` reaches first: for a certain item over certain edges, otherwise by
+        (possible hops, hops) over every edge, the order the per-identity search discovered holders in."""
+        holders = self.holders(key, certain)
+        nxt = self._nearest.get((certain, holders))
+        if nxt is None:
+            def cost(u: str, v: str) -> int:
+                e = self.ag.edge(u, v)
+                return 0 if certain or (e is not None and not e.possible) else 1
+            nxt = self._nearest[(certain, holders)] = reachindex.nearest(self.cond(certain), holders, cost)
+        node = start
+        while node not in holders and node in nxt:
+            node = nxt[node]
+        return node
+
+
+def _growth_view(graph: "_Graph") -> _GrowthView:
     ag = cached_access_graph(graph)
-    sensitive = _sensitive_ids(graph)
-    reaches: dict[str, IdentityReach] = {}
-
-    def own(i: str) -> IdentityReach:
-        if i not in reaches:
-            reaches[i] = identity_reach(graph, ag, i)
-        return reaches[i]
-
-    items: dict[tuple[str, ...], GrowthItem] = {}
-    entries: dict[str, list[Entry]] = {}
-
-    def put(key: tuple[str, ...], item: GrowthItem) -> None:
-        old = items.get(key)
-        if old is None or (old.possible and not item.possible):
-            items[key] = item
-
-    for aid, A in ag.identities.items():
-        rc = reach(ag, aid)
-        ents = entries.setdefault(aid, [])
-        for bid, edges in rc.paths.items():
-            B = ag.identities.get(bid)
-            if B is None:
-                continue
-            cross = _cross_account(A, B)
-            via_possible = any(e.possible for e in edges)  # a capability reached only through a possible path is possible
-            if bid != aid:
-                put((aid, "can_assume", bid), GrowthItem(
-                    aid, "can_assume", "account" if cross else "other",
-                    f"can assume {safe_inline(bid, 120)}", bid, via_possible))
-            rB = own(bid)
-            for eid, lvl in rB.escalations.items():
-                put((aid, "escalation", eid), GrowthItem(
-                    aid, "escalation", "escalation", f"{eid} via {safe_inline(bid, 120)}", bid,
-                    via_possible or lvl is Level.POSSIBLE))
-            for nid, hop in rB.credential_hops.items():
-                put((aid, "credential", nid), GrowthItem(
-                    aid, "credential", "sensitive", f"can obtain stored credentials in {safe_inline(nid, 120)}", nid,
-                    via_possible or hop.possible))
-            for e in rB.resources:
-                ents.append(e)
-                tier = "sensitive" if e.resource in sensitive else "account" if cross else "other"
-                put((aid, "resource", e.resource, e.action), GrowthItem(
-                    aid, "resource", tier, f"{safe_inline(e.action, 80)} on {safe_inline(e.resource, 160)}", e.resource,
-                    via_possible or e.possible, e.is_ref))
-        if A.kind == "role":
-            for W in workloads_for_role(graph, A.node):
-                for bid in rc.paths:
-                    B = ag.identities.get(bid)
-                    if B is None:
-                        continue
-                    poss = any(e.possible for e in rc.paths[bid])
-                    put((W.id, "identity", bid), GrowthItem(
-                        W.id, "identity", "account" if _cross_account(A, B) else "other",
-                        f"can reach identity {safe_inline(bid, 120)}", bid, poss))
-    return items, entries
+    index = _reach_index(graph, ag)
+    every: dict[str, set[GrowthKey]] = {}
+    certain: dict[str, set[GrowthKey]] = {}
+    is_ref: dict[tuple[str, str], bool] = {}
+    roles_of: dict[str, list[str]] = {}
+    resources: dict[str, list[Entry]] = {}
+    for bid, B in ag.identities.items():
+        r = identity_reach(graph, ag, bid)
+        ke: set[GrowthKey] = {("can_assume", bid)}
+        kc: set[GrowthKey] = {("can_assume", bid)}
+        for eid, lvl in r.escalations.items():
+            ke.add(("escalation", eid))
+            if lvl is not Level.POSSIBLE:
+                kc.add(("escalation", eid))
+        for nid, hop in r.credential_hops.items():
+            ke.add(("credential", nid))
+            if not hop.possible:
+                kc.add(("credential", nid))
+        for e in r.resources:
+            k = ("resource", e.resource, e.action)
+            ke.add(k)
+            is_ref.setdefault((e.resource, e.action), e.is_ref)
+            if not e.possible:
+                kc.add(k)
+        every[bid], certain[bid], resources[bid] = ke, kc, r.resources
+        if B.kind == "role":
+            for W in workloads_for_role(graph, B.node):
+                roles_of.setdefault(W.id, []).append(bid)
+    closed = {False: reachindex.closure_sets(index.every, every), True: reachindex.closure_sets(index.certain, certain)}
+    return _GrowthView(ag, index, {False: every, True: certain}, closed, is_ref, roles_of, resources)
 
 
 def reach_growth(base: "_Graph", head: "_Graph") -> list[GrowthItem]:
     """Items in reach(head) that are not in reach(base) or that were only possible there and are certain now,
     ranked most serious first. A head item that is possible still counts. Both sides come from the same analysis,
-    so an item's confidence is comparable across them."""
-    base_items, base_entries = _growth_items(base)
-    head_items, _ = _growth_items(head)
+    so an item's confidence is comparable across them.
+
+    Per subject (an identity, or a workload through the roles it runs as) the head keys are diffed against the base
+    keys of the same subject: grown = (reachable in head - reachable in base) | (certain in head - certain in base),
+    possible = not certain in head. Subjects whose components match share one diff, so on a hub graph where every
+    role reaches every other the work is one set difference, not one search per role."""
+    b, h = _growth_view(base), _growth_view(head)
+    sensitive = _sensitive_ids(head)
+    diffs: dict[tuple[tuple[int, ...], ...], list[tuple[GrowthKey, bool]]] = {}
+    statuses: dict[tuple[Any, ...], str] = {}
+
+    def grown(h_ids: list[str], b_ids: list[str]) -> tuple[list[tuple[GrowthKey, bool]], tuple[int, ...]]:
+        he, hc = h.comps(h_ids, False), h.comps(h_ids, True)
+        be, bc = b.comps(b_ids, False), b.comps(b_ids, True)
+        hit = diffs.get((he, hc, be, bc))
+        if hit is None:
+            He, Hc = h.keys(he, False), h.keys(hc, True)
+            Be: frozenset[GrowthKey] = b.keys(be, False) if be else frozenset()
+            Bc: frozenset[GrowthKey] = b.keys(bc, True) if bc else frozenset()
+            hit = diffs[(he, hc, be, bc)] = sorted((k, k not in Hc) for k in (He - Be) | (Hc - Bc))
+        return hit, be
+
+    def status(be: tuple[int, ...], entry: Entry) -> str:
+        key = (be, entry)
+        hit = statuses.get(key)
+        if hit is None:
+            hit = statuses[key] = entry_status(entry, list(b.entries(be)) if be else [])
+        return hit
+
     out: list[GrowthItem] = []
-    for key, item in head_items.items():
-        before = base_items.get(key)
-        if before is not None and not (before.possible and not item.possible):
-            continue
-        if item.kind == "resource":
-            status = entry_status(Entry(item.resource, key[3], item.possible, None, item.is_ref), base_entries.get(item.identity, []))
-            if status == "covered":
+    for aid, A in h.ag.identities.items():
+        items, be = grown([aid], [aid] if aid in b.ag.identities else [])
+        for key, possible in items:
+            kind = key[0]
+            if kind == "can_assume":
+                bid = key[1]
+                if bid == aid:
+                    continue
+                tier = "account" if _cross_account(A, h.ag.identities[bid]) else "other"
+                out.append(GrowthItem(aid, kind, tier, f"can assume {safe_inline(bid, 120)}", bid, possible))
+            elif kind == "escalation":
+                via = h.witness(aid, key, not possible)
+                out.append(GrowthItem(aid, kind, "escalation", f"{key[1]} via {safe_inline(via, 120)}", via, possible))
+            elif kind == "credential":
+                nid = key[1]
+                out.append(GrowthItem(aid, kind, "sensitive", f"can obtain stored credentials in {safe_inline(nid, 120)}",
+                                      nid, possible))
+            else:
+                res, action = key[1], key[2]
+                is_ref = h.is_ref[(res, action)]
+                st = status(be, Entry(res, action, possible, None, is_ref))
+                if st == "covered":
+                    continue
+                if res in sensitive:
+                    tier = "sensitive"
+                elif A.account is None or h.holder_accounts(key, not possible) <= {A.account}:
+                    tier = "other"  # no holder in another known account: no witness can cross
+                else:
+                    tier = "account" if _cross_account(A, h.ag.identities[h.witness(aid, key, not possible)]) else "other"
+                out.append(GrowthItem(aid, kind, tier, f"{safe_inline(action, 80)} on {safe_inline(res, 160)}", res,
+                                      possible or st == "unknown", is_ref))
+    for wid, roles in h.roles_of.items():
+        items, _be = grown(roles, b.roles_of.get(wid, []))
+        for key, possible in items:
+            if key[0] != "can_assume":
                 continue
-            if status == "unknown" and not item.possible:
-                item = replace(item, possible=True)
-        out.append(item)
+            bid = key[1]
+            # the role it is reached through: the first (in identity order) that reaches it at the item's level
+            via = next(r for r in roles if key in h.keys(h.comps([r], not possible), not possible))
+            tier = "account" if _cross_account(h.ag.identities[via], h.ag.identities[bid]) else "other"
+            out.append(GrowthItem(wid, "identity", tier, f"can reach identity {safe_inline(bid, 120)}", bid, possible))
     return sorted(out, key=lambda i: (TIERS[i.tier], i.identity, i.kind, i.what))
