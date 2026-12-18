@@ -1,5 +1,5 @@
 {
-  "_comment": "Built-in table of well-known AWS managed policies. Any ARN not listed here is unresolved (POSSIBLE) with a gap. read_only_class entries carry no statement text on purpose: it is not invented here.",
+  "_comment": "Built-in table of well-known AWS managed policies. Any ARN not listed here is unresolved (POSSIBLE) with a gap. The read-only class (ReadOnlyAccess, SecurityAudit, ViewOnlyAccess) is an over-approximation of read actions on every service, marked approx so credential and resource reach through it reads possible; it is never treated as granting nothing.",
   "policies": {
     "arn:aws:iam::aws:policy/AdministratorAccess": {
       "statements": [{"effect": "Allow", "actions": ["*"], "resources": ["*"]}]
@@ -24,9 +24,9 @@
       "comment": "Conservative over-approximation: ec2:* plus iam:PassRole on *; the real policy is narrower.",
       "statements": [{"effect": "Allow", "actions": ["ec2:*", "iam:PassRole"], "resources": ["*"]}]
     },
-    "arn:aws:iam::aws:policy/ReadOnlyAccess": {"read_only_class": true},
-    "arn:aws:iam::aws:policy/SecurityAudit": {"read_only_class": true},
-    "arn:aws:iam::aws:policy/job-function/ViewOnlyAccess": {"read_only_class": true},
-    "arn:aws:iam::aws:policy/ViewOnlyAccess": {"read_only_class": true}
+    "arn:aws:iam::aws:policy/ReadOnlyAccess": {"statements": [{"effect": "Allow", "actions": ["*:Get*", "*:List*", "*:Describe*", "*:BatchGet*", "*:Query", "*:Scan"], "resources": ["*"]}], "approx": true},
+    "arn:aws:iam::aws:policy/SecurityAudit": {"statements": [{"effect": "Allow", "actions": ["*:Get*", "*:List*", "*:Describe*", "*:BatchGet*", "*:Query", "*:Scan"], "resources": ["*"]}], "approx": true},
+    "arn:aws:iam::aws:policy/job-function/ViewOnlyAccess": {"statements": [{"effect": "Allow", "actions": ["*:Get*", "*:List*", "*:Describe*", "*:BatchGet*", "*:Query", "*:Scan"], "resources": ["*"]}], "approx": true},
+    "arn:aws:iam::aws:policy/ViewOnlyAccess": {"statements": [{"effect": "Allow", "actions": ["*:Get*", "*:List*", "*:Describe*", "*:BatchGet*", "*:Query", "*:Scan"], "resources": ["*"]}], "approx": true}
   }
 }

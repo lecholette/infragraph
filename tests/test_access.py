@@ -160,7 +160,7 @@ def test_entries_are_frozen():
 
 def test_admin_access_hits_everything():
     r = access.policy_statements_for_arn("arn:aws:iam::aws:policy/AdministratorAccess")
-    assert r.gap == "" and not r.read_only_class
+    assert r.gap == ""
     for e in access.load_escalation():
         assert any(access.matches(e, s) is Level.CERTAIN for s in r.statements)
 
@@ -194,9 +194,11 @@ def test_s3_full_access():
 
 
 @pytest.mark.parametrize("name", ["ReadOnlyAccess", "SecurityAudit", "job-function/ViewOnlyAccess"])
-def test_read_only_class_has_no_invented_statements(name):
+def test_read_only_class_is_a_possible_read_over_approximation(name):
     r = access.policy_statements_for_arn(f"arn:aws:iam::aws:policy/{name}")
-    assert r.read_only_class and r.statements == () and r.gap == ""
+    assert r.gap == "" and len(r.statements) == 1 and r.approx
+    assert access.statement_covers_action(r.statements[0], "ssm:GetParameter") is not Level.NONE
+    assert access.statement_covers_action(r.statements[0], "iam:PutRolePolicy") is Level.NONE
 
 
 def test_unknown_aws_managed_arn_is_unresolved_possible_with_gap():

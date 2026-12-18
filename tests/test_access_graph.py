@@ -273,14 +273,14 @@ def test_arn_to_identity_overflow_over_20(tmp_path):
     finally:
         conn.close()
     res = access.arn_to_identity(ag, "arn:aws:iam::111122223333:role/svc${var.n}")
-    assert res.overflow and res.matches == []
+    assert res.overflow and len(res.matches) == 25
 
 
-def test_overflow_trust_records_gap_not_edges(tmp_path):
+def test_overflow_trust_records_gap_and_keeps_possible_edges(tmp_path):
     tf = 'variable "n" {}\n' + "".join(_role(f"svc{i}") for i in range(25)) + _role(
         "t", '{AWS="arn:aws:iam::111122223333:role/svc${var.n}"}') + _policy("t", '["iam:PutRolePolicy"]')
     r = _run(tmp_path, tf)
-    assert {f.anchor for f in _acc(r)} == {"aws_iam_role.t"}
+    assert "aws_iam_role.t" in {f.anchor for f in _acc(r)}
     assert any("more than" in str(u) for u in r.unknown_values)
 
 

@@ -13,6 +13,7 @@ import heapq
 import json
 import re
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -60,8 +61,8 @@ class Match:
 @dataclass(frozen=True)
 class PolicyResolution:
     statements: tuple[iam.Statement, ...]
-    read_only_class: bool = False
     gap: str = ""
+    approx: bool = False  # statements over-approximate the real policy: what they grant is possible, never confirmed
 
 
 # ---- loader ----
@@ -224,7 +225,7 @@ def _unresolved_policy(arn: str, gap: str) -> PolicyResolution:
         conditions={}, file=f"managed-policy:{arn}", line=0,
         actions_unknown=True, possible=True, unresolved_reason=gap,
     )
-    return PolicyResolution((stmt,), False, gap)
+    return PolicyResolution((stmt,), gap)
 
 
 def policy_statements_for_arn(arn: str) -> PolicyResolution:
@@ -233,14 +234,12 @@ def policy_statements_for_arn(arn: str) -> PolicyResolution:
     entry = _managed_table().get(arn)
     if entry is None:
         return _unresolved_policy(arn, "AWS managed policy not in the built-in table")
-    entry = _check_keys(entry, {"statements", "read_only_class", "comment"}, arn)
-    if entry.get("read_only_class") is True:
-        return PolicyResolution((), True, "")
+    entry = _check_keys(entry, {"statements", "approx", "comment"}, arn)
     stmts = tuple(
         _managed_statement(arn, _check_keys(s, {"effect", "actions", "not_actions", "resources"}, arn))
         for s in entry.get("statements", [])
     )
-    return PolicyResolution(stmts, False, "")
+    return PolicyResolution(stmts, "", entry.get("approx") is True)
 
 
 # ---- identity access graph ----
@@ -264,12 +263,12 @@ class Identity:
     kind: str  # role | user | group
     node: "NodeRecord"
     name: str | None  # literal name, None when unresolved
-    path: str  # "" or "a/b/"
+    path: str | None  # "" or "a/b/"; None when the path is set but unresolved
     account: str | None  # 12-digit account when known
 
     @property
     def full_name(self) -> str | None:
-        return None if self.name is None else self.path + self.name
+        return None if self.name is None or self.path is None else self.path + self.name
 
 
 @dataclass(frozen=True)
@@ -280,6 +279,7 @@ class Grant:
     file: str
     line: int
     via: str
+    approx: bool = False
 
 
 @dataclass(frozen=True)
@@ -331,16 +331,21 @@ class AccessGraph:
     edges: dict[str, list[Edge]] = field(default_factory=dict)
     gaps: list[Gap] = field(default_factory=list)
 
+    _edge_at: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
+    _reach: dict[str, "Reach"] = field(default_factory=dict, repr=False)
+
     def add_edge(self, edge: Edge) -> None:
         if edge.src == edge.dst:
             return
+        self._reach.clear()
         bucket = self.edges.setdefault(edge.src, [])
-        for i, old in enumerate(bucket):
-            if old.dst == edge.dst:
-                if old.possible and not edge.possible:
-                    bucket[i] = edge
-                return
-        bucket.append(edge)
+        key = (edge.src, edge.dst)
+        i = self._edge_at.get(key)
+        if i is None:
+            self._edge_at[key] = len(bucket)
+            bucket.append(edge)
+        elif bucket[i].possible and not edge.possible:
+            bucket[i] = edge
 
 
 def _literal(graph: "_Graph", node: "NodeRecord", attr: str) -> str | None:
@@ -353,10 +358,18 @@ def _literal(graph: "_Graph", node: "NodeRecord", attr: str) -> str | None:
 
 
 def _provider_account(graph: "_Graph", node: "NodeRecord") -> str | None:
-    """Account of the node's default aws provider (deploy.effective_provider over the provider blocks of its
-    module, else the root's); falls back to the single owned account when exactly one is configured."""
+    """Account of the aws provider the node uses: its `provider = aws.<alias>` when set, else the default one
+    (deploy.effective_provider over the provider blocks of its module, else the root's); falls back to the single
+    owned account when exactly one is configured. None when the provider or its account is not known."""
     from . import deploy
 
+    raw = node.attrs.get("provider")
+    alias: str | None = None
+    if raw is not None:
+        parts = str(raw).strip().removeprefix("${").removesuffix("}").strip().split(".")
+        if len(parts) != 2 or parts[0] != "aws" or not parts[1]:
+            return None
+        alias = parts[1]
     for scope in (node.module_path, ""):
         entries = [
             {**{k: v for k, v in p.attrs.items() if k != "alias"}, "name": "aws", "file": p.file, "line": p.start_line,
@@ -365,19 +378,28 @@ def _provider_account(graph: "_Graph", node: "NodeRecord") -> str | None:
             if p.kind == "provider" and p.type == "aws" and p.module_path == scope
         ]
         if entries:
-            answer = deploy.effective_provider(entries)["account"]
+            eff = deploy.effective_provider(entries)
+            answer = eff["account"]
+            if alias is not None:
+                found = [a for a in eff.get("aliases", []) if a["alias"] == alias]
+                if len(found) != 1:
+                    return None
+                answer = found[0]["account"]
             value = answer.get("value")
             if isinstance(value, str) and _ACCOUNT_RE.match(value):
                 return value
             return None
-    return next(iter(graph.accounts)) if len(graph.accounts) == 1 else None
+    return None if alias is not None else (next(iter(graph.accounts)) if len(graph.accounts) == 1 else None)
 
 
 def _identity(graph: "_Graph", node: "NodeRecord") -> Identity:
-    path = _literal(graph, node, "path") or "/"
+    path: str | None = "/"
+    if "path" in node.attrs:
+        path = _literal(graph, node, "path")
     return Identity(
         id=node.id, kind=IDENTITY_TYPES[node.type], node=node, name=_literal(graph, node, "name"),
-        path="" if path == "/" else path.strip("/") + "/", account=_provider_account(graph, node),
+        path=None if path is None else ("" if path == "/" else path.strip("/") + "/"),
+        account=_provider_account(graph, node),
     )
 
 
@@ -412,9 +434,7 @@ def arn_to_identity(ag: AccessGraph, arn: str) -> ArnResolution:
         ArnMatch(i, uncertain or i.full_name is None or (not acct_unknown and i.account is None and len(found) > 1))
         for i in found
     ]
-    if sum(1 for x in matches if x.possible) > MAX_CANDIDATES:
-        return ArnResolution([], True)
-    return ArnResolution(matches)
+    return ArnResolution(matches, sum(1 for x in matches if x.possible) > MAX_CANDIDATES)
 
 
 # ---- effective statements ----
@@ -437,7 +457,7 @@ def _statement_grants(graph: "_Graph", policy: "NodeRecord", anchor: "NodeRecord
 
 def _managed_grants(att: "NodeRecord", arn: str) -> list[Grant]:
     res = policy_statements_for_arn(arn)
-    return [Grant(s, att.id, att.file, att.start_line, f"{arn}") for s in res.statements]
+    return [Grant(s, att.id, att.file, att.start_line, f"{arn}", res.approx) for s in res.statements]
 
 
 def _owners(graph: "_Graph", principals: list["NodeRecord"], ag: AccessGraph) -> list[str]:
@@ -501,6 +521,9 @@ def _resource_level_for(stmt: iam.Statement, target: Identity) -> Level:
         if res == "*":
             return Level.CERTAIN
         m = _ARN_RE.match(res)
+        if not m and res.startswith("arn:"):
+            best = max(best, _wild_arn_level(res, target))
+            continue
         if not m or m.group(2) != target.kind:
             if "${" in res and res.startswith("arn:"):
                 best = max(best, Level.POSSIBLE)
@@ -524,9 +547,28 @@ def _resource_level_for(stmt: iam.Statement, target: Identity) -> Level:
     return best
 
 
+def _wild_arn_level(res: str, target: Identity) -> Level:
+    """An sts:AssumeRole Resource that is not the plain role/user form (`arn:aws:iam::123:*`, `arn:*:iam::...`): glob
+    it against the target's ARN. When the target's account or name is unresolved, any iam-shaped Resource is POSSIBLE."""
+    parts = res.split(":")
+    if len(parts) < 6 or not fnmatch.fnmatchcase("iam", parts[2]):
+        return Level.POSSIBLE if "${" in res and len(parts) < 6 else Level.NONE
+    if "${" in res:
+        return Level.POSSIBLE
+    if target.account is None or target.full_name is None:
+        return Level.POSSIBLE
+    arn = f"arn:aws:iam::{target.account}:{target.kind}/{target.full_name}"
+    return Level.CERTAIN if fnmatch.fnmatchcase(arn, res) else Level.NONE
+
+
 def _name_glob(pattern: str, name: str) -> bool:
     pattern = _INTERP_RE.sub("*", pattern)
     return fnmatch.fnmatchcase(name, pattern)
+
+
+@lru_cache(maxsize=8192)
+def _short_id(node_id: str) -> str:
+    return safe_inline(node_id, 120)
 
 
 def _assume_half(grants: list[Grant], target: Identity) -> tuple[Level, Evidence | None]:
@@ -543,7 +585,7 @@ def _assume_half(grants: list[Grant], target: Identity) -> tuple[Level, Evidence
             lvl = Level.POSSIBLE
         if lvl > best:
             best = lvl
-            ev = (g.file, g.line, f"identity policy allows sts:AssumeRole on {safe_inline(target.id, 120)}")
+            ev = (g.file, g.line, f"identity policy allows sts:AssumeRole on {_short_id(target.id)}")
     return best, ev
 
 
@@ -595,9 +637,11 @@ def _classify_principal(graph: "_Graph", ag: AccessGraph, role: "NodeRecord", pi
             acct = root.group(1) if root else text
             known = bool(_ACCOUNT_RE.match(acct))
             out.append(_Source("account", multi or not known, account=acct if known else None, text=text))
-        elif text.startswith("arn:"):
+        elif _ARN_RE.match(text) or (text.startswith("arn:") and "${" in text and ":iam::" in text):
             r = arn_to_identity(ag, text)
             out.append(_Source("arn", multi, identities=tuple(r.matches), text=text, overflow=r.overflow))
+        else:  # assumed-role / federated-user ARN, unique id, anything else: who it is is not known
+            out.append(_Source("unresolved", True, text=text))
     return out
 
 
@@ -640,7 +684,7 @@ def _build_edges(graph: "_Graph", ag: AccessGraph) -> None:
             if not _trust_allows(res):
                 continue
             tpos = _trust_level_possible(raw, res)
-            trust_ev: Evidence = (res.file, res.line, f"trust policy of {safe_inline(B.id, 120)} allows sts:AssumeRole")
+            trust_ev: Evidence = (res.file, res.line, f"trust policy of {_short_id(B.id)} allows sts:AssumeRole")
             sources: list[_Source] = []
             if res.not_principals or res.not_principal_arns or res.not_principals_unknown:
                 sources.append(_Source("any", True))
@@ -656,8 +700,7 @@ def _build_edges(graph: "_Graph", ag: AccessGraph) -> None:
 def _apply_source(ag: AccessGraph, B: Identity, src: _Source, tpos: bool, trust_ev: Evidence,
                   assumers: dict[str, list[Grant]], res: iam.Statement) -> None:
     if src.overflow:
-        ag.gaps.append(Gap(B.id, f"trust principal {safe_inline(src.text, 160)} matches more than {MAX_CANDIDATES} identities", res.file, res.line, GapQuestion.ARN_UNRESOLVED))
-        return
+        ag.gaps.append(Gap(B.id, f"trust principal {safe_inline(src.text, 160)} matches more than {MAX_CANDIDATES} identities; all are possible sources", res.file, res.line, GapQuestion.ARN_UNRESOLVED))
     if src.kind in ("node", "arn"):
         for m in src.identities:
             ev = (trust_ev, (res.file, res.line, f"trust names {safe_inline(src.text, 160)}"))
@@ -682,6 +725,44 @@ def _apply_source(ag: AccessGraph, B: Identity, src: _Source, tpos: bool, trust_
         ag.add_edge(Edge(A.id, B.id, poss, (trust_ev, half_ev)))
 
 
+def _is_deny(stmt: iam.Statement) -> bool:
+    return not stmt.effect_unknown and stmt.effect.strip().lower() == "deny"
+
+
+def _decision_actions() -> tuple[str, ...]:
+    """Every action the access findings decide on: the escalation catalog, sts:AssumeRole, credential reads."""
+    out = {"sts:AssumeRole", DECRYPT_ACTION}
+    for e in load_escalation():
+        out.update(e.actions)
+        out.update(e.requires)
+    for reads, _key in CREDENTIAL_SOURCES.values():
+        out.update(reads)
+    return tuple(sorted(out))
+
+
+def _actions_may_overlap(allow: iam.Statement, deny: iam.Statement) -> bool:
+    return any(
+        _action_cover(allow, a) is not Level.NONE and _action_cover(deny, a) is not Level.NONE
+        for a in _decision_actions()
+    )
+
+
+def _apply_denies(ag: AccessGraph) -> None:
+    """Deny statements are not evaluated, so an Allow whose actions overlap a Deny of the same identity can no
+    longer be called confirmed: it becomes possible (never dropped)."""
+    for ident, grants in list(ag.grants.items()):
+        denies = [g.statement for g in grants if _is_deny(g.statement)]
+        if not denies:
+            continue
+        out: list[Grant] = []
+        for g in grants:
+            if not _is_deny(g.statement) and any(_actions_may_overlap(g.statement, d) for d in denies):
+                reason = g.statement.unresolved_reason or "an overlapping Deny statement is not evaluated"
+                g = replace(g, statement=replace(g.statement, possible=True, unresolved_reason=reason))
+            out.append(g)
+        ag.grants[ident] = out
+
+
 def build_access_graph(graph: "_Graph") -> AccessGraph:
     ag = AccessGraph()
     for node in graph.nodes:
@@ -689,6 +770,7 @@ def build_access_graph(graph: "_Graph") -> AccessGraph:
             ag.identities[node.id] = _identity(graph, node)
     _build_grants(graph, ag)
     _build_resource_policy_grants(graph, ag)
+    _apply_denies(ag)
     _build_edges(graph, ag)
     _permission_gaps(graph, ag)
     return ag
@@ -763,6 +845,14 @@ class Reach:
 
 
 def reach(ag: AccessGraph, start: str) -> Reach:
+    """Memoised per start (the edge set is fixed once the graph is built; add_edge clears the memo)."""
+    hit = ag._reach.get(start)
+    if hit is None:
+        hit = ag._reach[start] = _reach(ag, start)
+    return hit
+
+
+def _reach(ag: AccessGraph, start: str) -> Reach:
     """Dijkstra over assume edges keyed by (possible hops, depth). Edges past MAX_DEPTH are followed but forced
     possible, and the start is flagged truncated (a gap)."""
     best: dict[str, tuple[int, int]] = {start: (0, 0)}
@@ -984,7 +1074,7 @@ def _entries(ag: AccessGraph, ident_id: str) -> list[Entry]:
             out.append(Entry("?", "?", True, g))
             continue
         keys = list(dict.fromkeys(s.resolved_nodes or s.resources)) or ["?"]
-        res_poss = _unresolved(s) or s.resources_unknown or bool(s.not_resources) or not (s.resolved_nodes or s.resources)
+        res_poss = _unresolved(s) or g.approx or s.resources_unknown or bool(s.not_resources) or not (s.resolved_nodes or s.resources)
         for key in keys:
             for action in s.actions or ["notaction:" + ",".join(s.not_actions)]:
                 out.append(Entry(key, action, res_poss or not s.actions, g))
@@ -1037,7 +1127,7 @@ def _covering(graph: "_Graph", ag: AccessGraph, ident_id: str, node: "NodeRecord
         else:
             res = _node_cover(s, node, matcher)
         lvl = min(act, res)
-        if lvl is not Level.NONE and _unresolved(s):
+        if lvl is not Level.NONE and (_unresolved(s) or g.approx):
             lvl = Level.POSSIBLE
         if lvl > best[0]:
             best = (lvl, g)
