@@ -147,6 +147,9 @@ class RuleMeta:
         )
 
 
+SCHEMA_VERSION = 2  # exposure JSON: 1 = findings carried title, remediation and full gap objects; 2 = rules table + interned gaps
+
+
 @dataclass(frozen=True)
 class Hop:
     node: str
@@ -243,10 +246,44 @@ class ExposureResult:
                 }
                 for d in self.policy_diagnostics
             ]
-        return {
-            "findings": [finding.to_dict() for finding in self.findings],
-            "coverage": coverage,
-        }
+        rules, gaps, findings = self.interned()
+        return {"schema_version": SCHEMA_VERSION, "rules": rules, "gaps": gaps, "findings": findings, "coverage": coverage}
+
+    def interned(self) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        """Schema 2 body: rule title/remediation once, each distinct gap once (G1.. in first-seen order), findings by reference.
+
+        Lossless except two internal duplicates: `rank_key` (a sort key) and `settle_cmd` when it equals `settle_cmds[0]`.
+        A finding whose title or remediation differs from its rule's table entry keeps its own."""
+        rules: dict[str, dict[str, str]] = {}
+        gaps: dict[str, dict[str, Any]] = {}
+        gap_ids: dict[str, str] = {}
+        findings: list[dict[str, Any]] = []
+        for finding in self.findings:
+            payload = finding.to_dict()
+            rule = rules.setdefault(finding.rule_id, {"title": finding.title, "remediation": finding.remediation})
+            if payload["title"] == rule["title"]:
+                del payload["title"]
+            if payload["remediation"] == rule["remediation"]:
+                del payload["remediation"]
+            access = payload.get("access")
+            if access is not None:
+                access = {k: v for k, v in access.items() if k != "rank_key"}
+                if "gaps" in access:
+                    ids: list[str] = []
+                    for gap in access["gaps"]:
+                        slim = {k: v for k, v in gap.items() if k != "rank_key"}
+                        cmds = slim.get("settle_cmds") or []
+                        if slim.get("settle_cmd") == (cmds[0] if cmds else None):
+                            slim.pop("settle_cmd", None)
+                        key = json.dumps(slim, sort_keys=True, separators=(",", ":"))
+                        if key not in gap_ids:
+                            gap_ids[key] = f"G{len(gap_ids) + 1}"
+                            gaps[gap_ids[key]] = slim
+                        ids.append(gap_ids[key])
+                    access["gaps"] = ids
+                payload["access"] = access
+            findings.append(payload)
+        return rules, gaps, findings
 
 
 def _merge_entries(rules: dict[str, RuleMeta], data: Any) -> None:

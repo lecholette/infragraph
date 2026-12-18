@@ -173,15 +173,30 @@ def render_compact(result: ExposureResult, expand: str | None = None, scope: str
     return "\n".join(lines).rstrip() + "\n"
 
 
+_SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
+_CONF_ORDER = {"confirmed": 0, "possible": 1}
+
+
 def render_jsonl(result: ExposureResult) -> str:
-    """One compact JSON object per line: every finding (with its id), then coverage and policy diagnostics."""
+    """Answer first, one compact JSON object per line: summary (counts by rule x confidence x status), rules, gaps,
+    then findings by severity then confidence (interned: gap ids resolve to the gap lines above), coverage, diagnostics."""
+    from infragraph_slicer.exposure import SCHEMA_VERSION
+
     def dump(obj: dict[str, Any]) -> str:
         return safe_json_dumps(obj, sort_keys=True, separators=(",", ":"))
 
-    out = [dump({"record": "finding", **f.to_dict()}) for f in result.findings]
+    rules, gaps, findings = result.interned()
+    tally = collections.Counter((f["rule_id"], f["confidence"], f["status"]) for f in findings)
+    counts = [{"rule_id": r, "confidence": c, "status": s, "count": n} for (r, c, s), n in sorted(tally.items())]
+    out = [dump({"record": "summary", "schema_version": SCHEMA_VERSION, "total": len(findings), "counts": counts,
+                 "omitted": dict(result.omitted)})]
+    out.extend(dump({"record": "rule", "rule_id": r, **meta}) for r, meta in rules.items())
+    out.extend(dump({"record": "gap", "id": gid, **gap}) for gid, gap in gaps.items())
+    ordered = sorted(findings, key=lambda f: (_SEV_ORDER.get(f["severity"], 9), _CONF_ORDER.get(f["confidence"], 9)))
+    out.extend(dump({"record": "finding", **f}) for f in ordered)
     out.extend(dump({"record": "unknown_value", **u}) for u in result.unknown_values)
     out.extend(
         dump({"record": "policy_diagnostic", "code": d.code, "file": d.file, "line": d.line, "message": d.message})
         for d in result.policy_diagnostics
     )
-    return "\n".join(out) + ("\n" if out else "")
+    return "\n".join(out) + "\n"
