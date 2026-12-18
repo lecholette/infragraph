@@ -32,6 +32,7 @@ packages = ["src/infragraph_slicer"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["perf: generates a large fixture and asserts a wall-clock bound; part of the normal run"]
 
 [tool.pyright]
 include = ["src", "tests"]

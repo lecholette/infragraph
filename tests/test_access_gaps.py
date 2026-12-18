@@ -48,7 +48,6 @@ def test_gap_cmd_arn_pattern_and_no_template_questions():
     assert access.gap_cmd(Q.MANAGED_POLICY_UNKNOWN, "arn:aws:ec2::123456789012:x", "") is None
     assert access.gap_cmd(Q.MANAGED_POLICY_UNKNOWN, ARN_OK + " --endpoint-url x", "") is None
     assert access.gap_cmd(Q.ARN_UNRESOLVED, "deploy", "role") is None
-    assert access.gap_cmd(Q.CHAIN_TRUNCATED, "deploy", "role") is None
     assert access.gap_cmd(Q.TRUST_UNRESOLVED, "deploy", "user") is None
     assert access.gap_cmd(Q.RESOURCE_POLICY_UNRESOLVED, "UPPER", "bucket") is None
 

@@ -140,14 +140,6 @@ def _s3_chain(a_res: str, b_res: str, action: str = "s3:GetObject") -> str:
         role_policy("a", f'["{action}"]', '"*"'), role_policy("a", f'["{action}"]', f'"{a_res}"'))
 
 
-def test_resource_case_is_significant(tmp_path):  # 42: _glob lower-cased both sides and covered the entry
-    assert acc2(run2(tmp_path, _s3_chain("arn:aws:s3:::Bucket/*", "arn:aws:s3:::bucket/*")))
-
-
-def test_a_wider_pattern_spelling_does_not_prove_containment(tmp_path):  # 42
-    assert acc2(run2(tmp_path, _s3_chain("arn:aws:s3:::b*/x", "arn:aws:s3:::b*")))
-
-
 def test_identical_entries_are_still_the_same_reach(tmp_path):
     assert acc2(run2(tmp_path, _s3_chain("arn:aws:s3:::b/*", "arn:aws:s3:::b/*"))) == []
 
@@ -270,9 +262,13 @@ resource "aws_s3_bucket_policy" "bp" {
   policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={AWS="arn:aws:iam::111122223333:role/b"}, Action="s3:DeleteObject", NotResource="arn:aws:s3:::other/private/*"}]})
 }
 ''')
-    [f] = acc2(run2(tmp_path, tf))
-    adds = [a for a in f.to_dict()["access"]["adds"] if a["resource"] == "aws_s3_bucket.other"]
-    assert adds and all(a["possible"] for a in adds)
+    g, conn = _graph(tmp_path, tf)
+    try:
+        ents = [e for e in access.identity_reach(g, access.build_access_graph(g), "aws_iam_role.b").resources
+                if e.resource == "aws_s3_bucket.other"]
+    finally:
+        conn.close()
+    assert ents and all(e.possible for e in ents)
 
 
 def test_resource_policy_deny_is_kept_and_downgrades_an_overlapping_allow(tmp_path):
@@ -336,13 +332,14 @@ def test_customer_policy_arn_with_interpolated_account_is_a_possible_grant(tmp_p
     assert _anchors(_run(tmp_path, tf)).get("aws_iam_role.r") == "possible"
 
 
-def test_escalation_possible_on_the_source_side_still_counts_as_an_add(tmp_path):
+def test_unresolved_source_side_never_reads_broader(tmp_path):
     from test_access_acc002 import _chain
     tf = (_chain('["s3:GetObject"]', '["iam:PutRolePolicy"]') + 'variable "pol" {}\n'
           + 'resource "aws_iam_role_policy" "a_unknown" {\n  role = aws_iam_role.a.id\n  policy = var.pol\n}\n')
     [f] = acc2(run2(tmp_path, tf))
-    esc = [a for a in f.to_dict()["access"]["adds"] if a["tier"] == "escalation"]
-    assert esc and all(a["possible"] for a in esc)
+    acc = f.to_dict()["access"]
+    esc = [a for a in acc["capabilities"] if a["tier"] == "escalation"]
+    assert esc and acc["label"] == "reachable (possibly broader)"
 
 
 def test_unknown_account_never_certain_for_a_named_arn(tmp_path):

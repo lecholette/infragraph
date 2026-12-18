@@ -91,6 +91,7 @@ def test_aliased_provider_account_is_used(tmp_path):
           'provider "aws" {\n  alias = "b"\n  allowed_account_ids=["222222222222"]\n}\n')
     x = _role("x", _trust("arn:aws:iam::222222222222:root")).replace('name = "x"', 'name = "x"\n  provider = aws.b')
     tf += x + _role("adm", _trust("arn:aws:iam::222222222222:role/x")) + ESC
+    tf += _policy("x", '["sts:AssumeRole"]', '"*"', "x_assume")  # cross-account: x's own policy is the caller half
     assert "aws_iam_role.x" in _anchors(_run(tmp_path, tf))
 
 

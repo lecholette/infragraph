@@ -168,7 +168,7 @@ class Finding:
     confidence: str = "confirmed"
     status: str = "active"
     mitigation: Hop | None = None
-    access: dict[str, Any] | None = None  # ACC002: rank key, target identity and account, what it adds
+    access: dict[str, Any] | None = None  # ACC002: rank key, target identity and account, label, capabilities
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {

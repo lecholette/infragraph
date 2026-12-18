@@ -112,8 +112,10 @@ def test_cross_account_assume_is_widening(tmp_path):
     # no workload and no escalation: only reach growth can set widening here
     prov = 'provider "aws" {\n  allowed_account_ids = ["999988887777"]\n}\n'
     mod = 'module "bm" {\n  source = "./bm"\n}\n'
-    base = _tree(tmp_path, "base", BASE_NO_WORKLOAD + mod, prov + ROLE_B_TRUST.format(principal='{Service="ec2.amazonaws.com"}'))
-    head = _tree(tmp_path, "head", BASE_NO_WORKLOAD + mod, prov + ROLE_B_TRUST.format(principal='{AWS="arn:aws:iam::111122223333:role/a"}'))
+    # a cross-account assume needs both halves: a's own policy allows it, and b's trust names a
+    caller = _pol("assume", '["sts:AssumeRole"]', '"arn:aws:iam::999988887777:role/b"')
+    base = _tree(tmp_path, "base", BASE_NO_WORKLOAD + caller + mod, prov + ROLE_B_TRUST.format(principal='{Service="ec2.amazonaws.com"}'))
+    head = _tree(tmp_path, "head", BASE_NO_WORKLOAD + caller + mod, prov + ROLE_B_TRUST.format(principal='{AWS="arn:aws:iam::111122223333:role/a"}'))
     p = _payload(base, head)
     assert p["widening"] is True
     assert any(i["tier"] == "account" and i["kind"] == "can_assume" for i in p["reach_growth"])

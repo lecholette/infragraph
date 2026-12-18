@@ -218,21 +218,6 @@ resource "aws_iam_role_policy" "p" {
     assert _acc(_run(tmp_path, tf)) == []
 
 
-def test_depth_cap_yields_possible_and_gap(tmp_path):
-    names = [f"r{i}" for i in range(9)]
-    tf = PROV + _role(names[0])
-    for prev, cur in zip(names, names[1:]):
-        tf += _role(cur, f'{{AWS="arn:aws:iam::111122223333:role/{prev}"}}')
-    tf += _policy(names[-1], '["iam:PutRolePolicy"]')
-    r = _run(tmp_path, tf)
-    by = {f.anchor: f for f in _acc(r)}
-    assert by["aws_iam_role.r8"].confidence == "confirmed"
-    assert by["aws_iam_role.r2"].confidence == "confirmed"  # 6 hops, within the cap
-    assert by["aws_iam_role.r1"].confidence == "possible"  # 7 hops, past the cap
-    assert by["aws_iam_role.r0"].confidence == "possible"
-    assert any("exceeds depth" in u.get("reason", u.get("why", str(u))) for u in r.unknown_values)
-
-
 # ---- pure functions ----
 
 def test_arn_to_identity_matches_by_name_and_account(tmp_path):
@@ -294,7 +279,7 @@ def test_reach_prefers_certain_path():
     ag.add_edge(access.Edge("a", "b", False, (("f", 2, "x"),)))
     ag.add_edge(access.Edge("b", "c", False, (("f", 3, "y"),)))
     rc = access.reach(ag, "a")
-    assert [e.dst for e in rc.paths["c"]] == ["b", "c"] and not rc.truncated
+    assert [e.dst for e in rc.paths["c"]] == ["b", "c"]
 
 
 def test_reach_cycle_terminates():

@@ -81,21 +81,18 @@ def _chain(a_actions: str, b_actions: str, workload: str = EC2_A, b_resource: st
 
 
 def test_ec2_role_assuming_broader_role_is_acc002(tmp_path):
-    [f] = _acc2(_run(tmp_path, _chain('["s3:GetObject"]', '["s3:*"]')))
+    [f] = _acc2(_run(tmp_path, _chain('["s3:GetObject"]', '["iam:PutRolePolicy","s3:*"]')))
     assert f.anchor == "aws_instance.web" and f.severity == "high"
-    assert f.title == "Workload can obtain credentials with broader access"
-    assert f.confidence == "confirmed"
+    assert f.title == "Workload can reach identities with escalation, credential or cross-account capability"
+    assert f.confidence == "confirmed" and f.to_dict()["access"]["label"] == "broader"
     hops = " | ".join(h.why for h in f.path)
-    assert "aws_iam_role.a" in hops and "aws_iam_role.b" in hops and "s3:*" in hops
+    assert "aws_iam_role.a" in hops and "aws_iam_role.b" in hops and "ESC-PUT-POLICY" in hops
     assert f.path[-1].file == "main.tf" and f.path[-1].line > 0
     assert f.to_dict()["access"]["target"] == "aws_iam_role.b"
 
 
-def test_same_reach_is_not_acc002(tmp_path):
+def test_target_with_nothing_that_matters_is_not_acc002(tmp_path):
     assert _acc2(_run(tmp_path, _chain('["s3:GetObject"]', '["s3:GetObject"]'))) == []
-
-
-def test_narrower_target_is_not_acc002(tmp_path):
     assert _acc2(_run(tmp_path, _chain('["s3:*"]', '["s3:GetObject"]'))) == []
 
 
@@ -103,7 +100,7 @@ def test_escalation_hit_ranks_before_plain_adds(tmp_path):
     tf = _chain('["s3:GetObject"]', '["iam:PutRolePolicy","s3:*"]')
     [f] = _acc2(_run(tmp_path, tf))
     acc = f.to_dict()["access"]
-    assert acc["adds"][0]["tier"] == "escalation" and "ESC-PUT-POLICY" in acc["adds"][0]["what"]
+    assert acc["capabilities"][0]["tier"] == "escalation" and "ESC-PUT-POLICY" in acc["capabilities"][0]["what"]
     assert acc["rank_key"].startswith("0|")
 
 
@@ -159,6 +156,17 @@ resource "aws_iam_role_policy" "b_p" {
     assert f.confidence == "possible" and f.anchor == "aws_instance.web"
 
 
+def _entries(tmp_path, tf, ident):
+    from infragraph_slicer.exposure import _Graph
+
+    conn = store.connect(_sync(tmp_path, {"main.tf": tf}))
+    try:
+        g = _Graph(conn)
+        return access.identity_reach(g, access.build_access_graph(g), ident).resources
+    finally:
+        conn.close()
+
+
 def test_bucket_policy_grant_to_target_counts(tmp_path):
     tf = (_chain('["s3:GetObject"]', '["s3:GetObject"]', b_resource='"arn:aws:s3:::mine/*"')
           + 'resource "aws_s3_bucket" "other" {\n  bucket = "other"\n}\n'
@@ -168,9 +176,8 @@ resource "aws_s3_bucket_policy" "bp" {
   policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={AWS="arn:aws:iam::111122223333:role/b"}, Action="s3:DeleteObject", Resource="arn:aws:s3:::other/*"}]})
 }
 ''')
-    [f] = _acc2(_run(tmp_path, tf))
-    assert "s3:DeleteObject" in " | ".join(h.why for h in f.path)
-    assert any(a["resource"] == "aws_s3_bucket.other" for a in f.to_dict()["access"]["adds"])
+    ents = _entries(tmp_path, tf, "aws_iam_role.b")
+    assert any(e.resource == "aws_s3_bucket.other" and e.action == "s3:DeleteObject" and not e.possible for e in ents)
 
 
 def test_kms_key_policy_grant_to_target_counts(tmp_path):
@@ -181,8 +188,7 @@ resource "aws_kms_key" "k" {
   policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={AWS="arn:aws:iam::111122223333:role/b"}, Action="kms:Decrypt", Resource="*"}]})
 }
 ''')
-    [f] = _acc2(_run(tmp_path, tf))
-    assert any(a["resource"] == "aws_kms_key.k" for a in f.to_dict()["access"]["adds"])
+    assert any(e.resource == "aws_kms_key.k" for e in _entries(tmp_path, tf, "aws_iam_role.b"))
 
 
 def test_unresolved_bucket_policy_principal_is_possible_grant(tmp_path):
@@ -194,8 +200,8 @@ resource "aws_s3_bucket_policy" "bp" {
   policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={AWS="arn:aws:iam::${var.acct}:role/b"}, Action="s3:DeleteObject", Resource="arn:aws:s3:::other/*"}]})
 }
 ''')
-    [f] = _acc2(_run(tmp_path, tf))
-    assert f.confidence == "possible"
+    ents = [e for e in _entries(tmp_path, tf, "aws_iam_role.b") if e.resource == "aws_s3_bucket.other"]
+    assert ents and all(e.possible for e in ents)
 
 
 def _two_account_files(b_actions: str) -> dict[str, str]:
@@ -217,7 +223,7 @@ def test_cross_account_target_is_ranked_as_account_crossing(tmp_path):
     [f] = _acc2(r)
     acc = f.to_dict()["access"]
     assert acc["target_account"] == "999988887777"
-    assert acc["rank_key"].startswith("2|") and acc["adds"][0]["tier"] == "account"
+    assert acc["rank_key"].startswith("2|") and acc["capabilities"][0]["tier"] == "account"
 
 
 def _cli_json(db: Path, *extra: str, capsys: Any) -> list[dict[str, Any]]:
@@ -241,9 +247,9 @@ def test_prod_filter_narrows_only_acc002(tmp_path, capsys):
 
 def test_rank_tiers_are_ordered_and_stable():
     assert access.rank_tier("escalation") < access.rank_tier("sensitive") < access.rank_tier("account") < access.rank_tier("other")
-    adds = [access.Add("other", "s3:x on *", "*"), access.Add("escalation", "ESC-1", "r"),
-            access.Add("account", "cross", "r"), access.Add("sensitive", "db", "n")]
-    assert [a.tier for a in access.rank_adds(adds)] == ["escalation", "sensitive", "account", "other"]
+    caps = [access.Capability("other", "s3:x on *", "*"), access.Capability("escalation", "ESC-1", "r"),
+            access.Capability("account", "cross", "r"), access.Capability("sensitive", "db", "n")]
+    assert [a.tier for a in access.rank_caps(caps)] == ["escalation", "sensitive", "account", "other"]
 
 
 def test_entry_status_subtracts_only_what_is_proven():
@@ -258,7 +264,7 @@ def test_entry_status_subtracts_only_what_is_proven():
     assert access.entry_status(access.Entry("arn:aws:s3:::b/x", "s3:GetObject", False), [access.Entry("arn:aws:s3:::B/*", "s3:*", False)]) == "lacks"
 
 
-def test_equal_reach_with_unresolved_source_side_is_possible_not_dropped(tmp_path):
+def test_unresolved_source_side_does_not_make_a_resolved_empty_target_a_finding(tmp_path):
     tf = (_chain('["s3:GetObject"]', '["s3:GetObject"]') + 'variable "pol" {}\n'
           + '''
 resource "aws_iam_role_policy" "a_unknown" {
@@ -266,12 +272,12 @@ resource "aws_iam_role_policy" "a_unknown" {
   policy = var.pol
 }
 ''')
-    [f] = _acc2(_run(tmp_path, tf))
-    assert f.confidence == "possible"
+    assert _acc2(_run(tmp_path, tf)) == []  # b has nothing that matters, whatever a may hold
 
 
-def test_same_escalation_on_both_sides_adds_nothing(tmp_path):
-    assert _acc2(_run(tmp_path, _chain('["iam:PutRolePolicy"]', '["iam:PutRolePolicy"]'))) == []
+def test_same_escalation_on_both_sides_is_not_subtracted(tmp_path):
+    [f] = _acc2(_run(tmp_path, _chain('["iam:PutRolePolicy"]', '["iam:PutRolePolicy"]')))
+    assert f.to_dict()["access"]["label"] == "reachable (possibly broader)"
 
 
 def test_bucket_policy_deny_does_not_grant(tmp_path):

@@ -17,7 +17,7 @@ from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import arnmatch, iam
+from . import arnmatch, iam, reachindex
 from .arnmatch import Level
 from .safe_text import safe_inline
 from .verdict import _unresolved
@@ -248,8 +248,8 @@ def policy_statements_for_arn(arn: str) -> PolicyResolution:
 
 # ---- identity access graph ----
 
-MAX_DEPTH = 6
 MAX_CANDIDATES = 20
+MAX_PATH_HOPS = 24  # rendering only: the hops of one path shown before the middle is summarised
 IDENTITY_TYPES = {"aws_iam_role": "role", "aws_iam_user": "user", "aws_iam_group": "group"}
 _ACCOUNT_RE = re.compile(r"^\d{12}$")
 _PURE_REF_RE = re.compile(r"^\$\{\s*([^}]+?)\.(?:arn|unique_id)\s*\}$")
@@ -268,6 +268,8 @@ class Identity:
     account: str | None  # 12-digit account when known
     partition: str | None = "aws"  # None when the provider's region is set but not known
     partition_assumed: bool = True  # `aws` only because no region says otherwise
+    provider_instance: tuple[str, str] | None = None  # the provider block it runs under: two identities of one instance share an account
+
 
     @property
     def full_name(self) -> str | None:
@@ -306,7 +308,6 @@ class GapQuestion(enum.Enum):
     PERMISSION_UNRESOLVED = "permission_unresolved"  # what can R do
     MANAGED_POLICY_UNKNOWN = "managed_policy_unknown"  # contents of an attached managed/customer policy
     ARN_UNRESOLVED = "arn_unresolved"  # which identity is this
-    CHAIN_TRUNCATED = "chain_truncated"  # assume-role chain longer than MAX_DEPTH
     RESOURCE_POLICY_UNRESOLVED = "resource_policy_unresolved"  # bucket / key policy not readable
 
 
@@ -335,20 +336,40 @@ class ArnResolution:
     overflow: bool = False
 
 
+@dataclass(frozen=True)
+class Hub:
+    """Interned middle node of root/account trust: every caller in `account` that may assume a target matching
+    `selector` points at it, and it points at every role that trusts that account and matches the selector."""
+    id: str
+    account: str | None
+    selector: arnmatch.Selector
+
+
 @dataclass
 class AccessGraph:
     identities: dict[str, Identity] = field(default_factory=dict)
     grants: dict[str, list[Grant]] = field(default_factory=dict)
     edges: dict[str, list[Edge]] = field(default_factory=dict)
     gaps: list[Gap] = field(default_factory=list)
+    hubs: dict[str, Hub] = field(default_factory=dict)
 
     _edge_at: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
     _reach: dict[str, "Reach"] = field(default_factory=dict, repr=False)
+    _index: "ReachIndex | None" = field(default=None, repr=False)
+    _names: dict[tuple[str, str], list[Identity]] | None = field(default=None, repr=False)
+    _unnamed: dict[str, list[Identity]] = field(default_factory=dict, repr=False)
+    _identity_reach: dict[str, "IdentityReach"] = field(default_factory=dict, repr=False)
+    _matches: dict[str, dict[str, tuple[Level, tuple[Grant, ...], tuple[str, ...]]]] = field(default_factory=dict, repr=False)
+
+    def edge(self, src: str, dst: str) -> Edge | None:
+        i = self._edge_at.get((src, dst))
+        return None if i is None else self.edges[src][i]
 
     def add_edge(self, edge: Edge) -> None:
         if edge.src == edge.dst:
             return
         self._reach.clear()
+        self._index = None
         bucket = self.edges.setdefault(edge.src, [])
         key = (edge.src, edge.dst)
         i = self._edge_at.get(key)
@@ -374,6 +395,7 @@ class ProviderFacts:
     account: str | None = None  # 12-digit account when known
     region: str | None = None  # literal region when known
     region_set: bool = False  # a region is configured (literal or not)
+    instance: tuple[str, str] | None = None  # (module path, alias) of the provider block in force; None when not determinable
 
     @property
     def partition(self) -> tuple[str | None, bool]:
@@ -419,11 +441,12 @@ def _provider_of(graph: "_Graph", scope: str, alias: str | None) -> ProviderFact
             account if isinstance(account, str) and _ACCOUNT_RE.match(account) else None,
             region.get("value") if isinstance(region.get("value"), str) else None,
             "via" in region,
+            (scope, alias or ""),
         )
     if scope == "":
         if alias is not None:
             return ProviderFacts()
-        return ProviderFacts(next(iter(graph.accounts)) if len(graph.accounts) == 1 else None)
+        return ProviderFacts(next(iter(graph.accounts)) if len(graph.accounts) == 1 else None, instance=("", ""))
     parent = scope.rsplit(".module.", 1)[0] if ".module." in scope else ""
     call = graph.by_id.get(scope)
     if call is None or call.kind != "module":
@@ -462,7 +485,7 @@ def _identity(graph: "_Graph", node: "NodeRecord") -> Identity:
     return Identity(
         id=node.id, kind=IDENTITY_TYPES[node.type], node=node, name=_literal(graph, node, "name"),
         path=None if path is None else ("" if path == "/" else path.strip("/") + "/"),
-        account=facts.account, partition=partition, partition_assumed=assumed,
+        account=facts.account, partition=partition, partition_assumed=assumed, provider_instance=facts.instance,
     )
 
 
@@ -477,6 +500,25 @@ def _iam_principal_kind(text: str) -> str | None:
     return None
 
 
+def _candidates(ag: AccessGraph, sel: arnmatch.Selector, kind: str) -> list[Identity]:
+    """Identities the selector could name. A wildcard-free selector can only name an identity whose full name is
+    its tail or one whose name or path is not known; everything else is proven disjoint, so it is never offered to
+    the matcher (the matcher still decides every candidate)."""
+    if sel.kind is not arnmatch.SelKind.LITERAL:
+        return [i for i in ag.identities.values() if i.kind == kind]
+    if ag._names is None:
+        names: dict[tuple[str, str], list[Identity]] = {}
+        for ident in ag.identities.values():
+            if ident.full_name is None:
+                ag._unnamed.setdefault(ident.kind, []).append(ident)
+            else:
+                names.setdefault((ident.kind, ident.full_name), []).append(ident)
+        ag._names = names
+    parts = arnmatch.parse_arn(sel.text)
+    tail = parts.resource[len(kind) + 1:] if parts is not None else ""
+    return ag._names.get((kind, tail), []) + ag._unnamed.get(kind, [])
+
+
 def arn_to_identity(ag: AccessGraph, arn: str) -> ArnResolution:
     """Role/user ARN -> identities in the graph, through the one matcher, across ALL stacks. A selector that is not
     proven to name exactly one identity (interpolation, an identity with unknown account/path/name, several
@@ -487,9 +529,7 @@ def arn_to_identity(ag: AccessGraph, arn: str) -> ArnResolution:
     if kind is None:
         return ArnResolution()
     found: list[tuple[Identity, Level]] = []
-    for ident in ag.identities.values():
-        if ident.kind != kind:
-            continue
+    for ident in _candidates(ag, sel, kind):
         level = arnmatch.match(sel, ident.target).level
         if level is not Level.NONE:
             found.append((ident, level))
@@ -643,12 +683,23 @@ def _operands(stmt: iam.Statement) -> tuple[list[arnmatch.Selector], bool]:
     return sels, stmt.resources_unknown or stmt.not_resources_unknown
 
 
-def _resource_level_for(stmt: iam.Statement, target: Identity) -> Level:
-    sels, unknown = _operands(stmt)
-    best = Level.POSSIBLE if unknown or stmt.not_resources else Level.NONE
-    for sel in sels:
-        best = max(best, arnmatch.match(sel, target.target).level)
-    return best
+def _assume_operands(g: Grant) -> list[tuple[arnmatch.Selector, bool]]:
+    """The Resource operands of one grant that covers sts:AssumeRole, each with whether the statement behind it is
+    uncertain (conditions, unresolved parts, an over-approximated managed policy, an action only possibly covered).
+    An operand the policy leaves unresolved, a NotResource, or an unscoped unresolved grant is one extra operand
+    that may name anything: it is never an absent operand."""
+    if g.scope:  # a resource policy's statement is about its own resource, not about assuming roles
+        return []
+    s = g.statement
+    cover = statement_covers_action(s, "sts:AssumeRole")
+    if cover is Level.NONE:
+        return []
+    uncertain = cover is Level.POSSIBLE or _unresolved(s) or bool(s.conditions) or g.approx
+    sels, unknown = _operands(s)
+    out = [(sel, uncertain) for sel in sels]
+    if unknown or s.not_resources or (not sels and s.actions_unknown):
+        out.append((arnmatch.unresolved_selector("${unresolved}", "Resource not resolved"), True))
+    return out
 
 
 @lru_cache(maxsize=8192)
@@ -656,23 +707,26 @@ def _short_id(node_id: str) -> str:
     return safe_inline(node_id, 120)
 
 
+def _selector_text(sel: arnmatch.Selector) -> str:
+    return safe_inline(sel.ref if sel.kind is arnmatch.SelKind.REF else sel.text, 120)
+
+
+def _caller_evidence(g: Grant, sel: arnmatch.Selector) -> Evidence:
+    return (g.file, g.line, f"identity policy allows sts:AssumeRole on {_selector_text(sel)}")
+
+
 def _assume_half(grants: list[Grant], target: Identity) -> tuple[Level, Evidence | None]:
-    """Does this identity's own policy allow sts:AssumeRole on the target? Best level + evidence."""
+    """The caller half: does this identity's own policy allow sts:AssumeRole on the target? Best level + evidence."""
     best, ev = Level.NONE, None
     for g in grants:
-        if g.scope:  # a resource policy's statement is about its own resource, not about assuming roles
-            continue
-        cover = statement_covers_action(g.statement, "sts:AssumeRole")
-        if cover is Level.NONE:
-            continue
-        lvl = min(cover, _resource_level_for(g.statement, target))
-        if lvl is Level.NONE:
-            continue
-        if _unresolved(g.statement) or g.statement.conditions:
-            lvl = Level.POSSIBLE
-        if lvl > best:
-            best = lvl
-            ev = (g.file, g.line, f"identity policy allows sts:AssumeRole on {_short_id(target.id)}")
+        for sel, uncertain in _assume_operands(g):
+            lvl = arnmatch.match(sel, target.target).level
+            if lvl is Level.NONE:
+                continue
+            if uncertain:
+                lvl = Level.POSSIBLE
+            if lvl > best:
+                best, ev = lvl, _caller_evidence(g, sel)
     return best, ev
 
 
@@ -753,12 +807,38 @@ def _trust_allows(res: iam.Statement) -> bool:
     return _trust_allows_assume(clean)[0]
 
 
+@dataclass(frozen=True)
+class _Trust:
+    """One trust statement source of a role that is not a named identity: it opens the role to a whole account,
+    to `*`, or to a principal nobody could resolve. The caller still needs its own half."""
+    role: Identity
+    src: _Source
+    possible: bool
+    evidence: Evidence
+
+
+def _trusts_account(src: _Source, account: str | None) -> tuple[bool, bool]:
+    """(does the trust cover callers of this account, only possibly)."""
+    if src.kind == "any":
+        return True, src.possible
+    if src.kind == "unresolved" or src.account is None or account is None:
+        return True, True
+    return src.account == account, src.possible
+
+
 def _build_edges(graph: "_Graph", ag: AccessGraph) -> None:
+    """Every edge A -> B needs both authorisation halves that apply, evaluated before the edge is made:
+      * the trust of B names A explicitly and both are in one known account: the trust half suffices;
+      * the trust names A across accounts (or an account is unknown): A's own policy must allow sts:AssumeRole on B
+        too, and a half that cannot be settled (unresolved, approximated, conditional) leaves the edge POSSIBLE;
+      * the trust names an account root, `*` or something unresolved: the caller half is always required. It runs
+        through a hub (see Hub) so N callers and M roles cost N + M edges, not N * M."""
     assumers: dict[str, list[Grant]] = {
         i: gs for i, gs in ag.grants.items()
         if ag.identities[i].kind != "group"
         and any(statement_covers_action(g.statement, "sts:AssumeRole") is not Level.NONE for g in gs)
     }
+    trusts: list[_Trust] = []
     for role in graph.resources("aws_iam_role"):
         B = ag.identities.get(role.id)
         if B is None:
@@ -784,35 +864,81 @@ def _build_edges(graph: "_Graph", ag: AccessGraph) -> None:
             if raw.principals_unknown and not pairs_raw:
                 sources.append(_Source("unresolved", True, text="principal not resolved"))
             for src in sources:
-                _apply_source(ag, B, src, tpos, trust_ev, assumers, res)
+                if src.overflow:
+                    ag.gaps.append(Gap(B.id, f"trust principal {safe_inline(src.text, 160)} matches more than {MAX_CANDIDATES} identities; all are possible sources", res.file, res.line, GapQuestion.ARN_UNRESOLVED))
+                if src.kind in ("node", "arn"):
+                    _named_edges(ag, B, src, tpos, trust_ev, res)
+                    continue
+                if src.kind == "unresolved":
+                    ag.gaps.append(Gap(B.id, f"trust principal unresolved ({safe_inline(src.text, 160)}); any identity that may assume the role is a possible source", res.file, res.line, GapQuestion.TRUST_UNRESOLVED, B.name or "", B.kind))
+                trusts.append(_Trust(B, src, tpos, trust_ev))
+    _hub_edges(ag, assumers, trusts)
 
 
-def _apply_source(ag: AccessGraph, B: Identity, src: _Source, tpos: bool, trust_ev: Evidence,
-                  assumers: dict[str, list[Grant]], res: iam.Statement) -> None:
-    if src.overflow:
-        ag.gaps.append(Gap(B.id, f"trust principal {safe_inline(src.text, 160)} matches more than {MAX_CANDIDATES} identities; all are possible sources", res.file, res.line, GapQuestion.ARN_UNRESOLVED))
-    if src.kind in ("node", "arn"):
-        for m in src.identities:
-            ev = (trust_ev, (res.file, res.line, f"trust names {safe_inline(src.text, 160)}"))
-            ag.add_edge(Edge(m.identity.id, B.id, tpos or src.possible or m.possible, ev))
-        return
-    if src.kind == "unresolved":
-        ag.gaps.append(Gap(B.id, f"trust principal unresolved ({safe_inline(src.text, 160)}); any identity that may assume the role is a possible source", res.file, res.line, GapQuestion.TRUST_UNRESOLVED, B.name or "", B.kind))
+def _named_edges(ag: AccessGraph, B: Identity, src: _Source, tpos: bool, trust_ev: Evidence, res: iam.Statement) -> None:
+    for m in src.identities:
+        A = m.identity
+        named: Evidence = (res.file, res.line, f"trust names {safe_inline(src.text, 160)}")
+        poss = tpos or src.possible or m.possible
+        evidence = (trust_ev, named)
+        same = (A.account is not None and A.account == B.account) or (
+            A.provider_instance is not None and A.provider_instance == B.provider_instance)
+        if not same:
+            half, half_ev = _assume_half(ag.grants.get(A.id, []), B)
+            if half is Level.NONE and A.account is not None and B.account is not None:
+                continue  # proven cross-account and A's own policy does not allow it: no edge
+            if half is not Level.CERTAIN:
+                poss = True  # half missing only because an account is unknown, or itself uncertain
+            if half_ev is not None:
+                evidence = (trust_ev, half_ev, named)
+        ag.add_edge(Edge(A.id, B.id, poss, evidence))
+
+
+def _pinpoint(ag: AccessGraph, sel: arnmatch.Selector) -> list[ArnMatch] | None:
+    """The identities a wildcard-free selector names, or None when it is a pattern or unresolved (those go
+    through a hub)."""
+    if sel.kind is arnmatch.SelKind.REF:
+        ident = ag.identities.get(sel.ref)
+        return [ArnMatch(ident, False)] if ident is not None and ident.kind == "role" else []
+    if sel.kind is arnmatch.SelKind.LITERAL:
+        return [m for m in arn_to_identity(ag, sel.text).matches if m.identity.kind == "role"]
+    return None
+
+
+def _hub_edges(ag: AccessGraph, assumers: dict[str, list[Grant]], trusts: list[_Trust]) -> None:
+    by_role: dict[str, list[_Trust]] = {}
+    for t in trusts:
+        by_role.setdefault(t.role.id, []).append(t)
+    hubs: dict[tuple[str | None, arnmatch.Selector], Hub] = {}
     for aid, grants in assumers.items():
         A = ag.identities[aid]
-        if A.id == B.id:
-            continue
-        acct_level = Level.CERTAIN
-        if src.kind == "account":
-            if src.account is None or A.account is None:
-                acct_level = Level.POSSIBLE
-            elif A.account != src.account:
+        for g in grants:
+            for sel, uncertain in _assume_operands(g):
+                ev = _caller_evidence(g, sel)
+                direct = _pinpoint(ag, sel)
+                if direct is None:
+                    key = (A.account, sel)
+                    hub = hubs.get(key)
+                    if hub is None:
+                        hub = hubs[key] = Hub(f"hub::{A.account or '?'}::{sel.text}", A.account, sel)
+                        ag.hubs[hub.id] = hub
+                    ag.add_edge(Edge(A.id, hub.id, uncertain, (ev,)))
+                    continue
+                for m in direct:
+                    for t in by_role.get(m.identity.id, ()):
+                        ok, tposs = _trusts_account(t.src, A.account)
+                        if ok:
+                            ag.add_edge(Edge(A.id, m.identity.id, uncertain or m.possible or t.possible or t.src.possible or tposs,
+                                             (t.evidence, ev)))
+    for hub in hubs.values():
+        for t in trusts:
+            ok, tposs = _trusts_account(t.src, hub.account)
+            if not ok:
                 continue
-        half, half_ev = _assume_half(grants, B)
-        if half is Level.NONE or half_ev is None:
-            continue
-        poss = tpos or src.possible or src.kind == "unresolved" or min(half, acct_level) is Level.POSSIBLE
-        ag.add_edge(Edge(A.id, B.id, poss, (trust_ev, half_ev)))
+            lvl = arnmatch.match(hub.selector, t.role.target).level
+            if lvl is Level.NONE:
+                continue
+            ag.add_edge(Edge(hub.id, t.role.id, t.possible or t.src.possible or tposs or lvl is not Level.CERTAIN, (t.evidence,)))
 
 
 def _is_deny(stmt: iam.Statement) -> bool:
@@ -950,11 +1076,11 @@ def _build_resource_policy_grants(graph: "_Graph", ag: AccessGraph) -> None:
 @dataclass
 class Reach:
     paths: dict[str, tuple[Edge, ...]]
-    truncated: bool = False
 
 
 def reach(ag: AccessGraph, start: str) -> Reach:
-    """Memoised per start (the edge set is fixed once the graph is built; add_edge clears the memo)."""
+    """Memoised per start (the edge set is fixed once the graph is built; add_edge clears the memo). Hubs appear
+    in the paths; callers that want identities skip ids that are not in `ag.identities`."""
     hit = ag._reach.get(start)
     if hit is None:
         hit = ag._reach[start] = _reach(ag, start)
@@ -962,26 +1088,99 @@ def reach(ag: AccessGraph, start: str) -> Reach:
 
 
 def _reach(ag: AccessGraph, start: str) -> Reach:
-    """Dijkstra over assume edges keyed by (possible hops, depth). Edges past MAX_DEPTH are followed but forced
-    possible, and the start is flagged truncated (a gap)."""
+    """Dijkstra over assume edges keyed by (possible hops, depth). There is no depth limit: the walk visits each
+    node once, so a long chain costs no confidence."""
     best: dict[str, tuple[int, int]] = {start: (0, 0)}
     paths: dict[str, tuple[Edge, ...]] = {start: ()}
     heap: list[tuple[int, int, str]] = [(0, 0, start)]
-    truncated = False
     while heap:
         poss, depth, node = heapq.heappop(heap)
         if best.get(node) != (poss, depth):
             continue
         for edge in ag.edges.get(node, ()):
-            over = depth + 1 > MAX_DEPTH
-            truncated = truncated or over
-            key = (poss + (1 if edge.possible or over else 0), depth + 1)
+            key = (poss + (1 if edge.possible else 0), depth + 1)
             if edge.dst not in best or key < best[edge.dst]:
                 best[edge.dst] = key
-                e = replace(edge, possible=True) if over and not edge.possible else edge
-                paths[edge.dst] = paths[node] + (e,)
+                paths[edge.dst] = paths[node] + (edge,)
                 heapq.heappush(heap, (key[0], key[1], edge.dst))
-    return Reach(paths, truncated)
+    return Reach(paths)
+
+
+def _hop_node(ag: AccessGraph, edge: Edge) -> str:
+    """The node an edge's evidence belongs to: the caller for a caller -> hub leg, the target otherwise."""
+    return edge.dst if edge.dst in ag.identities else edge.src
+
+
+def _path_hops(ag: AccessGraph, edges: tuple[Edge, ...]) -> list["HopSpec"]:
+    hops: list[HopSpec] = []
+    for edge in edges:
+        node = _hop_node(ag, edge)
+        for file, line, why in edge.evidence:
+            hops.append(HopSpec(node, file, line, why + (" (possible)" if edge.possible else "")))
+    if len(hops) <= MAX_PATH_HOPS:
+        return hops
+    keep = MAX_PATH_HOPS // 2
+    omitted = len(hops) - 2 * keep
+    mid = HopSpec(hops[keep].node, hops[keep].file, hops[keep].line, f"{omitted} intermediate hops of this chain are not rendered (omitted)")
+    return hops[:keep] + [mid] + hops[-keep:]
+
+
+# ---- condensed reach: fixed-size summaries over the whole graph ----
+
+@dataclass
+class ReachIndex:
+    """Condensed summaries of the assume graph, for every question that asks about all identities at once.
+    Bit 2k of an identity's capability mask: it holds catalog entry k CERTAIN; bit 2k+1: it holds it at any level."""
+    every: reachindex.Condensed
+    certain: reachindex.Condensed
+    interesting: frozenset[str]
+    interesting_bit: int  # set on the mask of every identity that holds an escalation, a credential or a sensitive resource
+
+
+def _reach_index(graph: "_Graph", ag: AccessGraph) -> ReachIndex:
+    if ag._index is not None:
+        return ag._index
+    catalog = load_escalation()
+    local: dict[str, int] = {}
+    interesting: set[str] = set()
+    ibit = 2 * len(catalog)
+    sensitive = _sensitive_ids(graph)
+    for iid in ag.identities:
+        mask = 0
+        found = _identity_matches(ag, iid, catalog)
+        for k, entry in enumerate(catalog):
+            hit = found.get(entry.id)
+            if hit is not None:
+                mask |= 1 << (2 * k + 1)
+                if hit[0] is Level.CERTAIN:
+                    mask |= 1 << (2 * k)
+        r = identity_reach(graph, ag, iid)
+        if r.escalations or r.credential_hops or any(e.resource in sensitive for e in r.resources):
+            interesting.add(iid)
+            mask |= 1 << ibit
+        if mask:
+            local[iid] = mask
+    nodes = list(ag.identities) + list(ag.hubs)
+    every: dict[str, list[str]] = {}
+    certain: dict[str, list[str]] = {}
+    for src, edges in ag.edges.items():
+        every[src] = [e.dst for e in edges]
+        certain[src] = [e.dst for e in edges if not e.possible]
+    accounts = {i: ident.account for i, ident in ag.identities.items()}
+    ag._index = ReachIndex(
+        reachindex.summarize(nodes, every, local, accounts),
+        reachindex.summarize(nodes, certain, local, accounts),
+        frozenset(interesting), ibit)
+    return ag._index
+
+
+def _walk_edges(ag: AccessGraph, nodes: list[str]) -> tuple[Edge, ...]:
+    out: list[Edge] = []
+    for u, v in zip(nodes, nodes[1:]):
+        e = ag.edge(u, v)
+        if e is not None:
+            out.append(e)
+    return tuple(out)
 
 
 # ---- ACC001 ----
@@ -1005,8 +1204,12 @@ class EscalationResult:
 
 def _identity_matches(ag: AccessGraph, ident_id: str, catalog: tuple[EscalationEntry, ...]
                       ) -> dict[str, tuple[Level, tuple[Grant, ...], tuple[str, ...]]]:
+    cached = ag._matches.get(ident_id)
+    if cached is not None:
+        return cached
     grants = ag.grants.get(ident_id, [])
     out: dict[str, tuple[Level, tuple[Grant, ...], tuple[str, ...]]] = {}
+    ag._matches[ident_id] = out
     for entry in catalog:
         best: tuple[Level, tuple[Grant, ...], tuple[str, ...]] | None = None
         for g in grants:
@@ -1045,26 +1248,22 @@ def escalation_results(graph: "_Graph") -> list[EscalationResult]:
         node = graph.by_id.get(gap.identity)
         if node is not None and not gap.quiet:
             graph.note_unknown(node, f"access graph: {gap.why}", gap.line or None)
-    matches = {i: _identity_matches(ag, i, catalog) for i in ag.identities}
+    idx = _reach_index(graph, ag)
     results: list[EscalationResult] = []
     for aid, ident in ag.identities.items():
-        rc = reach(ag, aid)
-        if rc.truncated:
-            graph.note_unknown(ident.node, f"access graph: assume-role reach exceeds depth {MAX_DEPTH}; results beyond it are possible")
-        for entry in catalog:
-            cands: list[tuple[tuple[bool, int], str, tuple[Edge, ...], tuple[Level, tuple[Grant, ...], tuple[str, ...]]]] = []
-            for rid, path in rc.paths.items():
-                hit = matches[rid].get(entry.id)
-                if hit is None:
-                    continue
-                poss = hit[0] is Level.POSSIBLE or any(e.possible for e in path)
-                cands.append(((poss, len(path)), rid, path, hit))
-            if not cands:
+        for k, entry in enumerate(catalog):
+            walked = idx.certain.walk(aid, 2 * k)  # a certain path to a certain holder
+            possible = False
+            if walked is None:
+                walked = idx.every.walk(aid, 2 * k + 1)  # anything else that reaches a holder at all is possible
+                possible = True
+            if walked is None:
                 continue
-            key, rid, path, hit = min(cands, key=lambda c: c[0])
-            hops = _hops(ag, ident, entry, rid, path, hit)
+            rid = walked[-1]
+            hit = _identity_matches(ag, rid, catalog)[entry.id]
+            hops = _hops(ag, ident, entry, rid, _walk_edges(ag, walked), hit)
             touched = {ident.id, rid} | {h.node for h in hops}
-            results.append(EscalationResult(ident, entry, hops, key[0], gaps_touching(graph, touched)))
+            results.append(EscalationResult(ident, entry, hops, possible, gaps_touching(graph, touched)))
     return results
 
 
@@ -1073,9 +1272,7 @@ def _hops(ag: AccessGraph, ident: Identity, entry: EscalationEntry, rid: str, pa
     node = ident.node
     hops = [HopSpec(ident.id, node.file, node.start_line,
                     f"{ident.kind} {safe_inline(ident.id, 120)} can escalate privileges: {safe_inline(entry.title, 120)} ({entry.id})")]
-    for edge in path:
-        for file, line, why in edge.evidence:
-            hops.append(HopSpec(edge.dst, file, line, why + (" (possible)" if edge.possible else "")))
+    hops.extend(_path_hops(ag, path))
     for g in hit[1]:
         acts = ",".join(safe_inline(a, 60) for a in (g.statement.actions or hit[2]))
         why = f"{safe_inline(rid, 120)} policy allows {acts}"
@@ -1089,7 +1286,7 @@ def _hops(ag: AccessGraph, ident: Identity, entry: EscalationEntry, rid: str, pa
     return tuple(hops)
 
 
-# ---- ACC002: workload -> role -> credentials with broader access ----
+# ---- ACC002: workload -> reachable identities and what they can do that matters ----
 
 # workload type -> attributes that link it to its role (directly, or through an instance profile).
 # One row per workload type; ECS/EKS/OIDC are later rows.
@@ -1109,7 +1306,10 @@ DECRYPT_ACTION = "kms:Decrypt"
 _AWS_KEY_RE = re.compile(r"^(alias/)?aws/", re.I)
 
 TIERS = {"escalation": 0, "sensitive": 1, "account": 2, "other": 3}
-MAX_ADD_HOPS = 5
+MAX_CAPS_RENDERED = 5  # rendering only: capabilities of one target listed on a finding's path
+MAX_TARGETS_PER_WORKLOAD = 25  # rendering only: reachable identities shown per workload; the rest is a counted roll-up
+LABEL_BROADER = "broader"
+LABEL_REACHABLE = "reachable (possibly broader)"
 
 
 def rank_tier(tier: str) -> int:
@@ -1127,12 +1327,16 @@ class Entry:
 
 
 @dataclass(frozen=True)
-class Add:
+class Capability:
+    """Something a reachable identity can do that matters. `lacking`: the workload's own identity is proven not to
+    have it (its policies are fully resolved and none matches), which is the only thing that earns "broader"."""
     tier: str
     what: str
     resource: str
     possible: bool = False
     grant: Grant | None = field(default=None, compare=False)
+    lacking: bool = False
+    entry: Entry | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1154,8 +1358,8 @@ class IdentityReach:
                 or any(h.possible for h in self.credential_hops.values()))
 
 
-def rank_adds(adds: list[Add]) -> list[Add]:
-    return sorted(adds, key=lambda a: (TIERS[a.tier], a.resource, a.what))
+def rank_caps(caps: list[Capability]) -> list[Capability]:
+    return sorted(caps, key=lambda a: (TIERS[a.tier], a.resource, a.what))
 
 
 def _entries(ag: AccessGraph, ident_id: str) -> list[Entry]:
@@ -1255,13 +1459,18 @@ def _covering(graph: "_Graph", ag: AccessGraph, ident_id: str, node: "NodeRecord
     return best
 
 
+def _credential_nodes(graph: "_Graph") -> list["NodeRecord"]:
+    cached = getattr(graph, "_credential_nodes", None)
+    if cached is None:
+        cached = [n for n in graph.nodes if n.kind == "resource" and n.type in CREDENTIAL_SOURCES]
+        setattr(graph, "_credential_nodes", cached)
+    return cached
+
+
 def _credential_hops(graph: "_Graph", ag: AccessGraph, ident_id: str) -> dict[str, CredHop]:
     out: dict[str, CredHop] = {}
-    for node in graph.nodes:
-        spec = CREDENTIAL_SOURCES.get(node.type) if node.kind == "resource" else None
-        if spec is None:
-            continue
-        actions, key_attr = spec
+    for node in _credential_nodes(graph):
+        actions, key_attr = CREDENTIAL_SOURCES[node.type]
         lvl, grant = _covering(graph, ag, ident_id, node, actions)
         if lvl is Level.NONE:
             continue
@@ -1283,22 +1492,41 @@ def _credential_hops(graph: "_Graph", ag: AccessGraph, ident_id: str) -> dict[st
 
 def identity_reach(graph: "_Graph", ag: AccessGraph, ident_id: str) -> IdentityReach:
     """What an identity can touch by its own statements (inline, attached, managed, resource policies): resource
-    entries, escalation catalog ids hit, and stored credentials it can read (a hop, never followed further)."""
-    catalog = load_escalation()
-    esc = {eid: lvl for eid, (lvl, _g, _a) in _identity_matches(ag, ident_id, catalog).items()}
-    return IdentityReach(_entries(ag, ident_id), esc, _credential_hops(graph, ag, ident_id))
+    entries, escalation catalog ids hit, and stored credentials it can read (a hop, never followed further).
+    Memoised per access graph."""
+    hit = ag._identity_reach.get(ident_id)
+    if hit is None:
+        catalog = load_escalation()
+        esc = {eid: lvl for eid, (lvl, _g, _a) in _identity_matches(ag, ident_id, catalog).items()}
+        hit = ag._identity_reach[ident_id] = IdentityReach(_entries(ag, ident_id), esc, _credential_hops(graph, ag, ident_id))
+    return hit
 
 
-def workloads_for_role(graph: "_Graph", role: "NodeRecord") -> list["NodeRecord"]:
-    carriers = {role.id} | {p.id for p in graph.profiles_for_role(role)}
-    out: list["NodeRecord"] = []
+def _workload_map(graph: "_Graph") -> dict[str, list["NodeRecord"]]:
+    """role id -> workloads that run as it (directly or through an instance profile), built in one pass."""
+    cached = getattr(graph, "_workload_map", None)
+    if cached is not None:
+        return cached
+    profile_roles: dict[str, set[str]] = {}
+    for profile in graph.resources("aws_iam_instance_profile"):
+        profile_roles[profile.id] = {t.id for t in graph.resolved_targets(profile, ("role",))}
+    out: dict[str, list["NodeRecord"]] = {}
     for node in graph.nodes:
         attrs = WORKLOAD_LINKS.get(node.type) if node.kind == "resource" else None
         if attrs is None:
             continue
-        if any(t.id in carriers for t in graph.resolved_targets(node, attrs)):
-            out.append(node)
+        roles: set[str] = set()
+        for t in graph.resolved_targets(node, attrs):
+            roles.add(t.id)
+            roles.update(profile_roles.get(t.id, ()))
+        for rid in roles:
+            out.setdefault(rid, []).append(node)
+    setattr(graph, "_workload_map", out)
     return out
+
+
+def workloads_for_role(graph: "_Graph", role: "NodeRecord") -> list["NodeRecord"]:
+    return list(_workload_map(graph).get(role.id, ()))
 
 
 def _sensitive_ids(graph: "_Graph") -> frozenset[str]:
@@ -1313,37 +1541,37 @@ def _sensitive_ids(graph: "_Graph") -> frozenset[str]:
     return cached
 
 
-def _compute_adds(graph: "_Graph", A: Identity, B: Identity, rA: IdentityReach, rB: IdentityReach
-                  ) -> list[Add]:
-    """What B reaches that A is shown not to. A capability (an escalation id, a credential source) counts when A
-    does not have it; an (action, resource) entry counts unless it is proven inside one of A's, and reads possible
-    when that cannot be decided. A source whose capability is only possible does not prove a lack either."""
-    cross = A.account is not None and B.account is not None and A.account != B.account
+def _target_caps(graph: "_Graph", B: Identity, rB: IdentityReach) -> list[Capability]:
+    """What a reachable identity can do that matters, independent of who reaches it: escalation catalog hits,
+    stored credentials it can read, resources the sensitivity closure marked. Nothing is compared with anyone."""
     sensitive = _sensitive_ids(graph)
-    adds: list[Add] = []
+    caps: list[Capability] = []
     for eid, lvl in rB.escalations.items():
-        have = rA.escalations.get(eid)
-        if have is None:
-            adds.append(Add("escalation", eid, B.id, lvl is Level.POSSIBLE))
-        elif have is Level.POSSIBLE and lvl is Level.CERTAIN:
-            adds.append(Add("escalation", eid, B.id, True))
+        caps.append(Capability("escalation", eid, B.id, lvl is Level.POSSIBLE))
     for nid, hop in rB.credential_hops.items():
-        have_hop = rA.credential_hops.get(nid)
-        if have_hop is None or (have_hop.possible and not hop.possible):
-            adds.append(Add("sensitive", f"can obtain stored credentials in {safe_inline(nid, 120)}", nid,
-                            hop.possible or have_hop is not None, hop.grant))
+        caps.append(Capability("sensitive", f"can obtain stored credentials in {safe_inline(nid, 120)}", nid, hop.possible, hop.grant))
     seen: set[tuple[str, str]] = set()
     for e in rB.resources:
-        if (e.resource, e.action) in seen:
-            continue
-        status = entry_status(e, rA.resources)
-        if status == "covered":
-            continue
-        seen.add((e.resource, e.action))
-        tier = "sensitive" if e.resource in sensitive else "account" if cross else "other"
-        adds.append(Add(tier, f"{safe_inline(e.action, 80)} on {safe_inline(e.resource, 160)}", e.resource,
-                        e.possible or status == "unknown", e.grant))
-    return rank_adds(adds)
+        if e.resource in sensitive and (e.resource, e.action) not in seen:
+            seen.add((e.resource, e.action))
+            caps.append(Capability("sensitive", f"{safe_inline(e.action, 80)} on {safe_inline(e.resource, 160)}", e.resource,
+                                   e.possible, e.grant, entry=e))
+    return caps
+
+
+def _prove_lacking(cap: Capability, rA: IdentityReach, A_resolved: bool) -> Capability:
+    """Set `lacking` only on a proof: A's operands are all resolved and none matches the capability."""
+    if not A_resolved or cap.possible:
+        return cap
+    if cap.tier == "escalation":
+        lacking = cap.resource != "" and cap.what not in rA.escalations
+    elif cap.entry is not None:
+        lacking = entry_status(cap.entry, rA.resources) == "lacks"
+    elif cap.tier == "sensitive":
+        lacking = cap.resource not in rA.credential_hops
+    else:
+        lacking = False
+    return replace(cap, lacking=lacking)
 
 
 @dataclass(frozen=True)
@@ -1354,21 +1582,28 @@ class Acc002Result:
     payload: dict[str, Any]
 
 
-def _add_hop(add: Add, who: str, fallback: "NodeRecord") -> HopSpec:
-    g = add.grant
+def _cap_hop(cap: Capability, who: str, fallback: "NodeRecord") -> HopSpec:
+    g = cap.grant
     node, file, line = (g.node_id, g.file, g.line) if g else (fallback.id, fallback.file, fallback.start_line)
-    return HopSpec(node, file, line, f"{safe_inline(who, 120)} adds [{add.tier}] {add.what}" + (" (possible)" if add.possible else ""))
+    return HopSpec(node, file, line, f"{safe_inline(who, 120)} can [{cap.tier}] {cap.what}" + (" (possible)" if cap.possible else ""))
 
 
 def acc002_results(graph: "_Graph") -> list[Acc002Result]:
+    """Per workload W running as A: every identity B reachable by assume chains, with what B can do that matters,
+    ranked escalation, stored credentials / sensitive resources, account crossing. Nothing is subtracted: B is
+    reported even when A seems to cover it. The label says "broader" only when a ranked capability of B is one A is
+    proven to lack; otherwise it says "reachable (possibly broader)". A B with nothing that matters (no catalog hit,
+    no credential, nothing sensitive, no account crossing; any unresolved statement counts as a possible catalog hit)
+    is the only thing not reported.
+    At most MAX_TARGETS_PER_WORKLOAD targets are rendered per workload; the rest is one counted roll-up finding."""
     ag = cached_access_graph(graph)
     out: list[Acc002Result] = []
-    reaches: dict[str, IdentityReach] = {}
+    target_caps: dict[str, list[Capability]] = {}
 
-    def get(i: str) -> IdentityReach:
-        if i not in reaches:
-            reaches[i] = identity_reach(graph, ag, i)
-        return reaches[i]
+    def caps_of(bid: str) -> list[Capability]:
+        if bid not in target_caps:
+            target_caps[bid] = _target_caps(graph, ag.identities[bid], identity_reach(graph, ag, bid))
+        return target_caps[bid]
 
     for aid, A in ag.identities.items():
         if A.kind != "role":
@@ -1376,8 +1611,21 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
         workloads = workloads_for_role(graph, A.node)
         if not workloads:
             continue
-        rA = get(aid)
+        rA = identity_reach(graph, ag, aid)
+        a_resolved = not rA.has_possible
         rc = reach(ag, aid)
+        cands: list[tuple[tuple[int, bool, int, str], str, Identity, bool]] = []
+        for bid, edges in rc.paths.items():
+            B = ag.identities.get(bid)
+            if B is None or bid == aid:
+                continue
+            base = caps_of(bid)
+            cross = _cross_account(A, B)
+            if not base and not cross:
+                continue  # an unresolved statement is never here: it makes every catalog entry possible, so it is in `base`
+            tier = min([TIERS[c.tier] for c in base] + ([TIERS["account"]] if cross else []))
+            cands.append(((tier, any(e.possible for e in edges), len(edges), bid), bid, B, cross))
+        cands.sort(key=lambda c: c[0])
         for W in workloads:
             w_hop = HopSpec(W.id, W.file, W.start_line, f"{safe_inline(W.type, 60)} {safe_inline(W.id, 120)} runs as {safe_inline(aid, 120)}")
             if rA.credential_hops:
@@ -1388,32 +1636,43 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
                                   for h in hops]
                 out.append(Acc002Result(W, tuple(path), True, {
                     "rank_key": f"{TIERS['sensitive']}|{W.id}|{aid}", "target": aid, "target_account": A.account,
-                    "adds": [], "credential_hops": [h.node.id for h in hops],
+                    "label": LABEL_REACHABLE, "capabilities": [], "credential_hops": [h.node.id for h in hops],
                     "gaps": list(gaps_touching(graph, {aid, W.id} | {h.node.id for h in hops}))}))
-            for bid, edges in rc.paths.items():
-                B = ag.identities.get(bid)
-                if B is None or bid == aid:
-                    continue
-                rB = get(bid)
-                adds = _compute_adds(graph, A, B, rA, rB)
-                path_poss = any(e.possible for e in edges)
-                unsure = rA.has_possible or rB.has_possible or path_poss or rc.truncated
-                if not adds and not unsure:
-                    continue
-                path = [w_hop]
-                for edge in edges:
-                    for file, line, why in edge.evidence:
-                        path.append(HopSpec(edge.dst, file, line, why + (" (possible)" if edge.possible else "")))
-                path.extend(_add_hop(a, bid, B.node) for a in adds[:MAX_ADD_HOPS])
-                if not adds:
-                    path.append(HopSpec(bid, B.node.file, B.node.start_line, f"{safe_inline(bid, 120)} may add access; policies not fully resolved"))
-                best = TIERS[adds[0].tier] if adds else TIERS["other"]
-                out.append(Acc002Result(W, tuple(path), unsure or any(a.possible for a in adds), {
-                    "rank_key": f"{best}|{W.id}|{bid}", "target": bid, "target_account": B.account,
-                    "adds": [{"tier": a.tier, "what": a.what, "resource": a.resource, "possible": a.possible} for a in adds],
-                    "credential_hops": sorted(rB.credential_hops),
-                    "gaps": list(gaps_touching(graph, {aid, bid, W.id} | {h.node for h in path}))}))
+            for key, bid, B, cross in cands[:MAX_TARGETS_PER_WORKLOAD]:
+                out.append(_target_result(graph, ag, W, w_hop, A, rA, a_resolved, B, cross, rc.paths[bid], caps_of(bid)))
+            rest = cands[MAX_TARGETS_PER_WORKLOAD:]
+            if rest:
+                note = (f"{len(rest)} more identities reachable from {safe_inline(W.id, 120)} carry ranked capabilities "
+                        f"and are omitted from rendering (showing the {MAX_TARGETS_PER_WORKLOAD} highest ranked)")
+                graph.note_unknown(W, f"access graph: {note}")
+                out.append(Acc002Result(W, (w_hop, HopSpec(W.id, W.file, W.start_line, note)), True, {
+                    "rank_key": f"9|{W.id}|~omitted", "target": aid, "target_account": A.account, "label": LABEL_REACHABLE,
+                    "omitted": len(rest), "capabilities": [], "credential_hops": [],
+                    "gaps": list(gaps_touching(graph, {aid, W.id}))}))
     return out
+
+
+def _target_result(graph: "_Graph", ag: AccessGraph, W: "NodeRecord", w_hop: HopSpec, A: Identity, rA: IdentityReach,
+                   a_resolved: bool, B: Identity, cross: bool, edges: tuple[Edge, ...], base: list[Capability]) -> Acc002Result:
+    rB = identity_reach(graph, ag, B.id)
+    caps = [_prove_lacking(c, rA, a_resolved) for c in base]
+    if cross:
+        caps.append(Capability("account", f"assumes into account {safe_inline(B.account or '?', 20)}", B.id, False, None, True))
+    caps = rank_caps(caps)
+    label = LABEL_BROADER if any(c.lacking and not c.possible for c in caps) else LABEL_REACHABLE
+    path_poss = any(e.possible for e in edges)
+    path = [w_hop] + _path_hops(ag, edges)
+    path.extend(_cap_hop(c, B.id, B.node) for c in caps[:MAX_CAPS_RENDERED])
+    if len(caps) > MAX_CAPS_RENDERED:
+        path.append(HopSpec(B.id, B.node.file, B.node.start_line, f"{len(caps) - MAX_CAPS_RENDERED} further capabilities of {safe_inline(B.id, 120)} are not rendered (omitted)"))
+    possible = path_poss or not any(not c.possible for c in caps)
+    return Acc002Result(W, tuple(path), possible, {
+        "rank_key": f"{TIERS[caps[0].tier]}|{W.id}|{B.id}", "target": B.id, "target_account": B.account, "label": label,
+        "capabilities": [{"tier": c.tier, "what": c.what, "resource": c.resource, "possible": c.possible, "lacking": c.lacking}
+                         for c in caps[:MAX_CAPS_RENDERED * 4]],
+        "capabilities_omitted": max(0, len(caps) - MAX_CAPS_RENDERED * 4),
+        "credential_hops": sorted(rB.credential_hops),
+        "gaps": list(gaps_touching(graph, {A.id, B.id, W.id} | {h.node for h in path}))})
 
 
 def narrow_acc002(findings: list[Any], prod_accounts: set[str]) -> list[Any]:
@@ -1454,7 +1713,6 @@ _TEMPLATES: dict[GapQuestion, dict[str, tuple[tuple[str, ...], re.Pattern[str], 
 
 _NO_COMMAND = {
     GapQuestion.ARN_UNRESOLVED: "which identity an ARN names cannot be asked of AWS; pin the ARN or the reference in the code",
-    GapQuestion.CHAIN_TRUNCATED: "a longer assume-role chain has no single question; review the roles along the chain",
 }
 
 
@@ -1493,7 +1751,6 @@ _NEEDED = {
     GapQuestion.PERMISSION_UNRESOLVED: "the policies attached to the identity (what it may do)",
     GapQuestion.MANAGED_POLICY_UNKNOWN: "the managed policy's current document",
     GapQuestion.ARN_UNRESOLVED: "which identity the ARN or reference names",
-    GapQuestion.CHAIN_TRUNCATED: "the roles beyond the depth limit",
     GapQuestion.RESOURCE_POLICY_UNRESOLVED: "the resource policy of the bucket or key",
 }
 QUESTION_ORDER = {q: i for i, q in enumerate(GapQuestion)}
@@ -1547,27 +1804,40 @@ def _permission_gaps(graph: "_Graph", ag: AccessGraph) -> None:
                 add(ident, GapQuestion.PERMISSION_UNRESOLVED, s.unresolved_reason or "policy statement not fully resolved", g, ident.name or "", ident.kind)
 
 
-def _on_path_ids(graph: "_Graph", ag: AccessGraph) -> tuple[set[str], dict[str, "Reach"]]:
-    """Identities on a reach path that ends at an escalation, a sensitive resource or credentials, or an account crossing."""
-    sensitive = _sensitive_ids(graph)
-    interesting: set[str] = set()
-    for i in ag.identities:
-        r = identity_reach(graph, ag, i)
-        if r.escalations or r.credential_hops or any(e.resource in sensitive for e in r.resources):
-            interesting.add(i)
-    out = set(interesting)
-    reaches: dict[str, Reach] = {}
+def _closure(start: set[str], adj: dict[str, list[str]]) -> set[str]:
+    seen = set(start)
+    stack = list(start)
+    while stack:
+        for v in adj.get(stack.pop(), ()):
+            if v not in seen:
+                seen.add(v)
+                stack.append(v)
+    return seen
+
+
+def _on_path_ids(graph: "_Graph", ag: AccessGraph) -> set[str]:
+    """Identities on a path that ends at an escalation, a sensitive resource or credentials, or an account
+    crossing. One condensed pass answers "does this identity reach an interesting identity" and "which accounts
+    does it reach"; the path members are forward-reachable from such an identity and can reach a target."""
+    idx = _reach_index(graph, ag)
+    succ: dict[str, list[str]] = {n: [e.dst for e in es] for n, es in ag.edges.items()}
+    pred: dict[str, list[str]] = {}
+    for n, vs in succ.items():
+        for v in vs:
+            pred.setdefault(v, []).append(n)
+    out: set[str] = set(idx.interesting)
+    starts = {a for a in ag.identities if idx.every.caps_from(a) >> idx.interesting_bit & 1}
+    if starts:
+        out |= starts | (_closure(starts, succ) & _closure(set(idx.interesting), pred))
+    by_account: dict[str, set[str]] = {}
     for aid, A in ag.identities.items():
-        rc = reaches[aid] = reach(ag, aid)
-        for bid, edges in rc.paths.items():
-            B = ag.identities.get(bid)
-            if B is None or bid == aid:
-                continue
-            crossing = A.account is not None and B.account is not None and A.account != B.account
-            if bid in interesting or crossing:
-                out.add(aid)
-                out.update(e.dst for e in edges)
-    return out, reaches
+        if A.account is not None and any(x != A.account for x in idx.every.accounts_from(aid)):
+            by_account.setdefault(A.account, set()).add(aid)
+    for account, crossing in by_account.items():
+        fwd = _closure(crossing, succ)
+        ends = {n for n in fwd if n in ag.identities and ag.identities[n].account not in (None, account)}
+        out |= crossing | (fwd & _closure(ends, pred))
+    return out
 
 
 def _record(graph: "_Graph", gap: Gap, on_path: bool) -> GapRecord:
@@ -1594,12 +1864,7 @@ def gap_records(graph: "_Graph") -> list[GapRecord]:
     if not gaps and not ag.identities:
         setattr(graph, "_gap_records", [])
         return []
-    on_path, reaches = _on_path_ids(graph, ag)
-    for aid, rc in reaches.items():
-        if rc.truncated:
-            ident = ag.identities[aid]
-            gaps.append(Gap(aid, f"assume-role chain exceeds depth {MAX_DEPTH}", ident.node.file, ident.node.start_line,
-                            GapQuestion.CHAIN_TRUNCATED, "", ident.kind, True))
+    on_path = _on_path_ids(graph, ag)
     sensitive = _sensitive_ids(graph)
     records: dict[tuple[str, GapQuestion, str], GapRecord] = {}
     for gap in gaps:
@@ -1612,7 +1877,16 @@ def gap_records(graph: "_Graph") -> list[GapRecord]:
 
 def gaps_touching(graph: "_Graph", node_ids: set[str]) -> tuple[dict[str, Any], ...]:
     """Gap records whose resource is one of the nodes a finding's path runs through."""
-    return tuple(r.to_dict() for r in gap_records(graph) if r.resource in node_ids)
+    records = gap_records(graph)
+    by_resource = getattr(graph, "_gap_by_resource", None)
+    if by_resource is None or by_resource[0] is not records:
+        index: dict[str, list[tuple[int, GapRecord]]] = {}
+        for pos, r in enumerate(records):
+            index.setdefault(r.resource, []).append((pos, r))
+        by_resource = (records, index)
+        setattr(graph, "_gap_by_resource", by_resource)
+    hit = sorted(pr for n in node_ids for pr in by_resource[1].get(n, ()))
+    return tuple(r.to_dict() for _pos, r in hit)
 
 
 # ---- PR reach growth (delta) ----

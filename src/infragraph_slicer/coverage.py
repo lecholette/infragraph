@@ -41,7 +41,6 @@ CAUSES: dict[str, str] = {
     "access_permission_unresolved": "what an identity may do is not resolved (attached policies)",
     "access_managed_policy_unknown": "an attached managed or customer policy whose document is unknown",
     "access_arn_unresolved": "an ARN or reference that does not name one identity",
-    "access_chain_truncated": "an assume-role chain longer than the depth limit",
     "access_resource_policy_unresolved": "a bucket or key policy that is not resolved",
 }
 

@@ -157,8 +157,8 @@
     {
       "id": "ACC002",
       "severity": "high",
-      "title": "Workload can obtain credentials with broader access",
-      "remediation": "Scope the workload role so it cannot assume roles, or read secrets, that carry more access than it needs; split the broader role's duties or add a permissions boundary.",
+      "title": "Workload can reach identities with escalation, credential or cross-account capability",
+      "remediation": "Scope the workload role so it cannot assume roles, or read secrets, that carry escalation, credential or cross-account capability it does not need; split those duties out or add a permissions boundary.",
       "enabled": true
     }
   ]
