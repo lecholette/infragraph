@@ -861,6 +861,8 @@ class _Graph:
                 if not self._append_text_values(out, item):
                     unknown = True
                     reason = reason or "malformed policy value"
+                    if unresolved_raws is not None:  # an unreadable value is part of the unknown, not explained by refs
+                        unresolved_raws.append(raw)
         if unknown:
             self.note_unknown(
                 source,

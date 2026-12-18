@@ -238,3 +238,11 @@ resource "aws_iam_role" "b" {
     head = base + _policy("b", '["iam:PutRolePolicy"]', label="esc")
     mine = [i for i in _esc(_growth(tmp_path, base, head)) if i["identity"] == "aws_iam_role.a"]
     assert mine and all(i["possible"] for i in mine)
+
+
+def test_malformed_resource_next_to_an_arn_reference_keeps_the_hit_possible(tmp_path):
+    # A Resource list with a proven reference and a value we can't read as text: the unreadable entry could be
+    # any ARN, so the reference alone does not explain the unknown and the recipe cannot be confirmed.
+    tf = _role("a") + _policy("a", '["iam:PutRolePolicy"]', "[aws_iam_role.a.arn, {k = 1}]")
+    hits = _acc(_run(tmp_path, ACCT + tf))
+    assert hits and all(f.confidence == "possible" for f in hits)
