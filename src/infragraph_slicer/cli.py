@@ -321,7 +321,11 @@ def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
         "--min-severity", dest="min_severity", choices=SEVERITIES, default=None
     )
     exposure_parser.add_argument(
-        "--format", choices=("markdown", "json", "sarif"), default="markdown"
+        "--format", choices=("markdown", "json", "sarif", "jsonl"), default="markdown"
+    )
+    exposure_parser.add_argument(
+        "--expand", choices=("possible", "mitigated", "all"), default=None,
+        help="markdown only: list the members of possible and/or mitigated groups instead of one line per group",
     )
     exposure_parser.add_argument(
         "--fail-on",
@@ -587,7 +591,7 @@ def _cmd_exposure(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             print(f"error: {safe_inline(exc)}", file=sys.stderr)
             return 2
-        print(render_exposure(result, args.format), end="")
+        print(render_exposure(result, args.format, args.expand), end="")
         return 1 if has_finding_at_or_above(result, args.fail_on) else 0
     finally:
         conn.close()

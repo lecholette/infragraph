@@ -1,0 +1,176 @@
+"""Compact exposure views: identity rollup, one-line groups for possible and mitigated, jsonl.
+
+Presentation only. Every finding is still in `--format json`; here a finding is either shown in full, listed under an
+identity headline, counted in a one-line group (members listed with --expand), or all of those."""
+from __future__ import annotations
+
+import collections
+from typing import Any
+
+from infragraph_slicer.exposure import (
+    ExposureResult, Finding, _finding_group_key, _merge_groups, _render_group, _render_member_line,
+    _render_legends,
+)
+from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
+
+EXPAND_CHOICES = ("possible", "mitigated", "all")
+_ESC_PREFIX = "can escalate privileges: "
+
+
+def _entry_label(finding: Finding) -> str:
+    why = finding.path[0].why if finding.path else finding.title
+    head, sep, tail = why.partition(_ESC_PREFIX)
+    return tail if sep else why
+
+
+def _grant(finding: Finding) -> str:
+    if not finding.path:
+        return "no path"
+    hop = finding.path[-1]
+    return f"{hop.file}:{hop.line}"
+
+
+def _gap_command(findings: list[Finding]) -> str:
+    """The first read-only settle command any member carries (built by access.gap_cmds from fixed templates)."""
+    for finding in findings:
+        for gap in (finding.access or {}).get("gaps", ()):
+            cmd = gap.get("settle_cmd")
+            if cmd:
+                return " ".join(str(a) for a in cmd)
+    return ""
+
+
+def _reason(finding: Finding) -> str:
+    return finding.possible_reason or "value unresolved"
+
+
+def _top_reason(findings: list[Finding]) -> str:
+    counts = collections.Counter(_reason(f) for f in findings if f.confidence == "possible")
+    return counts.most_common(1)[0][0] if counts else ""
+
+
+def _counts(result: ExposureResult) -> list[str]:
+    counts = collections.Counter((f.rule_id, f.confidence, f.status) for f in result.findings)
+    lines = [f"{len(result.findings)} finding(s) in JSON; this view groups them. By rule, confidence, status:", ""]
+    for (rule, conf, status), n in sorted(counts.items()):
+        lines.append(f"- {safe_inline(rule)} {safe_inline(conf)} {safe_inline(status)}: {n}")
+    lines.append("")
+    return lines
+
+
+def _rollup(findings: list[Finding], possible: list[Finding]) -> list[str]:
+    first = findings[0]
+    lines = [
+        f"### {safe_inline(first.rule_id)} [{safe_inline(first.severity)}] `{safe_inline(first.anchor)}` — "
+        f"{len(findings)} confirmed entr{'y' if len(findings) == 1 else 'ies'}"
+        + (f", {len(possible)} possible folded in" if possible else ""),
+        "",
+    ]
+    seen: set[tuple[str, str, int, str]] = set()
+    for finding in findings:
+        for hop in finding.path[1:]:
+            key = (hop.node, hop.file, hop.line, hop.why)
+            if key not in seen:
+                seen.add(key)
+                lines.append(f"- via: `{safe_inline(hop.node)}` {safe_inline(hop.file)}:{hop.line} — {safe_inline(hop.why)}")
+    for finding in findings:
+        lines.append(f"- entry: {safe_inline(_entry_label(finding))} (id {finding.finding_id()})")
+    for finding in possible:
+        lines.append(f"- possible entry: {safe_inline(_entry_label(finding))} (possible: {safe_inline(_reason(finding))}; id {finding.finding_id()})")
+    cmd = _gap_command(possible)
+    if cmd:
+        lines.append(f"- to settle the possible entries: `{safe_inline(cmd, 400)}`")
+    lines.append("")
+    return lines
+
+
+def _group_lines(findings: list[Finding], expand: bool, mitigated: bool) -> list[str]:
+    groups: dict[tuple[str, str, str, str], list[Finding]] = {}
+    for finding in findings:
+        groups.setdefault((finding.rule_id, finding.severity, _grant(finding), finding.module_src), []).append(finding)
+    lines: list[str] = []
+    for (rule, sev, grant, src), members in groups.items():
+        parts = [f"- {safe_inline(rule)} [{safe_inline(sev)}] x{len(members)} at {safe_inline(grant)}"]
+        if src:
+            parts.append(f"module {safe_inline(src)}")
+        if mitigated:
+            mit = members[0].mitigation
+            parts.append(f"mitigated: {safe_inline(mit.why if mit else 'proof not recorded')}")
+        else:
+            parts.append(f"possible: {safe_inline(_top_reason(members))}")
+        cmd = _gap_command(members)
+        if cmd:
+            parts.append(f"settle with `{safe_inline(cmd, 400)}`")
+        lines.append(" | ".join(parts))
+        if expand:
+            lines.extend(f"  {_render_member_line(m)} (id {m.finding_id()})" for m in members)
+    return lines
+
+
+def render_compact(result: ExposureResult, expand: str | None = None) -> str:
+    show_possible = expand in ("possible", "all")
+    show_mitigated = expand in ("mitigated", "all")
+    lines = ["# Exposure", ""]
+    if not result.findings:
+        lines.extend(["No findings.", ""])
+    else:
+        lines.extend(_counts(result))
+    if result.omitted.get("acc002_outside_prod"):
+        lines.extend([f"{result.omitted['acc002_outside_prod']} ACC002 finding(s) whose target is outside the --prod "
+                      "accounts are not shown", ""])
+    active = result.active_findings()
+    confirmed = [f for f in active if f.confidence == "confirmed"]
+    possible = [f for f in active if f.confidence != "confirmed"]
+    roll: dict[str, list[Finding]] = {}
+    for f in confirmed:
+        if f.rule_id == "ACC001":
+            roll.setdefault(f.anchor, []).append(f)
+    folded = {id(f) for f in possible if f.rule_id == "ACC001" and f.anchor in roll}
+    plain = [f for f in confirmed if not (f.rule_id == "ACC001")]
+    if confirmed:
+        lines.extend(["## Confirmed", ""])
+        lines.extend(_render_legends(confirmed))
+        lines.append("")
+        for anchor, members in roll.items():
+            lines.extend(_rollup(members, [f for f in possible if f.rule_id == "ACC001" and f.anchor == anchor]))
+        groups: dict[tuple[Any, ...], list[Finding]] = {}
+        for f in plain:
+            groups.setdefault(_finding_group_key(f), []).append(f)
+        for causes, members in _merge_groups(groups):
+            lines.extend(_render_group(causes, members))
+    rest = [f for f in possible if id(f) not in folded]
+    if rest:
+        lines.extend(["## Possible", ""])
+        lines.extend(_group_lines(rest, show_possible, False))
+        lines.append("")
+    mitigated = result.mitigated_findings()
+    if mitigated:
+        lines.extend(["## Mitigated", ""])
+        lines.extend(_group_lines(mitigated, show_mitigated, True))
+        lines.append("")
+    if result.unknown_values:
+        lines.extend(["## Coverage", ""])
+        for unknown in result.unknown_values:
+            lines.append(f"- unknown: `{safe_inline(unknown['node'])}` {safe_inline(unknown['file'])}:{unknown['line']} — "
+                         f"{safe_inline(unknown['why'])}")
+        lines.append("")
+    if result.policy_diagnostics:
+        lines.extend(["## Policy diagnostics", ""])
+        for diag in result.policy_diagnostics:
+            lines.append(f"- {safe_inline(diag.code)} {safe_inline(diag.file)}:{diag.line} — {safe_inline(diag.message)}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_jsonl(result: ExposureResult) -> str:
+    """One compact JSON object per line: every finding (with its id), then coverage and policy diagnostics."""
+    def dump(obj: dict[str, Any]) -> str:
+        return safe_json_dumps(obj, sort_keys=True, separators=(",", ":"))
+
+    out = [dump({"record": "finding", **f.to_dict()}) for f in result.findings]
+    out.extend(dump({"record": "unknown_value", **u}) for u in result.unknown_values)
+    out.extend(
+        dump({"record": "policy_diagnostic", "code": d.code, "file": d.file, "line": d.line, "message": d.message})
+        for d in result.policy_diagnostics
+    )
+    return "\n".join(out) + ("\n" if out else "")

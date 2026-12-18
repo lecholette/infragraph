@@ -171,6 +171,7 @@ class Finding:
     mitigation: Hop | None = None
     access: dict[str, Any] | None = None  # ACC002: rank key, target identity and account, label, capabilities
     possible_reason: str = ""  # why confidence is "possible", set where it is decided; "" falls back to "value unresolved"
+    module_src: str = ""  # module source@ref of the statement's module; presentation key only, not in to_dict
 
     def finding_id(self) -> str:
         """Short stable id: rule, anchor, title and the evidence path (node, file, line, why). Confidence is not in it."""
@@ -3282,6 +3283,24 @@ def _annotate_sources(graph: _Graph, findings: list[Finding]) -> list[Finding]:
     return findings
 
 
+def _module_src(graph: _Graph, finding: Finding) -> str:
+    """source@ref of the module holding the finding's last hop (its statement), for grouping in compact views."""
+    if not finding.path:
+        return ""
+    node = graph.by_id.get(finding.path[-1].node)
+    call = graph.by_id.get(node.module_path) if node is not None and node.module_path else node
+    if call is None or call.kind != "module":
+        return ""
+    meta = call.attrs.get("__stack__")
+    if isinstance(meta, dict):
+        src = str(meta.get("source_normalized") or meta.get("source") or "")
+        ref = meta.get("ref")
+    else:
+        src = str(call.attrs.get("source") or "")
+        ref = call.attrs.get("version")
+    return safe_inline(f"{src}@{ref}" if src and ref else src, 200)
+
+
 def _note_unknown_stacks(graph: _Graph) -> None:
     """A Terragrunt stack whose terraform.source is UNRESOLVED has no module graph: say so in the coverage."""
     for node in graph.nodes:
@@ -3381,6 +3400,8 @@ def evaluate(
         omitted["acc002_outside_prod"] = before - len(findings)
     findings = _filter_min_severity(findings, min_severity)
     findings = _annotate_sources(graph, findings)
+    for finding in findings:
+        finding.module_src = _module_src(graph, finding)
     findings.sort(
         key=lambda f: (
             f.anchor,
@@ -3677,9 +3698,15 @@ def render_sarif(result: ExposureResult) -> str:
     return safe_json_dumps(payload, indent=2, sort_keys=True) + "\n"
 
 
-def render_exposure(result: ExposureResult, fmt: str = "markdown") -> str:
+def render_exposure(result: ExposureResult, fmt: str = "markdown", expand: str | None = None) -> str:
     if fmt == "markdown":
-        return render_markdown(result)
+        from infragraph_slicer.exposure_view import render_compact
+
+        return render_compact(result, expand)
+    if fmt == "jsonl":
+        from infragraph_slicer.exposure_view import render_jsonl
+
+        return render_jsonl(result)
     if fmt == "json":
         return render_json(result)
     if fmt == "sarif":
