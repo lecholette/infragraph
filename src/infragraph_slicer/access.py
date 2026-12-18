@@ -252,6 +252,7 @@ MAX_CANDIDATES = 20
 MAX_PATH_HOPS = 24  # rendering only: the hops of one path shown before the middle is summarised
 IDENTITY_TYPES = {"aws_iam_role": "role", "aws_iam_user": "user", "aws_iam_group": "group"}
 _ACCOUNT_RE = re.compile(r"^\d{12}$")
+_REGION_RE = re.compile(r"^[a-z]+(-[a-z]+)+-\d+$")
 _PURE_REF_RE = re.compile(r"^\$\{\s*([^}]+?)\.(?:arn|unique_id)\s*\}$")
 _INLINE_TYPES = ("aws_iam_role_policy", "aws_iam_user_policy", "aws_iam_group_policy")
 
@@ -439,9 +440,10 @@ def _provider_of(graph: "_Graph", scope: str, alias: str | None) -> ProviderFact
                 return ProviderFacts()
             eff = found[0]
         account, region = eff["account"].get("value"), eff["region"]
+        rv = region.get("value")
         return ProviderFacts(
             account if isinstance(account, str) and _ACCOUNT_RE.match(account) else None,
-            region.get("value") if isinstance(region.get("value"), str) else None,
+            rv if isinstance(rv, str) and _REGION_RE.match(rv) else None,  # "${var.r}" and the like are not a region
             "via" in region,
             (scope, alias or ""),
         )
@@ -1774,9 +1776,9 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
                 continue
             base = caps_of(bid)
             cross = _cross_account(A, B)
-            if not base and not cross:
+            if not base and not cross and not _account_unknown(A, B):
                 continue  # an unresolved statement is never here: it makes every catalog entry possible, so it is in `base`
-            tier = min([TIERS[c.tier] for c in base] + ([TIERS["account"]] if cross else []))
+            tier = min([TIERS[c.tier] for c in base] + ([TIERS["account"]] if cross or _account_unknown(A, B) else []))
             cands.append(((tier, any(e.possible for e in edges), len(edges), bid), bid, B, cross))
         cands.sort(key=lambda c: c[0])
         for W in workloads:
@@ -1810,7 +1812,9 @@ def _target_result(graph: "_Graph", ag: AccessGraph, W: "NodeRecord", w_hop: Hop
     rB = identity_reach(graph, ag, B.id)
     caps = [_prove_lacking(c, rA, a_resolved) for c in base]
     if cross:
-        caps.append(Capability("account", f"assumes into account {safe_inline(B.account or '?', 20)}", B.id, False, None, True))
+        caps.append(Capability("account", f"assumes into account {safe_inline(B.account or '?', 20)}", B.id, False, None, a_resolved))
+    elif _account_unknown(A, B):  # same account is unproven, so crossing one is possible
+        caps.append(Capability("account", f"may assume into another account (the account of {safe_inline(B.id, 120)} or of its caller is unknown)", B.id, True))
     caps = rank_caps(caps)
     label = LABEL_BROADER if any(c.lacking and not c.possible for c in caps) else LABEL_REACHABLE
     path_poss = any(e.possible for e in edges)
@@ -2063,6 +2067,11 @@ class GrowthItem:
     def to_dict(self) -> dict[str, Any]:
         return {"identity": self.identity, "kind": self.kind, "tier": self.tier, "what": self.what,
                 "resource": self.resource, "possible": self.possible}
+
+
+def _account_unknown(a: Identity, b: Identity) -> bool:
+    """One side has no known account, so "same account" is not proven."""
+    return a.account is None or b.account is None
 
 
 def _cross_account(a: Identity, b: Identity) -> bool:

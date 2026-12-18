@@ -91,6 +91,7 @@ def parse_arn(text: str) -> ArnParts | None:
 class _Hole(enum.Enum):
     ANY = "any"  # any string without a colon, empty included (an ARN field value never holds one)
     ONE = "one"  # exactly one character, not a colon
+    REST = "rest"  # any string at all, colons included: the tail of an S3 object key
 
 
 class _P(enum.Enum):
@@ -226,7 +227,9 @@ def bucket_targets(name: str | None, ref: str = "", partition: str | None = "aws
         b = _Builder()
         b.lit("arn:").known(partition).lit(":s3:::").known(name)
         if objects:
-            b.lit("/").any()
+            b.lit("/")
+            b.toks.append(_Hole.REST)
+            b.shown.append("?")
         out.append(_finish(b, ref, partition, partition_assumed))
     return out
 
@@ -277,7 +280,10 @@ def _intersects(pat: Sequence[_P | str], target: Sequence[Tok]) -> bool:
     n = len(pat)
     for tok in target:
         nxt: set[int] = set()
-        if tok is _Hole.ANY:
+        if tok is _Hole.REST:
+            for i in states:  # the hole may swallow all the remaining pattern text, colons too
+                nxt.update(range(i, n + 1))
+        elif tok is _Hole.ANY:
             for i in states:  # the hole may swallow any pattern text up to a literal colon
                 nxt.add(i)
                 j = i
@@ -305,7 +311,7 @@ def _concretize(pat: Sequence[_P | str], target: Sequence[Tok]) -> list[str]:
     out: list[str] = []
     fresh = 0
     for tok in target:
-        if tok is _Hole.ANY:
+        if tok is _Hole.ANY or tok is _Hole.REST:
             for _ in range(width):
                 out.append(_FRESH[fresh % len(_FRESH)])
                 fresh += 1
