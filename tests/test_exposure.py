@@ -254,3 +254,51 @@ def test_render_exposure_all_formats(tmp_path: Path) -> None:
     assert json.loads(render_exposure(result, "json"))["findings"]
     sarif = json.loads(render_exposure(result, "sarif"))
     assert sarif["version"] == "2.1.0"
+
+
+def _all_fixture_findings(tmp_path: Path, tag: str) -> list[tuple[str, dict[str, Any]]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+    for fixture in sorted(p.name for p in FIXTURES.iterdir() if p.is_dir()):
+        out += [(fixture, f.to_dict()) for f in _evaluate_fixture(fixture, tmp_path / tag).findings]
+    return out
+
+
+def test_every_possible_finding_states_its_reason_in_json(tmp_path: Path) -> None:
+    (tmp_path / "a").mkdir()
+    found = _all_fixture_findings(tmp_path, "a")
+    possible = [d for _, d in found if d["confidence"] == "possible"]
+    assert possible, "fixtures must contain possible findings for this test to mean anything"
+    assert all(isinstance(d["possible_reason"], str) and d["possible_reason"].strip() for d in possible)
+    assert all(d["possible_reason"] == "" for _, d in found if d["confidence"] == "confirmed")
+
+
+def test_finding_id_is_stable_across_syncs_and_unique(tmp_path: Path) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    first = _all_fixture_findings(tmp_path, "a")
+    second = _all_fixture_findings(tmp_path, "b")
+    assert [(n, d["id"]) for n, d in first] == [(n, d["id"]) for n, d in second]
+    assert all(len(d["id"]) == 12 and set(d["id"]) <= set("0123456789abcdef") for _, d in first)
+    keys = {(n, d["rule_id"], d["anchor"], d["title"], json.dumps(d["path"], sort_keys=True)) for n, d in first}
+    assert len({(n, d["id"]) for n, d in first}) == len(keys)
+
+
+def test_repeat_expansion_possible_has_a_specific_reason(tmp_path: Path) -> None:
+    src = tmp_path / "rep"
+    src.mkdir()
+    (src / "main.tf").write_text(
+        'variable "n" {}\n'
+        'resource "aws_security_group" "web" {\n  count = var.n\n  ingress {\n    from_port = 22\n    to_port = 22\n'
+        '    protocol = "tcp"\n    cidr_blocks = ["0.0.0.0/0"]\n  }\n}\n'
+        'resource "aws_instance" "i" {\n  vpc_security_group_ids = [aws_security_group.web[0].id]\n}\n'
+    )
+    db = tmp_path / "rep.db"
+    sync_root(src, db)
+    conn = store.connect(db)
+    try:
+        result = evaluate(conn)
+    finally:
+        conn.close()
+    possible = [f.to_dict() for f in result.findings if f.confidence == "possible"]
+    assert possible
+    assert {d["possible_reason"] for d in possible} == {"repeat expansion unresolved or truncated"}

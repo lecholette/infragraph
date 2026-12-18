@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -171,6 +172,15 @@ class Finding:
     access: dict[str, Any] | None = None  # ACC002: rank key, target identity and account, label, capabilities
     possible_reason: str = ""  # why confidence is "possible", set where it is decided; "" falls back to "value unresolved"
 
+    def finding_id(self) -> str:
+        """Short stable id: rule, anchor, title and the evidence path (node, file, line, why). Confidence is not in it."""
+        material = json.dumps(
+            [self.rule_id, self.anchor, self.title, [[h.node, h.file, h.line, h.why] for h in self.path]],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(material.encode("utf-8", "replace")).hexdigest()[:12]
+
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "rule_id": self.rule_id,
@@ -181,6 +191,8 @@ class Finding:
             "remediation": self.remediation,
             "contributing_rules": list(self.contributing_rules),
             "confidence": self.confidence,
+            "possible_reason": (self.possible_reason or "value unresolved") if self.confidence == "possible" else "",
+            "id": self.finding_id(),
             "status": self.status,
         }
         if self.mitigation is not None:
@@ -3191,6 +3203,7 @@ def _mark_uncertain_repeats(graph: _Graph, findings: list[Finding]) -> set[int]:
     for finding in findings:
         if finding.anchor in uncertain or any(h.node in uncertain for h in finding.path):
             finding.confidence = "possible"
+            finding.possible_reason = finding.possible_reason or "repeat expansion unresolved or truncated"
         if finding.anchor in truncated or any(h.node in truncated for h in finding.path):
             unproven.add(id(finding))
     return unproven
@@ -3252,6 +3265,7 @@ def evaluate(
     if store.incomplete_codes(conn):  # files were left out: no finding is certain, no proof is complete
         for finding in findings:
             finding.confidence = "possible"
+            finding.possible_reason = finding.possible_reason or "some files were left out of the scan"
             unproven.add(id(finding))
     _apply_verdicts(graph, findings, unproven)
     omitted: dict[str, int] = {}

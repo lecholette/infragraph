@@ -871,6 +871,19 @@ def _attr_line(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolu
     return line
 
 
+def _present(value: Any) -> Any:
+    """Plain, printable form of a resolved value: account-id placeholders show their source, not their repr."""
+    if isinstance(value, values.AccountArn):
+        return value.display()
+    if isinstance(value, values.AccountIdHole):
+        return f"${{{value.source}}}"
+    if isinstance(value, list):
+        return [_present(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _present(v) for k, v in value.items()}
+    return value
+
+
 def _attr_base(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolution, full_raw: bool = False) -> dict[str, Any]:
     if res.unresolved:
         by = _computed_by(graph, e, raw) if res.reason == "unknown value" else ""
@@ -878,8 +891,8 @@ def _attr_base(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolu
         text, cut = _raw_text(raw, full_raw, TRUST_RAW_LIMIT if path in TRUST_ATTRS else RAW_LIMIT)
         return {"path": path, "unresolved": reason, "refs": extract_refs(raw), "raw": text, **({"raw_truncated": True} if cut else {})}
     if len(res.values) == 1:
-        return {"path": path, "value": res.values[0]}
-    return {"path": path, "possible_values": list(res.values)}
+        return {"path": path, "value": _present(res.values[0])}
+    return {"path": path, "possible_values": [_present(v) for v in res.values]}
 
 
 def _entity_attrs(graph: _Graph, e: Entity, full_raw: bool = False) -> list[dict[str, Any]]:
