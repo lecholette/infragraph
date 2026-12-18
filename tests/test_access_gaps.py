@@ -132,7 +132,50 @@ resource "aws_iam_role_policy" "a_p" {
 }
 '''
     recs = [r for r in _records(_sync(tmp_path, tf)) if r.question is Q.PERMISSION_UNRESOLVED]
-    assert [r.settle_cmd for r in recs] == [("aws", "iam", "list-attached-role-policies", "--role-name", "svc-a")]
+    # an inline policy is read with list-role-policies + get-role-policy, not the attached-policy listing
+    assert [r.settle_cmds for r in recs] == [(("aws", "iam", "list-role-policies", "--role-name", "svc-a"),)]
+    assert "list-attached" not in recs[0].evidence_needed and "get-role-policy" in recs[0].evidence_needed
+
+
+def test_inline_policy_with_literal_name_gets_both_commands(tmp_path):
+    tf = _role("a", "svc-a", GOOD_TRUST) + '''
+variable "pol" {}
+resource "aws_iam_role_policy" "a_p" {
+  name = "inl-1"
+  role = aws_iam_role.a.id
+  policy = var.pol
+}
+'''
+    [rec] = [r for r in _records(_sync(tmp_path, tf)) if r.question is Q.PERMISSION_UNRESOLVED]
+    assert rec.settle_cmds == (("aws", "iam", "list-role-policies", "--role-name", "svc-a"),
+                               ("aws", "iam", "get-role-policy", "--role-name", "svc-a", "--policy-name", "inl-1"))
+    assert rec.settle_cmd == rec.settle_cmds[0]
+
+
+def test_inline_policy_name_that_fails_validation_is_omitted(tmp_path):
+    tf = _role("a", "svc-a", GOOD_TRUST) + '''
+variable "pol" {}
+resource "aws_iam_role_policy" "a_p" {
+  name = "x y$(id)"
+  role = aws_iam_role.a.id
+  policy = var.pol
+}
+'''
+    [rec] = [r for r in _records(_sync(tmp_path, tf)) if r.question is Q.PERMISSION_UNRESOLVED]
+    assert rec.settle_cmds == (("aws", "iam", "list-role-policies", "--role-name", "svc-a"),)
+    assert "$(id)" not in rec.evidence_needed
+
+
+def test_gap_cmds_refuses_hostile_inline_values():
+    for bad in HOSTILE:
+        assert access.gap_cmds(Q.PERMISSION_UNRESOLVED, bad, "role", "", True, "ok") == ()
+        got = access.gap_cmds(Q.PERMISSION_UNRESOLVED, "svc-a", "role", "", True, bad)
+        assert all(bad not in c for c in got)
+
+
+def test_arn_unresolved_says_what_evidence_is_needed():
+    rec = access._record(None, access.Gap("aws_iam_role.x", "attachment principal not resolved", "m.tf", 3, Q.ARN_UNRESOLVED), True)  # pyright: ignore[reportArgumentType,reportPrivateUsage]
+    assert rec.settle_cmd is None and "literal ARN" in rec.evidence_needed and "plan" in rec.evidence_needed
 
 
 def test_customer_managed_policy_arn_is_managed_gap(tmp_path):
@@ -143,7 +186,9 @@ resource "aws_iam_role_policy_attachment" "x" {{
 }}
 '''
     recs = [r for r in _records(_sync(tmp_path, tf)) if r.question is Q.MANAGED_POLICY_UNKNOWN]
-    assert [r.settle_cmd for r in recs] == [("aws", "iam", "get-policy", "--policy-arn", ARN_OK)]
+    assert [r.settle_cmds for r in recs] == [(("aws", "iam", "get-policy", "--policy-arn", ARN_OK),
+                                              ("aws", "iam", "get-policy-version", "--policy-arn", ARN_OK, "--version-id", "<DefaultVersionId>"))]
+    assert "DefaultVersionId" in recs[0].evidence_needed and "first call" in recs[0].evidence_needed
 
 
 def test_unresolved_bucket_policy_gap_names_bucket(tmp_path):

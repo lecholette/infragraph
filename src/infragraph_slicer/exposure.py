@@ -169,6 +169,7 @@ class Finding:
     status: str = "active"
     mitigation: Hop | None = None
     access: dict[str, Any] | None = None  # ACC002: rank key, target identity and account, label, capabilities
+    possible_reason: str = ""  # why confidence is "possible", set where it is decided; "" falls back to "value unresolved"
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -1295,6 +1296,7 @@ def _finding(
     severity: str | None = None,
     contributing_rules: list[str] | None = None,
     possible: bool = False,
+    reason: str = "",
 ) -> Finding:
     return Finding(
         rule_id=meta.id,
@@ -1305,6 +1307,7 @@ def _finding(
         remediation=meta.remediation,
         contributing_rules=list(contributing_rules or []),
         confidence="possible" if possible else "confirmed",
+        possible_reason=reason if possible else "",
     )
 
 
@@ -3105,9 +3108,9 @@ def _rule_acc001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
 
     for res in access.escalation_results(graph):
         path = [Hop(h.node, h.file, h.line, h.why) for h in res.path]
-        finding = _finding(meta, res.identity.id, path, possible=res.possible)
-        if res.gaps:
-            finding.access = {"gaps": list(res.gaps)}
+        finding = _finding(meta, res.identity.id, path, possible=res.possible, reason=res.reason)
+        if res.gaps or res.workloads:
+            finding.access = {"gaps": list(res.gaps), "workloads": list(res.workloads), "workloads_omitted": res.workloads_omitted}
         out.append(finding)
 
 
@@ -3116,7 +3119,7 @@ def _rule_acc002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
 
     for res in access.acc002_results(graph):
         path = [Hop(h.node, h.file, h.line, h.why) for h in res.path]
-        finding = _finding(meta, res.workload.id, path, possible=res.possible)
+        finding = _finding(meta, res.workload.id, path, possible=res.possible, reason=res.reason)
         finding.access = res.payload
         out.append(finding)
 
@@ -3282,6 +3285,7 @@ def _finding_group_key(finding: Finding) -> tuple[Any, ...]:
         finding.rule_id,
         finding.severity,
         finding.confidence,
+        finding.possible_reason,
         finding.title,
         finding.remediation,
         prefix,
@@ -3354,6 +3358,7 @@ def _merge_groups(
             first.rule_id,
             first.severity,
             first.confidence,
+            first.possible_reason,
             first.title,
             first.remediation,
             shared,
@@ -3371,7 +3376,7 @@ def _render_group(causes: list[Hop], members: list[Finding]) -> list[str]:
     first = members[0]
     merged = len(causes) > 1
     confidence = (
-        " (possible: value unresolved)"
+        f" (possible: {safe_inline(first.possible_reason or 'value unresolved')})"
         if first.confidence == "possible"
         else ""
     )

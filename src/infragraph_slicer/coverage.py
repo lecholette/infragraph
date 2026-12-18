@@ -169,7 +169,7 @@ def classify_gap(rec: "access.GapRecord") -> Cause:
     cause = f"access_{rec.question.value}"
     if rec.settle_cmd is None:
         return Cause(cause, rec.question.value)
-    cmd = shlex.join(rec.settle_cmd)
+    cmd = " then ".join(shlex.join(c) for c in (rec.settle_cmds or (rec.settle_cmd,)))
     return Cause(cause, rec.question.value, f"settle:{cmd}", f"run {cmd} and compare the answer with the code")
 
 
@@ -186,7 +186,7 @@ def _access_gaps(graph: _Graph, stacks: "_Stacks") -> dict[str, Any]:
         entry["gaps"] += 1
         entry["on_path"] += 1 if rec.on_path else 0
         if rec.settle_cmd:
-            entry["commands"].add(shlex.join(rec.settle_cmd))
+            entry["commands"].update(shlex.join(c) for c in (rec.settle_cmds or (rec.settle_cmd,)))
         if len(entry["examples"]) < EXAMPLES:
             entry["examples"].append(rec.to_dict())
         listed.append(rec.to_dict())
