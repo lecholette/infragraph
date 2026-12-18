@@ -483,3 +483,22 @@ def test_irsa_provider_ref_to_a_non_provider_resource_stays_unresolved(tmp_path)
     db = _irsa_via_module(tmp_path, "aws_iam_role.other.arn", other)
     [t] = _trusts(db)
     assert t.sub_state == "unresolved" and t.possible
+
+
+# ---- review: a conditional provider ref is not one certain provider ----
+
+def test_irsa_provider_ternary_with_one_provider_branch_stays_unresolved(tmp_path):
+    db = _irsa_via_module(tmp_path, "var.flag ? aws_iam_openid_connect_provider.a.arn : var.existing_arn", _OIDC_PROV.format(n="a", i="AAA"))
+    [t] = _trusts(db)
+    assert t.sub_state == "unresolved" and t.possible
+    assert "EXP008" in {f.rule_id for f in _findings(db)}
+
+
+def test_irsa_provider_ternary_written_in_the_principal_stays_unresolved(tmp_path):
+    prin = "var.flag ? aws_iam_openid_connect_provider.a.arn : var.existing_arn"
+    tf = 'variable "flag" {}\nvariable "existing_arn" {}\n' + _OIDC_PROV.format(n="a", i="AAA") + _role(
+        "irsa", _fed_trust(op="StringEquals", principal=prin, cond='"oidc.eks.us-east-1.amazonaws.com/id/AAA:sub"="system:serviceaccount:app:app"'), S3_READ)
+    db = _sync(tmp_path, tf)
+    [t] = _trusts(db)
+    assert t.sub_state == "unresolved" and t.possible
+    assert "EXP008" in _rules(db, "aws_iam_role.irsa")
