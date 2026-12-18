@@ -26,7 +26,7 @@ from infragraph_slicer.router import (
     render_route_markdown,
     route,
 )
-from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
+from infragraph_slicer.safe_text import safe_inline, safe_json_dumps, set_pretty
 from infragraph_slicer.slicer import (
     AnchorError,
     BudgetOverflow,
@@ -58,6 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="infragraph-slicer",
         description="Static infrastructure graph for Terraform, AWS and aws CLI scripts",
     )
+    parser.add_argument("--pretty", action="store_true", help="indent JSON output (default: minified)")
     parser.add_argument(
         "--version",
         action="version",
@@ -789,6 +790,7 @@ def _cmd_delta(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    set_pretty(bool(args.pretty))
     try:
         return _dispatch(parser, args)
     except sqlite3.DatabaseError as exc:  # a --db path that exists but is not a readable infragraph database

@@ -91,7 +91,7 @@ def test_json_schema_keys_are_stable(tmp_path, tree, capsys):
     assert p["summary"]["role"]["match"] == 1
     assert all(sorted(i) == ["detail", "facet", "kind", "name", "status"] for i in p["items"])
     assert all(sorted(c) == ["identity", "live", "relation", "rule", "source"] for c in p["controls"])
-    assert out == json.dumps(p, indent=2, sort_keys=True) + "\n"
+    assert out == json.dumps(p, separators=(",", ":"), sort_keys=True) + "\n"
 
 
 def test_database_source_works_like_a_root(tmp_path, tree, capsys):
