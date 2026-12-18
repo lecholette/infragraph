@@ -37,6 +37,11 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
                        help="offline: compare against a saved snapshot, no aws calls")
         p.add_argument("--profile", default=None)
         p.add_argument("--region", default=None)
+        p.add_argument("--emulator", action="store_true",
+                       help="read a local AWS Emulator (account 000000000000) instead of AWS; needs --emulator-endpoint and --emulator-ca")
+        p.add_argument("--emulator-endpoint", default=None, metavar="https://127.0.0.1:PORT",
+                       help="loopback https endpoint of the emulator (only with --emulator)")
+        p.add_argument("--emulator-ca", default=None, metavar="CA.pem", help="the emulator's CA certificate (only with --emulator)")
         p.add_argument("--out", default=".", help="directory for drift-<account>.json (mode 0600)")
         p.add_argument("--json", dest="as_json", action="store_true", help="stable JSON instead of markdown")
         p.set_defaults(command="drift")
@@ -129,14 +134,24 @@ def _open_source(source: str, load_db: LoadDb, tmp: Path) -> sqlite3.Connection 
 def cmd(args: argparse.Namespace, load_db: LoadDb) -> int:
     try:
         if args.from_file:
+            if args.emulator or args.emulator_endpoint or args.emulator_ca:
+                return _fail("--emulator reads a live emulator; it cannot be combined with --from")
             origin = "file"
             raw = _read_snapshot_file(args.from_file)
             snapshot = parse_snapshot(raw, args.account)
         else:
+            emulator = None
+            if args.emulator:
+                emulator = drift_live.emulator_config(args.emulator_endpoint, args.emulator_ca)
+                if args.account not in (None, drift_live.EMULATOR_ACCOUNT):
+                    return _fail(f"--emulator reads only account {drift_live.EMULATOR_ACCOUNT}")
+                args.account = drift_live.EMULATOR_ACCOUNT
+            elif args.emulator_endpoint or args.emulator_ca:
+                return _fail("--emulator-endpoint and --emulator-ca need --emulator")
             if not args.account:
                 return _fail("--account <12-digit id> is required for a live read")
-            origin = "live"
-            raw = drift_live.fetch_snapshot(args.account, args.profile, args.region)
+            origin = "emulator" if emulator else "live"
+            raw = drift_live.fetch_snapshot(args.account, args.profile, args.region, emulator=emulator)
             path = drift_live.write_snapshot(raw, args.out, args.account)
             print(f"snapshot written (mode 0600, contains policy text): {safe_inline(path)}", file=sys.stderr)
             snapshot = parse_snapshot(raw, args.account)

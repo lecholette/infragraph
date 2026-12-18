@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -37,11 +38,32 @@ _AUTH_HINT = re.compile(
 )
 _SSO_HINT = re.compile(r"retrieving token from sso|Token has expired|UnauthorizedSSOTokenError|SSO session", re.IGNORECASE)
 
+EMULATOR_ACCOUNT = "000000000000"
+_EMULATOR_ENDPOINT_RE = re.compile(r"https://(?:127\.0\.0\.1|localhost):([0-9]{1,5})", re.ASCII)
+
 Runner = Callable[[list[str], dict[str, str], float], tuple[int, str, str]]
 
 
 class DriftRunError(Exception):
     """The live check could not run (exit 2)."""
+
+
+@dataclass(frozen=True)
+class Emulator:
+    """An explicitly requested local AWS Emulator: loopback https endpoint plus the CA that signs it."""
+    endpoint: str
+    ca_bundle: str
+
+
+def emulator_config(endpoint: str | None, ca_bundle: str | None) -> Emulator:
+    """The only way to get an endpoint override into the aws calls: https on 127.0.0.1 or localhost with a port,
+    no path, user info or query, and an existing CA file. Anything else is refused before a call is made."""
+    match = _EMULATOR_ENDPOINT_RE.fullmatch(endpoint) if endpoint is not None else None
+    if endpoint is None or match is None or not 1 <= int(match.group(1)) <= 65535:
+        raise DriftRunError("--emulator-endpoint must be https://127.0.0.1:<port> or https://localhost:<port>")
+    if not ca_bundle or not Path(ca_bundle).is_file():
+        raise DriftRunError("--emulator-ca must name the emulator's CA certificate file")
+    return Emulator(endpoint, str(Path(ca_bundle).resolve()))
 
 
 def account_arg(value: str) -> str:
@@ -50,8 +72,21 @@ def account_arg(value: str) -> str:
     return value
 
 
-def scrubbed_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+def _emulator_env(source: Mapping[str, str], emulator: Emulator) -> dict[str, str]:
+    """Nothing of the caller's AWS identity reaches the emulator: fixed dummy keys, the endpoint and CA, PATH/HOME, region."""
+    region = source.get("AWS_REGION") or source.get("AWS_DEFAULT_REGION") or ""
+    return {
+        **{k: source[k] for k in ("PATH", "HOME") if k in source},
+        "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test",
+        "AWS_REGION": region if _REGION_RE.fullmatch(region) else "us-east-1",
+        "AWS_ENDPOINT_URL": emulator.endpoint, "AWS_CA_BUNDLE": emulator.ca_bundle,
+    }
+
+
+def scrubbed_env(environ: Mapping[str, str] | None = None, emulator: Emulator | None = None) -> dict[str, str]:
     source = os.environ if environ is None else environ
+    if emulator is not None:
+        return _emulator_env(source, emulator)
     out: dict[str, str] = {}
     for key, value in source.items():
         if key.startswith("AWS_ENDPOINT_URL"):
@@ -147,11 +182,14 @@ def fetch_snapshot(
     environ: Mapping[str, str] | None = None,
     sts_timeout: float = STS_TIMEOUT,
     iam_timeout: float = IAM_TIMEOUT,
+    emulator: Emulator | None = None,
 ) -> dict[str, Any]:
     """Two read-only calls: who am I, then the account's IAM. The IAM call is never made for another account."""
     sts_argv = _sts_argv(profile, region)
     iam_argv = _iam_argv(profile, region)  # validates profile/region before anything runs
-    env = scrubbed_env(environ)
+    if emulator is not None and (account != EMULATOR_ACCOUNT or profile is not None):
+        raise DriftRunError(f"--emulator reads only account {EMULATOR_ACCOUNT} and takes no --profile")
+    env = scrubbed_env(environ, emulator)
     caller = read_caller_account(_run(runner, sts_argv, env, sts_timeout))
     if caller != account:
         raise DriftRunError(f"caller account {caller} is not --account {account}; no IAM call was made")

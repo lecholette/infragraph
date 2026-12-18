@@ -12,7 +12,8 @@ here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(here, "fakeaws.json")) as handle:
     cfg = json.load(handle)
 with open(cfg["log"], "a") as log:
-    log.write(json.dumps({"argv": sys.argv[1:], "env": sorted(os.environ)}) + "\n")
+    log.write(json.dumps({"argv": sys.argv[1:], "env": sorted(os.environ),
+                      "vals": {k: os.environ[k] for k in ("AWS_ENDPOINT_URL", "AWS_CA_BUNDLE", "AWS_ACCESS_KEY_ID", "AWS_PROFILE") if k in os.environ}}) + "\n")
 args = sys.argv[1:]
 if args[:2] == ["sts", "get-caller-identity"]:
     sys.stderr.write(cfg.get("sts_stderr", ""))

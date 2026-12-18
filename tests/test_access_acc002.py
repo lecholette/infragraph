@@ -309,3 +309,14 @@ resource "aws_s3_bucket_policy" "bp" {
 def test_possible_entry_never_covers():
     cover = [access.Entry("*", "*", True)]
     assert access.entry_status(access.Entry("*", "s3:GetObject", False), cover) == "unknown"
+
+
+def test_acc002_simulate_cmd_names_target_and_valid_actions_only(tmp_path):
+    fs = _acc2(_run(tmp_path, _chain('["s3:GetObject"]', '["iam:PutRolePolicy","s3:*"]')))
+    assert fs
+    for f in fs:
+        cmd = f.to_dict()["access"]["simulate_cmd"]
+        assert "iam:PutRolePolicy" in cmd
+        if cmd:
+            assert cmd[:5] == ["aws", "iam", "simulate-principal-policy", "--policy-source-arn", B_ARN]
+            assert cmd[-2:] == ["--resource-arns", "*"] and "?" not in cmd

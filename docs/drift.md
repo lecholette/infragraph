@@ -57,3 +57,11 @@ unplaced, unattributed, exit.
 - Group membership is compared per user (facet `group:<name>`); a membership the source cannot resolve is `unresolved`.
 - Instance profiles, S3/KMS resource policies, security groups and SCPs are out of scope (v7.1).
 - If any source side is unresolved the item is `unresolved` even when the known part already differs.
+
+## Reading a local AWS Emulator (`--emulator`)
+
+`drift --emulator --emulator-endpoint https://127.0.0.1:<port> --emulator-ca <ca.pem> <source>` reads the emulator's IAM
+instead of AWS. It is an explicit opt-in: the endpoint must be `https://127.0.0.1:<port>` or `https://localhost:<port>`
+(no path, no other host), the emulator's CA file must exist, and the account is always `000000000000`. The aws calls get
+dummy keys, never your own credentials, and `--profile` and `--from` are refused. Without `--emulator`, `AWS_ENDPOINT_URL*`
+is still stripped from the environment.
