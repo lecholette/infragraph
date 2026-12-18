@@ -217,6 +217,8 @@ class ExposureResult:
     unknown_values: list[dict[str, Any]] = field(default_factory=list)
     policy_diagnostics: list[DiagnosticRecord] = field(default_factory=list)
     omitted: dict[str, int] = field(default_factory=dict)  # findings a narrowing option left out, by reason
+    omitted_possible: int = 0  # of those, how many were unresolved (possible): never to be read as safe
+    omitted_cmd: str = ""  # the command that shows everything the filters left out
 
     def active_findings(self) -> list[Finding]:
         return [finding for finding in self.findings if finding.status == "active"]
@@ -236,6 +238,8 @@ class ExposureResult:
             coverage["unknown_values"] = self.unknown_values
         if self.omitted:
             coverage["omitted"] = dict(self.omitted)
+            coverage["omitted_possible"] = self.omitted_possible
+            coverage["omitted_cmd"] = self.omitted_cmd
         if self.policy_diagnostics:
             coverage["policy_unparsed"] = [
                 {
@@ -284,6 +288,50 @@ class ExposureResult:
                 payload["access"] = access
             findings.append(payload)
         return rules, gaps, findings
+
+
+def apply_filters(
+    result: ExposureResult, confidence: str | None = None, rules: list[str] | None = None,
+    anchors: list[str] | None = None, limit: int | None = None, rest_cmd: str = "",
+) -> ExposureResult:
+    """Opt-in narrowing. Every finding left out is counted by rule and reason ("ACC001:limit"); unresolved ones are
+    counted again in omitted_possible; omitted_cmd is the command without the filters. --limit keeps the worst first."""
+    want_rules = {r.upper() for r in rules or ()}
+    want_anchors = set(anchors or ())
+    if confidence is None and not want_rules and not want_anchors and limit is None:
+        return result
+    omitted: dict[str, int] = {}
+    kept: list[Finding] = []
+    possible = 0
+
+    def drop(finding: Finding, reason: str) -> None:
+        nonlocal possible
+        key = f"{finding.rule_id}:{reason}"
+        omitted[key] = omitted.get(key, 0) + 1
+        possible += finding.confidence != "confirmed"
+
+    for finding in result.findings:
+        if confidence is not None and finding.confidence != confidence:
+            drop(finding, "confidence")
+        elif want_rules and finding.rule_id.upper() not in want_rules:
+            drop(finding, "rule")
+        elif want_anchors and finding.anchor not in want_anchors:
+            drop(finding, "anchor")
+        else:
+            kept.append(finding)
+    if limit is not None and len(kept) > limit:
+        rank = {"high": 0, "medium": 1, "low": 2}
+        ordered = sorted(kept, key=lambda f: (rank.get(f.severity, 9), f.confidence != "confirmed", f.status != "active"))
+        keep_ids = {id(f) for f in ordered[:limit]}
+        for finding in ordered[limit:]:
+            drop(finding, "limit")
+        kept = [f for f in kept if id(f) in keep_ids]
+    if not omitted:
+        return result
+    return replace(
+        result, findings=kept, omitted={**result.omitted, **omitted},
+        omitted_possible=result.omitted_possible + possible, omitted_cmd=rest_cmd,
+    )
 
 
 def _merge_entries(rules: dict[str, RuleMeta], data: Any) -> None:
@@ -3774,6 +3822,11 @@ def render_sarif(result: ExposureResult) -> str:
             }
         ],
     }
+    if result.omitted:
+        payload["runs"][0]["properties"] = {
+            "omitted": dict(result.omitted), "omitted_possible": result.omitted_possible,
+            "omitted_cmd": result.omitted_cmd,
+        }
     return safe_json_dumps(payload, indent=2, sort_keys=True) + "\n"
 
 

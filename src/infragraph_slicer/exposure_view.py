@@ -85,6 +85,36 @@ def _rollup(findings: list[Finding], possible: list[Finding]) -> list[str]:
     return lines
 
 
+def _omitted_lines(result: ExposureResult) -> list[str]:
+    if not result.omitted:
+        return []
+    parts = ", ".join(f"{safe_inline(k)} x{n}" for k, n in sorted(result.omitted.items()))
+    note = f" ({result.omitted_possible} of them unresolved, not safe)" if result.omitted_possible else ""
+    return [
+        f"{sum(result.omitted.values())} finding(s) omitted by filters{note}: {parts}. "
+        f"To see the rest: `{safe_inline(result.omitted_cmd, 600)}`",
+        "",
+    ]
+
+
+def _gap_lines(result: ExposureResult) -> list[str]:
+    """Each distinct unresolved question once (same ids as the JSON gaps table) with its read-only settle commands."""
+    _rules, gaps, findings = result.interned()
+    if not gaps:
+        return []
+    uses = collections.Counter(g for f in findings for g in (f.get("access") or {}).get("gaps", ()))
+    lines = ["## Gaps", ""]
+    for gid, gap in gaps.items():
+        line = (f"- {gid}: {safe_inline(gap.get('question', ''))} `{safe_inline(gap.get('resource', ''))}` "
+                f"{safe_inline(gap.get('file', ''))}:{gap.get('line', 0)} — {safe_inline(gap.get('why_unresolved', ''), 240)}"
+                f" (x{uses.get(gid, 0)} finding(s))")
+        for cmd in gap.get("settle_cmds") or ():
+            line += f"\n  - settle: `{safe_inline(' '.join(str(a) for a in cmd), 400)}`"
+        lines.append(line)
+    lines.append("")
+    return lines
+
+
 def _group_lines(findings: list[Finding], expand: bool, mitigated: bool) -> list[str]:
     groups: dict[tuple[str, str, str, str], list[Finding]] = {}
     for finding in findings:
@@ -126,6 +156,7 @@ def render_compact(result: ExposureResult, expand: str | None = None, scope: str
         lines.extend(["No findings.", ""])
     else:
         lines.extend(_counts(result))
+    lines.extend(_omitted_lines(result))
     if hidden:
         what = "tagged nonprod" if scope == "prod" else "not tagged nonprod (prod or unknown)"
         lines.extend([f"{hidden} finding(s) {what} hidden by --{scope}; --format json keeps all", ""])
@@ -159,6 +190,7 @@ def render_compact(result: ExposureResult, expand: str | None = None, scope: str
         lines.extend(["## Mitigated", ""])
         lines.extend(_group_lines(mitigated, show_mitigated, True))
         lines.append("")
+    lines.extend(_gap_lines(result))
     if result.unknown_values:
         lines.extend(["## Coverage", ""])
         for unknown in result.unknown_values:
@@ -189,7 +221,8 @@ def render_jsonl(result: ExposureResult) -> str:
     tally = collections.Counter((f["rule_id"], f["confidence"], f["status"]) for f in findings)
     counts = [{"rule_id": r, "confidence": c, "status": s, "count": n} for (r, c, s), n in sorted(tally.items())]
     out = [dump({"record": "summary", "schema_version": SCHEMA_VERSION, "total": len(findings), "counts": counts,
-                 "omitted": dict(result.omitted)})]
+                 "omitted": dict(result.omitted), "omitted_possible": result.omitted_possible,
+                 "omitted_cmd": result.omitted_cmd})]
     out.extend(dump({"record": "rule", "rule_id": r, **meta}) for r, meta in rules.items())
     out.extend(dump({"record": "gap", "id": gid, **gap}) for gid, gap in gaps.items())
     ordered = sorted(findings, key=lambda f: (_SEV_ORDER.get(f["severity"], 9), _CONF_ORDER.get(f["confidence"], 9)))

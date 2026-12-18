@@ -11,6 +11,7 @@ from infragraph_slicer import __version__
 from infragraph_slicer import drift_cmd, modules_prep, progress, replay, store
 from infragraph_slicer.delta import DeltaIncomplete, DeltaReport, compute_delta, render_delta
 from infragraph_slicer.exposure import (
+    apply_filters,
     SEVERITIES,
     evaluate,
     has_finding_at_or_above,
@@ -307,6 +308,35 @@ def _add_delta_parser(subparsers: argparse._SubParsersAction) -> None:
     )
 
 
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {safe_inline(text)}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _exposure_rest_cmd(args: argparse.Namespace) -> str:
+    """The same exposure command without the narrowing filters (shell-quoted values)."""
+    parts = ["infragraph-slicer", "exposure", "--db", args.db]
+    if args.spec:
+        parts += ["--spec", args.spec]
+    for acct in args.account_id or ():
+        parts += ["--account-id", acct]
+    for acct in args.prod or ():
+        parts += ["--prod", acct] if acct else ["--prod"]
+    if args.nonprod:
+        parts.append("--nonprod")
+    if args.min_severity:
+        parts += ["--min-severity", args.min_severity]
+    if args.expand:
+        parts += ["--expand", args.expand]
+    parts += ["--format", args.format]
+    return " ".join(shlex.quote(str(p)) for p in parts)
+
+
 def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
     exposure_parser = subparsers.add_parser("exposure")
     exposure_parser.add_argument("--db", required=True)
@@ -333,6 +363,20 @@ def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
     exposure_parser.add_argument(
         "--expand", choices=("possible", "mitigated", "all"), default=None,
         help="markdown only: list the members of possible and/or mitigated groups instead of one line per group",
+    )
+    exposure_parser.add_argument(
+        "--confidence", choices=("confirmed", "possible"), default=None,
+        help="show only this confidence; the output states how many were left out (possible ones are unresolved, not safe)",
+    )
+    exposure_parser.add_argument(
+        "--rule", action="append", default=None, metavar="RULE", help="show only this rule id (repeatable)",
+    )
+    exposure_parser.add_argument(
+        "--anchor", action="append", default=None, metavar="ANCHOR", help="show only this anchor (repeatable)",
+    )
+    exposure_parser.add_argument(
+        "--limit", type=_positive_int, default=None, metavar="N",
+        help="show only the N worst findings (severity, then confirmed first); the rest are counted and a command shows them",
     )
     exposure_parser.add_argument(
         "--fail-on",
@@ -623,8 +667,10 @@ def _cmd_exposure(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             print(f"error: {safe_inline(exc)}", file=sys.stderr)
             return 2
+        fail = has_finding_at_or_above(result, args.fail_on)  # decided on every finding, before any filter narrows the view
+        result = apply_filters(result, args.confidence, args.rule, args.anchor, args.limit, _exposure_rest_cmd(args))
         print(render_exposure(result, args.format, args.expand, scope), end="")
-        return 1 if has_finding_at_or_above(result, args.fail_on) else 0
+        return 1 if fail else 0
     finally:
         conn.close()
 
