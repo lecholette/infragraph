@@ -180,3 +180,42 @@ def test_link_at_module_dir_itself_is_diagnosed_and_dropped(tmp_path: Path, meth
     if method == "full":
         notes = {n["link"]: n["code"] for n in report["commits"][0]["symlink_diagnostics"]}
         assert notes.get("modules/a") in (modules_prep.LINK_ESCAPES, modules_prep.LINK_ABSOLUTE)
+
+
+def test_sweep_keeps_links_inside_and_removes_everything_else(tmp_path: Path) -> None:
+    dest = tmp_path / "d"
+    corpus._w(dest / "modules" / "common" / "shared.tf", SHARED)
+    corpus._w(dest / ".git" / "config", "[core]\n")
+    corpus._w(tmp_path / "host" / "secret.tf", SECRET)
+    keep = {"modules/a/shared.tf": "../common/shared.tf", "modules/a/dir": "../common", "modules/a/chain.tf": "shared.tf"}
+    gone = {
+        "modules/a/abs.tf": str(tmp_path / "host" / "secret.tf"),
+        "modules/a/up.tf": "../../../host/secret.tf",
+        "modules/a/updir": "../../../host",
+        "modules/a/dangling.tf": "../common/missing.tf",
+        "modules/a/git": "../../.git/config",
+        "modules/a/loop.tf": "loop.tf",
+    }
+    for rel, target in {**keep, **gone}.items():
+        (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, dest / rel)
+    assert modules_prep.sweep_links(dest) == sorted(gone)
+    assert all((dest / rel).is_symlink() for rel in keep)
+    assert not any(os.path.lexists(dest / rel) for rel in gone)
+
+
+def test_reused_checkout_is_swept_and_pre_sweep_markers_are_rebuilt(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, {"modules/a/shared.tf": "../common/shared.tf"})
+    corpus._w(tmp_path / "host" / "secret.tf", SECRET)
+    _out, report = _prepare(tmp_path, repo)
+    dest = _dest(report)
+    os.symlink(str(tmp_path / "host" / "secret.tf"), dest / "modules" / "a" / "planted.tf")
+    _out2, report2 = _prepare(tmp_path, repo)
+    assert report2["commits"][0]["reused"] is True
+    assert not os.path.lexists(dest / "modules" / "a" / "planted.tf")  # swept on reuse
+    marker = modules_prep._marker(dest)
+    info = json.loads(marker.read_text())
+    info.pop("link_sweep")  # what a v3 run recorded
+    marker.write_text(json.dumps(info))
+    _out3, report3 = _prepare(tmp_path, repo)
+    assert report3["commits"][0]["reused"] is False

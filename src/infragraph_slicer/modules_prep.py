@@ -600,6 +600,28 @@ def _marker(path: Path) -> Path:
     return path.with_name(path.name + ".prep.json")
 
 
+LINK_SWEEP_VERSION = 1  # bump when the sweep changes, so older checkouts are rebuilt, not reused
+
+
+def sweep_links(dest: Path) -> list[str]:
+    """Fail-closed: remove every symlink under `dest` whose real path is not an existing path inside `dest`.
+
+    Runs on the tree as materialized (and on every reuse), so it holds whatever the git-tree check above concluded:
+    links outside the selected dirs, dangling links, over-deep chains and case-folding on the host filesystem."""
+    root = dest.resolve()
+    removed: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(dest):  # os.walk never descends into directory symlinks
+        for name in [*dirnames, *filenames]:
+            p = Path(dirpath) / name
+            if not p.is_symlink():
+                continue
+            real = Path(os.path.realpath(p))
+            if not real.exists() or (real != root and root not in real.parents) or real == root / ".git" or (root / ".git") in real.parents:
+                p.unlink()
+                removed.append(p.relative_to(dest).as_posix())
+    return sorted(removed)
+
+
 def _reusable(dest: Path, commit: str, dirs: list[str], method: str) -> bool:
     marker = _marker(dest)
     if not dest.is_dir() or not marker.is_file():
@@ -608,7 +630,7 @@ def _reusable(dest: Path, commit: str, dirs: list[str], method: str) -> bool:
         info = json.loads(marker.read_text())
     except ValueError:
         return False
-    if info.get("commit") != commit:
+    if info.get("commit") != commit or info.get("link_sweep") != LINK_SWEEP_VERSION:
         return False
     if method == "full" and info.get("method") != "full-worktree":
         return False
@@ -678,7 +700,8 @@ def materialize(
         victim = dest / rel
         if victim.is_symlink():
             victim.unlink()
-    marker.write_text(json.dumps({"commit": commit, "method": used, "dirs": union}) + "\n")
+    sweep_links(dest)
+    marker.write_text(json.dumps({"commit": commit, "method": used, "dirs": union, "link_sweep": LINK_SWEEP_VERSION}) + "\n")
     return used
 
 
@@ -901,6 +924,7 @@ def run(args: argparse.Namespace) -> int:
             dest = Path(row["dest"])
             if row["reused"]:
                 row["method"] = json.loads(_marker(dest).read_text()).get("method", method)
+                sweep_links(dest)  # a reused tree is swept too: nothing escaping survives from any earlier run
                 continue
             clone = clone_objs[plan.identity]
             try:
