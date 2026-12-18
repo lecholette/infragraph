@@ -7,6 +7,9 @@ name = "infragraph-slicer"
 version = "0.1.0"
 description = "Static infrastructure graph for Terraform, AWS and aws CLI scripts"
 requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+readme = "README.md"
 dependencies = [
     "python-hcl2>=8.3",
     "boto3",

@@ -1,0 +1,171 @@
+# infragraph
+
+## Why use infragraph
+
+Big infra repos are too much to read, for you or an LLM agent. infragraph parses Terraform, OpenTofu and Terragrunt into a local SQLite graph, so questions get short answers with file and line.
+
+- **Run on a real repo.** 2,408 Terragrunt stacks (7,375 files, ~142k nodes) synced in full in about 2.5 minutes.
+- **Small answers.** A module-pin question returned 2 lines (359 bytes) instead of 14.7 KB of raw output.
+- **Honest findings.** Confirmed, possible or mitigated, each with a reason. Unresolved never reads as safe.
+- **Local.** Nothing leaves your machine except two optional read-only AWS calls in `drift`. Ships a Claude Code skill.
+
+## What it answers
+
+It answers questions like:
+
+- What does this stack create, and where does this value actually come from? (file and line)
+- What depends on this module or VPC? What breaks if I change it?
+- Which identities can grant themselves more access? Which workloads or CI jobs can reach broader credentials?
+- Did this PR widen access? Does the deployed IAM still match the code?
+
+Everything runs locally against your checkout. Nothing is uploaded, and the only cloud calls are the two read-only ones `drift` makes when you run it.
+
+The CLI is `infragraph-slicer`. It ships with a [Claude Code](https://docs.claude.com/en/docs/claude-code) skill so an agent can drive it.
+
+## Install
+
+Needs Python 3.12+ and [uv](https://docs.astral.sh/uv/) (or pipx).
+
+```sh
+uv tool install git+https://github.com/lecholette/infragraph
+infragraph-slicer --version
+```
+
+If your shell can't find `infragraph-slicer` afterwards, run `uv tool update-shell` and open a new terminal.
+
+With pipx: `pipx install git+https://github.com/lecholette/infragraph`.
+
+From a clone:
+
+```sh
+git clone https://github.com/lecholette/infragraph
+cd infragraph
+uv tool install .
+```
+
+### Claude Code skill (optional)
+
+Copy the skills into your Claude Code skills folder:
+
+```sh
+mkdir -p ~/.claude/skills
+cp -R skill/infragraph-slicer skill/infragraph-wa-audit ~/.claude/skills/
+```
+
+Then ask Claude Code questions about your infra repo, for example "use infragraph-slicer with --db graph.db: which roles can be assumed from outside the account?"
+
+### Update or remove
+
+```sh
+uv tool upgrade infragraph-slicer
+uv tool uninstall infragraph-slicer
+```
+
+## Quick start
+
+Build the graph once, then query it.
+
+```sh
+# Plain Terraform / OpenTofu
+infragraph-slicer sync --db graph.db path/to/terraform
+
+# Ask questions
+infragraph-slicer query --db graph.db --kind resource --type aws_security_group
+infragraph-slicer show  --db graph.db aws_iam_role.app
+infragraph-slicer query --db graph.db --refs-to aws_vpc.main --depth 2
+infragraph-slicer coverage --db graph.db          # what couldn't be resolved, and why
+```
+
+`sync` is incremental, so rerunning it after a change is fast.
+
+### Terragrunt with private module repos
+
+Terragrunt live repos usually pin modules from private git repos. infragraph never fetches over the network on its own. Point it at local clones instead:
+
+```sh
+# 1. See which module repos and refs the live repo pins
+infragraph-slicer prepare-modules --live ~/src/live-repo --dry-run
+
+# 2. Check out the pinned refs from your local clone (once per module repo; nothing is fetched unless you add --fetch)
+infragraph-slicer prepare-modules --live ~/src/live-repo \
+  --repo 'git@github.com:your-org/modules.git=~/src/modules'
+
+# 3. Sync, using the module mappings step 2 wrote
+infragraph-slicer sync --db graph.db ~/src/live-repo $(cat ~/infragraph-work/module_sources.args)
+```
+
+Each pinned commit is checked out once, as a sparse worktree under `~/infragraph-work/modules/`. Refs that can't be used (missing tag, repo not cloned and so on) are reported with the stacks they affect.
+
+`get_env`, `run_cmd`, `sops_decrypt_file` and other helpers are never executed. Values built from them show as UNRESOLVED with the reason. See [docs/terragrunt.md](docs/terragrunt.md).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `sync` | Parse a Terraform/Terragrunt root into the graph (`--plan`/`--state` to add plan or state JSON) |
+| `query` | List nodes by kind, type, module, name, attribute or references |
+| `show` | One node: attributes with source file:line, refs, instances, module chain |
+| `map` | Repo overview: stacks, modules, counts |
+| `slice` | A token-budgeted slice of the graph around targets, for feeding an LLM |
+| `route` | Suggests which command answers a question |
+| `impact` | Blast radius of changing a resource or module |
+| `coverage` | Unresolved values and diagnostics by stack and root cause |
+| `exposure` | Security findings (markdown, JSON or SARIF; `--fail-on` for CI) |
+| `delta` | What a change widens, base vs head (PR gate) |
+| `drift` | Compare live IAM with the code (read-only, see below) |
+| `replay` | Run incident and regression cases ([docs/replay.md](docs/replay.md)) |
+| `wa` | Well-Architected review context and audit |
+| `batch` | Run many read-only commands in one process |
+
+Each command has `--help`.
+
+## Security checks
+
+`exposure` reports findings with a confidence: **confirmed** (proven from the code), **possible** (depends on a value that couldn't be resolved, with the reason) or **mitigated** (a guard was found, such as a condition or a disabled endpoint). Unresolved values never read as safe.
+
+Rules cover public exposure, cross-account trust, wildcard grants, hardening (IMDSv2, encryption, logging) and access paths:
+
+- **ACC001:** an identity can grant itself more access (policy edits, PassRole chains, function code updates and similar).
+- **ACC002:** a workload or CI role (EC2, Lambda, ECS, GitHub Actions OIDC) can reach broader credentials.
+
+See [docs/access.md](docs/access.md).
+
+### PR gate
+
+```sh
+infragraph-slicer delta --root . --git-base origin/main --fail-on widening
+```
+
+Exits 1 when the change widens access or exposure, 2 when something couldn't be parsed (so a broken file never passes as clean).
+
+### Live drift (read-only)
+
+```sh
+infragraph-slicer drift graph.db --account 123456789012 --profile my-readonly-profile --out ./drift
+```
+
+`drift` makes exactly two read-only AWS calls: `sts get-caller-identity` and `iam get-account-authorization-details`. You type the account. If your credentials point at a different one, it stops before reading IAM. It needs `iam:GetAccountAuthorizationDetails`, which is included in the AWS managed `SecurityAudit` and `ReadOnlyAccess` policies. It then compares the IAM it read with the code and reruns ACC001/ACC002 on the live data. The snapshot it saves contains full policy text and is written mode 600. Keep it out of version control. Rerun offline with `--from drift/drift-<account>.json`. Details in [docs/drift.md](docs/drift.md).
+
+If you use AWS SSO and see "Token has expired", run `aws sso login --profile <profile>` first.
+
+## Limits
+
+- Static analysis: values only known after apply, or computed by helpers that aren't executed, show as unresolved.
+- AWS rules only. Other providers (Kubernetes, Vault, Grafana and so on) are parsed into the graph but have no security rules.
+- Permission boundaries, SCPs and session policies aren't subtracted from reach, so access findings can be overstated.
+- `terragrunt.stack.hcl` isn't supported yet.
+
+## Development
+
+```sh
+uv sync
+uv run pytest -q
+uv run pyright
+uv run infragraph-slicer replay tests/incidents
+```
+
+Test fixtures use AWS documentation placeholder account IDs only. Tests never call AWS.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
