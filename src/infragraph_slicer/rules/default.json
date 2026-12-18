@@ -50,6 +50,13 @@
       "enabled": true
     },
     {
+      "id": "EXP008",
+      "severity": "high",
+      "title": "Web-identity (OIDC) role trust has no sub condition or a wildcard one",
+      "remediation": "Add a StringEquals or StringLike condition on the provider's sub claim that names the exact repository and branch or service account (for GitHub Actions repo:org/name:ref:refs/heads/main; for EKS system:serviceaccount:namespace:name), and an aud condition.",
+      "enabled": true
+    },
+    {
       "id": "HRD001",
       "severity": "high",
       "title": "S3 bucket lacks a complete public access block",

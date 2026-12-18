@@ -1,0 +1,279 @@
+"""OIDC and SAML trust (D-3): provider URLs are not secrets, Federated principals are typed sources, a GitHub
+OIDC role is a CI source for ACC002, and a missing or wildcard sub is flagged."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from infragraph_slicer import access, sensitivity, store
+from infragraph_slicer.access import GapQuestion as Q
+from infragraph_slicer.cli import main
+from infragraph_slicer.exposure import _Graph, evaluate  # pyright: ignore[reportPrivateUsage]
+from infragraph_slicer.tf_extractor import sync_root
+
+PROVIDER = 'arn:aws:iam::111111111111:oidc-provider/token.actions.githubusercontent.com'
+EKS = 'oidc.eks.us-east-1.amazonaws.com/id/ABCDEF'
+HEAD = 'provider "aws" {\n  region = "us-east-1"\n  allowed_account_ids = ["111111111111"]\n}\n'
+
+
+def _gh_trust(cond: str = '"token.actions.githubusercontent.com:sub"="repo:acme/app:ref:refs/heads/main"') -> str:
+    c = f", Condition={{StringLike={{{cond}}}}}" if cond else ""
+    return ('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Federated="' + PROVIDER
+            + '"}, Action="sts:AssumeRoleWithWebIdentity"' + c + '}]})')
+
+
+def _role(label: str, trust: str, policy: str = "") -> str:
+    out = f'resource "aws_iam_role" "{label}" {{\n  name = "{label}"\n  assume_role_policy = {trust}\n}}\n'
+    if policy:
+        out += (f'resource "aws_iam_role_policy" "{label}" {{\n  role = aws_iam_role.{label}.id\n'
+                f'  policy = jsonencode({{Version="2012-10-17", Statement=[{{Effect="Allow", {policy}}}]}})\n}}\n')
+    return out
+
+
+S3_READ = 'Action="s3:GetObject", Resource="arn:aws:s3:::x/*"'
+
+
+def _sync(tmp_path: Path, tf: str) -> Path:
+    root = tmp_path / "tf"
+    root.mkdir(exist_ok=True)
+    (root / "main.tf").write_text(HEAD + tf)
+    db = tmp_path / "g.db"
+    sync_root(root, db)
+    return db
+
+
+def _findings(db: Path) -> list[Any]:
+    conn = store.connect(db)
+    try:
+        return evaluate(conn).findings
+    finally:
+        conn.close()
+
+
+def _rules(db: Path, anchor: str) -> set[str]:
+    return {f.rule_id for f in _findings(db) if f.anchor == anchor}
+
+
+def _gaps(db: Path) -> list[Any]:
+    conn = store.connect(db)
+    try:
+        return access.gap_records(_Graph(conn))
+    finally:
+        conn.close()
+
+
+# ---- the sensitivity closure ----
+
+def test_github_oidc_role_with_sub_and_s3_read_has_no_exp004_005_006_and_no_trust_gap(tmp_path):
+    db = _sync(tmp_path, _role("ci", _gh_trust(), S3_READ))
+    assert not _rules(db, "aws_iam_role.ci") & {"EXP004", "EXP005", "EXP006", "EXP008"}
+    assert not [g for g in _gaps(db) if g.question is Q.TRUST_UNRESOLVED]
+
+
+def test_show_prints_the_trust_policy_with_the_sub(tmp_path, capsys):
+    db = _sync(tmp_path, _role("ci", _gh_trust(), S3_READ))
+    assert main(["show", "--db", str(db), "aws_iam_role.ci"]) == 0
+    out = capsys.readouterr().out
+    assert "repo:acme/app:ref:refs/heads/main" in out and "<redacted>" not in out
+
+
+def test_oidc_provider_resource_and_policy_document_form_are_not_redacted(tmp_path):
+    tf = '''
+resource "aws_iam_openid_connect_provider" "gh" {
+  url = "https://token.actions.githubusercontent.com"
+  client_id_list = ["sts.amazonaws.com"]
+}
+data "aws_iam_policy_document" "trust" {
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.gh.arn]
+    }
+    condition {
+      test = "StringLike"
+      variable = "token.actions.githubusercontent.com:sub"
+      values = ["repo:acme/app:*"]
+    }
+  }
+}
+resource "aws_iam_role" "ci" {
+  name = "ci"
+  assume_role_policy = data.aws_iam_policy_document.trust.json
+}
+'''
+    db = _sync(tmp_path, tf)
+    conn = store.connect(db)
+    try:
+        nodes = {n.id: n for n in _Graph(conn).nodes}
+        assert sensitivity.REDACTED not in json.dumps(nodes["aws_iam_openid_connect_provider.gh"].attrs, default=str)
+        trusts = access.federated_trusts(_Graph(conn))
+    finally:
+        conn.close()
+    [t] = trusts
+    assert (t.kind, t.provider, t.sub_state, t.subs) == ("github_oidc", "token.actions.githubusercontent.com", "scoped", ("repo:acme/app:*",))
+    assert not [g for g in _gaps(db) if g.question is Q.TRUST_UNRESOLVED]
+
+
+def test_a_real_token_named_attribute_is_still_redacted(tmp_path):
+    tf = ('variable "github_token" {\n  default = "ghp_abc123"\n}\n'
+          'resource "aws_ssm_parameter" "p" {\n  name = "p"\n  github_token = "ghp_abc123"\n  value = var.github_token\n}\n')
+    db = _sync(tmp_path, tf)
+    conn = store.connect(db)
+    try:
+        node = next(n for n in _Graph(conn).nodes if n.id == "aws_ssm_parameter.p")
+        dumped = json.dumps(node.attrs, default=str)
+    finally:
+        conn.close()
+    assert "ghp_abc123" not in dumped and sensitivity.REDACTED in dumped
+
+
+def test_only_the_oidc_condition_key_is_exempt_not_other_token_keys():
+    assert not sensitivity.key_is_secret("token.actions.githubusercontent.com:sub", "repo:acme/app:*")
+    assert not sensitivity.key_is_secret(f"{EKS}:sub", "system:serviceaccount:default:app")
+    assert sensitivity.key_is_secret("github_token", "ghp_x")
+    assert sensitivity.key_is_secret("token.example.com:sub", "x")
+    assert sensitivity.key_is_secret("token.actions.githubusercontent.com:secret_token", "x")
+    scrubbed = sensitivity.scrub_plain({"token.actions.githubusercontent.com:sub": "repo:acme/app:*", "github_token": "ghp_x"})
+    assert scrubbed == {"token.actions.githubusercontent.com:sub": "repo:acme/app:*", "github_token": sensitivity.REDACTED}
+
+
+# ---- typed trust sources and EXP008 ----
+
+def test_missing_sub_is_flagged_and_names_the_provider(tmp_path):
+    db = _sync(tmp_path, _role("ci", _gh_trust(cond=""), S3_READ))
+    [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
+    assert f.anchor == "aws_iam_role.ci" and f.confidence == "confirmed"
+    assert "token.actions.githubusercontent.com" in json.dumps(f.to_dict())
+
+
+def test_wildcard_sub_is_flagged_for_repo_star_and_bare_star(tmp_path):
+    for sub in ("repo:*", "*", "repo:*:ref:refs/heads/main"):
+        db = _sync(tmp_path, _role("ci", _gh_trust(f'"token.actions.githubusercontent.com:sub"="{sub}"'), "Action=\"iam:*\", Resource=\"*\""))
+        assert "EXP008" in _rules(db, "aws_iam_role.ci"), sub
+
+
+def test_org_scoped_or_exact_sub_is_not_flagged(tmp_path):
+    for sub in ("repo:acme/*", "repo:acme/app:ref:refs/heads/main", "repo:acme/app:*"):
+        db = _sync(tmp_path, _role("ci", _gh_trust(f'"token.actions.githubusercontent.com:sub"="{sub}"')))
+        assert "EXP008" not in _rules(db, "aws_iam_role.ci"), sub
+
+
+def test_aud_only_condition_is_not_a_sub(tmp_path):
+    db = _sync(tmp_path, _role("ci", _gh_trust('"token.actions.githubusercontent.com:aud"="sts.amazonaws.com"')))
+    assert "EXP008" in _rules(db, "aws_iam_role.ci")
+
+
+def test_unresolved_sub_is_not_flagged_and_not_scoped(tmp_path):
+    tf = 'variable "repo" {}\n' + _role("ci", _gh_trust('"token.actions.githubusercontent.com:sub"=var.repo'))
+    db = _sync(tmp_path, tf)
+    conn = store.connect(db)
+    try:
+        [t] = access.federated_trusts(_Graph(conn))
+    finally:
+        conn.close()
+    assert t.sub_state == "unresolved" and "EXP008" not in _rules(db, "aws_iam_role.ci")
+
+
+def test_irsa_without_sub_is_flagged_naming_the_cluster_provider(tmp_path):
+    trust = ('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Federated="arn:aws:iam::111111111111:oidc-provider/'
+             + EKS + '"}, Action="sts:AssumeRoleWithWebIdentity"}]})')
+    db = _sync(tmp_path, _role("irsa", trust))
+    [f] = [f for f in _findings(db) if f.rule_id == "EXP008"]
+    assert EKS in json.dumps(f.to_dict())
+
+
+def _irsa(sub: str = "system:serviceaccount:default:app") -> str:
+    return ('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Federated="arn:aws:iam::111111111111:oidc-provider/'
+            + EKS + '"}, Action="sts:AssumeRoleWithWebIdentity", Condition={StringEquals={"' + EKS + ':sub"="' + sub + '"}}}]})')
+
+
+def test_irsa_role_is_a_typed_source_with_a_service_account_gap_and_no_command(tmp_path):
+    db = _sync(tmp_path, _role("irsa", _irsa()))
+    conn = store.connect(db)
+    try:
+        [t] = access.federated_trusts(_Graph(conn))
+    finally:
+        conn.close()
+    assert (t.kind, t.provider, t.sub_state) == ("eks_irsa", EKS, "scoped")
+    [g] = [g for g in _gaps(db) if g.question is Q.SERVICE_ACCOUNT_UNRESOLVED]
+    assert g.resource == "aws_iam_role.irsa" and g.settle_cmd is None and "service account" in g.evidence_needed
+    assert "EXP008" not in _rules(db, "aws_iam_role.irsa")
+
+
+def test_irsa_gap_shows_in_the_coverage_json(tmp_path, capsys):
+    db = _sync(tmp_path, _role("irsa", _irsa()))
+    assert main(["coverage", "--db", str(db), "--format", "json"]) == 0
+    causes = {c["cause"] for c in json.loads(capsys.readouterr().out)["access_gaps"]["by_cause"]}
+    assert "access_service_account_unresolved" in causes
+
+
+def test_wildcard_irsa_sub_is_flagged(tmp_path):
+    db = _sync(tmp_path, _role("irsa", _irsa("system:serviceaccount:*:*")))
+    assert "EXP008" in _rules(db, "aws_iam_role.irsa")
+
+
+def test_saml_trust_is_a_typed_source_with_no_gap_and_no_finding(tmp_path):
+    trust = ('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Federated="arn:aws:iam::111111111111:saml-provider/okta"},'
+             ' Action="sts:AssumeRoleWithSAML", Condition={StringEquals={"SAML:aud"="https://signin.aws.amazon.com/saml"}}}]})')
+    db = _sync(tmp_path, _role("saml", trust))
+    conn = store.connect(db)
+    try:
+        [t] = access.federated_trusts(_Graph(conn))
+    finally:
+        conn.close()
+    assert (t.kind, t.provider) == ("saml", "okta")
+    assert "EXP008" not in _rules(db, "aws_iam_role.saml")
+    assert not [g for g in _gaps(db) if g.question in (Q.SERVICE_ACCOUNT_UNRESOLVED, Q.TRUST_UNRESOLVED)]
+
+
+# ---- ACC002 from the CI source ----
+
+ADMIN = _role("admin", 'jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={AWS="arn:aws:iam::111111111111:root"}, Action="sts:AssumeRole"}]})',
+              'Action="iam:*", Resource="*"')
+CI_ASSUMES = ('resource "aws_iam_role_policy" "ci_assume" {\n  role = aws_iam_role.ci.id\n'
+              '  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Action="sts:AssumeRole", Resource="arn:aws:iam::111111111111:role/admin"}]})\n}\n')
+
+
+def _acc002(db: Path, anchor: str) -> list[Any]:
+    return [f for f in _findings(db) if f.rule_id == "ACC002" and f.anchor == anchor]
+
+
+def test_github_ci_role_that_can_assume_an_admin_role_is_an_acc002_source_labelled_with_its_sub(tmp_path):
+    db = _sync(tmp_path, _role("ci", _gh_trust(), S3_READ) + CI_ASSUMES + ADMIN)
+    found = _acc002(db, "aws_iam_role.ci")
+    assert found and all(f.access["source"] == "ci" for f in found)
+    admin = [f for f in found if f.access["target"] == "aws_iam_role.admin"]
+    assert admin and "repo:acme/app:ref:refs/heads/main" in json.dumps(admin[0].to_dict())
+    assert admin[0].access["ci"]["sub"] == "repo:acme/app:ref:refs/heads/main"
+
+
+def test_ci_source_with_wildcard_sub_is_still_a_source_and_says_so(tmp_path):
+    db = _sync(tmp_path, _role("ci", _gh_trust('"token.actions.githubusercontent.com:sub"="repo:*"'), S3_READ) + CI_ASSUMES + ADMIN)
+    found = [f for f in _acc002(db, "aws_iam_role.ci") if f.access["target"] == "aws_iam_role.admin"]
+    assert found and found[0].access["ci"]["sub_state"] == "wildcard"
+
+
+def test_eks_and_saml_roles_are_not_ci_sources(tmp_path):
+    saml = ('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Federated="arn:aws:iam::111111111111:saml-provider/okta"},'
+            ' Action="sts:AssumeRoleWithSAML"}]})')
+    for label, trust in (("ci", _irsa()), ("ci", saml)):
+        db = _sync(tmp_path, _role(label, trust, S3_READ) + CI_ASSUMES + ADMIN)
+        assert not _acc002(db, "aws_iam_role.ci")
+
+
+def test_read_only_ci_role_reaches_nothing(tmp_path):
+    db = _sync(tmp_path, _role("ci", _gh_trust(), S3_READ) + ADMIN)
+    assert not _acc002(db, "aws_iam_role.ci")
+
+
+def test_coverage_has_a_meaning_for_every_access_gap_question(tmp_path, capsys):
+    from infragraph_slicer.coverage import CAUSES
+
+    assert {f"access_{q.value}" for q in Q} <= set(CAUSES)
+    tf = 'variable "r" {}\nresource "aws_lambda_function" "f" {\n  function_name = "f"\n  role = var.r\n}\n'
+    db = _sync(tmp_path, tf)
+    assert main(["coverage", "--db", str(db), "--format", "json"]) == 0
+    causes = {c["cause"] for c in json.loads(capsys.readouterr().out)["access_gaps"]["by_cause"]}
+    assert "access_workload_role_unresolved" in causes

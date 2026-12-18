@@ -1,6 +1,24 @@
-{"pending": "oidc",
+{
  "findings": [
-  {"rule": "EXP004", "anchor": "aws_iam_role.ci", "present": false},
-  {"rule": "EXP005", "anchor": "aws_iam_role.ci", "present": false},
-  {"rule": "EXP006", "anchor": "aws_iam_role.ci", "present": false}
-]}
+  {
+   "rule": "EXP004",
+   "anchor": "aws_iam_role.ci",
+   "present": false
+  },
+  {
+   "rule": "EXP005",
+   "anchor": "aws_iam_role.ci",
+   "present": false
+  },
+  {
+   "rule": "EXP006",
+   "anchor": "aws_iam_role.ci",
+   "present": false
+  },
+  {
+   "rule": "EXP008",
+   "anchor": "aws_iam_role.ci",
+   "present": false
+  }
+ ]
+}

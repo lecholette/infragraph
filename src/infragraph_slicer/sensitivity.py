@@ -43,6 +43,14 @@ SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 NON_SECRET_KEYS = frozenset({"http_tokens"})
+# An IAM trust-policy condition key on an OIDC provider (`token.actions.githubusercontent.com:sub`,
+# `oidc.eks.us-east-1.amazonaws.com/id/ABC:aud`) names a provider URL and a claim: it carries no secret even
+# though the GitHub host starts with the word "token". Only that exact host is blanked before the key-name
+# heuristic runs, so a key such as `token.example.com:sub` or `github_token` is still judged on its own.
+_OIDC_CONDITION_KEY_RE = re.compile(
+    r"^(?:\$\{[^}]*\}|[A-Za-z0-9.-]+\.[A-Za-z0-9-]+(?:/[A-Za-z0-9._/-]+)?):(?:sub|aud|amr|iss|azp|oaud)$"
+)
+_GITHUB_OIDC_HOST_RE = re.compile(r"token\.actions\.githubusercontent\.com", re.IGNORECASE)
 # raw expression text only: bare object keys (`pass`, `pwd`, `creds`, `db_pass`) have no anchor inside a larger text
 _RAW_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(?:pass|pwd|creds?)(?![A-Za-z0-9])", re.IGNORECASE)
 # IAM action and ARN literals name a service, not a secret: `secretsmanager:*`, `arn:...:secret:*`, `sts:ExternalId`
@@ -88,12 +96,11 @@ def is_plain_flag(value: Any) -> bool:
 
 def key_is_secret(key: Any, value: Any) -> bool:
     """The key-name heuristic (secondary layer): a secret-looking key whose value is not a switch."""
-    return (
-        isinstance(key, str)
-        and key not in NON_SECRET_KEYS
-        and SENSITIVE_KEY_RE.search(key) is not None
-        and not is_plain_flag(value)
-    )
+    if not isinstance(key, str) or key in NON_SECRET_KEYS or is_plain_flag(value):
+        return False
+    if _OIDC_CONDITION_KEY_RE.match(key):
+        key = _GITHUB_OIDC_HOST_RE.sub("", key)
+    return SENSITIVE_KEY_RE.search(key) is not None
 
 
 def redact_keeping_refs(value: Any) -> str:
@@ -627,6 +634,7 @@ class _Scrubber:
         has no sensitive() call. No parsing: a substring match on the whole text, erring toward redacting."""
         probe = _IAM_ACTION_RE.sub('""', text)
         probe = _ARN_TOKEN_RE.sub(lambda m: _ARN_SEGMENT_RE.sub(":x:", m.group(0)), probe)
+        probe = _GITHUB_OIDC_HOST_RE.sub("", probe)  # an OIDC provider URL (trust principal, condition key, provider url) is a name, not a secret
         # reference names are not values; whether a referenced value is secret is _secret_expr's call.
         # Only text that is an expression has references: plain text is never parsed as one.
         for ref in extract_refs_with_meta(text).refs if "${" in text else ():

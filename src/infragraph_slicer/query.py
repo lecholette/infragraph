@@ -841,6 +841,9 @@ def _stack_inputs(graph: _Graph, e: Entity, raw: Any) -> list[dict[str, Any]]:
 
 
 RAW_LIMIT = 250
+# A trust policy is read for its conditions (the OIDC `sub`); cutting it at 250 characters hides them.
+TRUST_RAW_LIMIT = 4000
+TRUST_ATTRS = frozenset({"assume_role_policy"})
 
 
 def _strip_expr(raw: Any) -> str:
@@ -850,14 +853,14 @@ def _strip_expr(raw: Any) -> str:
     return json.dumps(raw, default=str, separators=(",", ":"))
 
 
-def _raw_text(raw: Any, full: bool) -> tuple[str, bool]:
+def _raw_text(raw: Any, full: bool, limit: int = RAW_LIMIT) -> tuple[str, bool]:
     """The stored expression of an attribute and whether it was cut. What is stored was already run through
     the sensitivity closure at sync (a secret is a marker, a reference to one keeps the reference only), so
     this only shortens it."""
     text = _strip_expr(raw)
-    if full or len(text) <= RAW_LIMIT:
+    if full or len(text) <= limit:
         return text, False
-    return text[:RAW_LIMIT] + f"... [truncated, {len(text) - RAW_LIMIT} more chars; use --full-raw]", True
+    return text[:limit] + f"... [truncated, {len(text) - limit} more chars; use --full-raw]", True
 
 
 def _attr_line(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolution, full_raw: bool = False) -> dict[str, Any]:
@@ -872,7 +875,7 @@ def _attr_base(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolu
     if res.unresolved:
         by = _computed_by(graph, e, raw) if res.reason == "unknown value" else ""
         reason = f"known after apply, from {by}" if by else res.reason
-        text, cut = _raw_text(raw, full_raw)
+        text, cut = _raw_text(raw, full_raw, TRUST_RAW_LIMIT if path in TRUST_ATTRS else RAW_LIMIT)
         return {"path": path, "unresolved": reason, "refs": extract_refs(raw), "raw": text, **({"raw_truncated": True} if cut else {})}
     if len(res.values) == 1:
         return {"path": path, "value": res.values[0]}

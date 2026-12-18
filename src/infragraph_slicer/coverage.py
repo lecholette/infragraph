@@ -42,6 +42,9 @@ CAUSES: dict[str, str] = {
     "access_managed_policy_unknown": "an attached managed or customer policy whose document is unknown",
     "access_arn_unresolved": "an ARN or reference that does not name one identity",
     "access_resource_policy_unresolved": "a bucket or key policy that is not resolved",
+    "access_account_unresolved": "which account an identity's stack deploys to is not established",
+    "access_workload_role_unresolved": "which role a workload runs as is not resolved",
+    "access_service_account_unresolved": "which Kubernetes service account assumes an IRSA role (not in the Terraform)",
 }
 
 _HELPERS = frozenset({

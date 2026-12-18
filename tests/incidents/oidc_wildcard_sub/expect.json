@@ -1,0 +1,10 @@
+{
+ "findings": [
+  {
+   "rule": "EXP008",
+   "anchor": "aws_iam_role.ci",
+   "confidence": "confirmed",
+   "present": true
+  }
+ ]
+}

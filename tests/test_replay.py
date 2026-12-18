@@ -35,7 +35,7 @@ def _copy(tmp_path: Path, name: str) -> Path:
 def test_seed_cases_exist():
     names = {c.name for c in CASES}
     assert {"tg_dependency_link", "passrole_lambda", "secret_hop", "tg_literal_link", "tg_account",
-            "oidc_scoped_ci_role", "delta_unparseable_head"} <= names
+            "oidc_scoped_ci_role", "oidc_wildcard_sub", "oidc_ci_reaches_admin", "delta_unparseable_head"} <= names
 
 
 def test_replay_passes_on_passing_cases(tmp_path, capsys):

@@ -3083,6 +3083,23 @@ def _rule_cli006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         out.append(_finding(meta, node.id, path))
 
 
+def _rule_exp008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    from infragraph_slicer import access
+
+    for t in access.federated_trusts(graph):
+        if t.kind == "saml" or t.sub_state not in (access.SUB_MISSING, access.SUB_WILDCARD):
+            continue
+        what = ("has no sub condition, so any identity the provider issues a token for can assume the role"
+                if t.sub_state == access.SUB_MISSING else
+                f"has a wildcard sub condition ({safe_inline(', '.join(t.subs[:3]), 120)}), so any subject it matches can assume the role")
+        role = graph.by_id[t.role]
+        path = [
+            Hop(role.id, t.file, t.line, f"trust policy of {safe_inline(role.id, 120)} for OIDC provider {safe_inline(t.provider, 120)} {what}"),
+            _hop(role, f"role {safe_inline(role.name or role.id, 120)} is assumable through {safe_inline(t.provider, 120)} without a pinned subject"),
+        ]
+        out.append(_finding(meta, role.id, path, possible=t.possible))
+
+
 def _rule_acc001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     from infragraph_slicer import access
 
@@ -3112,6 +3129,7 @@ _RULES = {
     "EXP005": _rule_exp005,
     "EXP006": _rule_exp006,
     "EXP007": _rule_exp007,
+    "EXP008": _rule_exp008,
     "HRD001": _rule_hrd001,
     "HRD002": _rule_hrd002,
     "HRD003": _rule_hrd003,

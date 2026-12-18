@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
 from importlib import resources
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from . import arnmatch, iam, reachindex
 from .arnmatch import Level
@@ -312,6 +312,7 @@ class GapQuestion(enum.Enum):
     RESOURCE_POLICY_UNRESOLVED = "resource_policy_unresolved"  # bucket / key policy not readable
     WORKLOAD_ROLE_UNRESOLVED = "workload_role_unresolved"  # which role does this workload run as
     ACCOUNT_UNRESOLVED = "account_unresolved"  # which account does this identity's stack deploy to
+    SERVICE_ACCOUNT_UNRESOLVED = "service_account_unresolved"  # which Kubernetes service account assumes this IRSA role
 
 
 @dataclass(frozen=True)
@@ -358,6 +359,7 @@ class AccessGraph:
     attached: dict[str, list[str]] = field(default_factory=dict)  # identity -> customer-managed policies it carries
     policy_targets: dict[str, arnmatch.Target] = field(default_factory=dict)  # those policies as ARN targets
     workloads: dict[str, list[tuple["NodeRecord", bool]]] = field(default_factory=dict)  # role id -> (workload, link possible)
+    federated: dict[str, list["FederatedTrust"]] = field(default_factory=dict)  # role id -> its OIDC / SAML trust sources
 
     _edge_at: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
     _reach: dict[str, "Reach"] = field(default_factory=dict, repr=False)
@@ -826,6 +828,136 @@ def _classify_principal(graph: "_Graph", ag: AccessGraph, role: "NodeRecord", pi
     return out
 
 
+# ---- federated (OIDC / SAML) trust: a typed source, not a named identity ----
+
+SUB_SCOPED, SUB_MISSING, SUB_WILDCARD, SUB_UNRESOLVED = "scoped", "missing", "wildcard", "unresolved"
+_WEB_IDENTITY_ACTIONS = ("sts:assumerolewithwebidentity", "sts:assumerolewithsaml", "sts:*", "*")
+_GITHUB_OIDC_HOST = "token.actions.githubusercontent.com"
+_CONDITION_OPERATOR_RE = re.compile(
+    r"^(?:for(?:any|all)value:)?(?:string|arn|numeric|date|bool|binary|ipaddress|notipaddress|null)[a-z]*$", re.I)
+_OIDC_PROVIDER_ARN_RE = re.compile(r"oidc-provider/(.+)$")
+
+
+@dataclass(frozen=True)
+class FederatedTrust:
+    """One Federated principal of a role's trust policy. `kind`: github_oidc | eks_irsa | oidc | saml. `provider` is
+    the OIDC host (or SAML provider name) the trust names. `sub_state` says what the `sub` condition pins:
+    scoped, missing, wildcard (`*`, `repo:*`) or unresolved. A source of the role, never a named identity."""
+    role: str
+    kind: str
+    provider: str
+    subs: tuple[str, ...]
+    sub_state: str
+    auds: tuple[str, ...]
+    file: str
+    line: int
+    possible: bool = False  # the principal itself could not be resolved
+
+
+def _condition_entries(conditions: Any) -> list[tuple[str, str, list[str]]]:
+    """(operator, condition key, values) from either nesting of a trust-policy Condition block."""
+    out: list[tuple[str, str, list[str]]] = []
+    if not isinstance(conditions, dict):
+        return out
+
+    def values_of(v: Any) -> list[str]:
+        return [str(x) for x in (v if isinstance(v, list) else [v])]
+
+    for a, b in cast("dict[Any, Any]", conditions).items():
+        if not isinstance(b, dict):
+            continue
+        for c, d in cast("dict[Any, Any]", b).items():
+            if _CONDITION_OPERATOR_RE.match(str(a)):
+                out.append((str(a), str(c), values_of(d)))
+            else:
+                out.append((str(c), str(a), values_of(d)))
+    return out
+
+
+def _sub_is_wildcard(value: str) -> bool:
+    v = value.strip()
+    return v.startswith("*") or v.startswith("repo:*") or v.startswith("system:serviceaccount:*")
+
+
+def _federated_provider(graph: "_Graph", role: "NodeRecord", principal: str) -> str | None:
+    """The OIDC host / SAML provider a Federated principal names, or None when it cannot be read."""
+    ref = _PURE_REF_RE.match(principal.strip())
+    if ref:
+        for t in graph.resolved_refs(role, principal.strip()):
+            if t.type == "aws_iam_openid_connect_provider":
+                url = _literal(graph, t, "url")
+                return re.sub(r"^https?://", "", url).rstrip("/") if url else None
+            if t.type == "aws_iam_saml_provider":
+                return f"saml-provider/{_literal(graph, t, 'name') or t.name}"
+        return None
+    text = principal.strip()
+    if "${" in text:
+        return None
+    m = _OIDC_PROVIDER_ARN_RE.search(text)
+    if m:
+        return m.group(1)
+    if "saml-provider/" in text:
+        return text.split("saml-provider/", 1)[1]
+    return re.sub(r"^https?://", "", text).rstrip("/") or None
+
+
+def _federated_trusts(graph: "_Graph", role: "NodeRecord", raw: iam.Statement, res: iam.Statement) -> list[FederatedTrust]:
+    if res.effect_unknown or res.effect.strip().lower() != "allow":
+        return []
+    if not any(a.strip().lower() in _WEB_IDENTITY_ACTIONS for a in res.actions):
+        return []
+    principals = [pid if isinstance(pid, str) else "" for t, pid in raw.principals if str(t) == "Federated"]
+    if not principals:
+        return []
+    entries = _condition_entries(res.conditions)
+    subs = [(op, key, vals) for op, key, vals in entries if key.lower().endswith(":sub")]
+    positive = [(op, key, vals) for op, key, vals in subs if "not" not in op.lower()]
+    sub_values = tuple(v for _o, _k, vals in positive for v in vals)
+    auds = tuple(v for _o, k, vals in entries if k.lower().endswith(":aud") for v in vals)
+    if res.conditions_unknown or any("${" in v for v in sub_values):
+        state = SUB_UNRESOLVED
+    elif not positive:
+        state = SUB_MISSING
+    elif any(_sub_is_wildcard(v) for v in sub_values):
+        state = SUB_WILDCARD
+    else:
+        state = SUB_SCOPED
+    key_hosts = [k.rsplit(":", 1)[0] for _o, k, _v in subs]
+    out: list[FederatedTrust] = []
+    for pid in principals:
+        provider = _federated_provider(graph, role, pid)
+        known = provider is not None
+        provider = provider or (key_hosts[0] if key_hosts else "unresolved provider")
+        lower = provider.lower()
+        if "saml-provider/" in pid or lower.startswith("saml-provider/"):
+            kind = "saml"
+            provider = provider.split("saml-provider/", 1)[-1] if "saml-provider/" in provider else provider
+        elif lower == _GITHUB_OIDC_HOST:
+            kind = "github_oidc"
+        elif lower.startswith("oidc.eks.") and "amazonaws.com" in lower:
+            kind = "eks_irsa"
+        else:
+            kind = "oidc"
+        out.append(FederatedTrust(role.id, kind, provider, sub_values, state if kind != "saml" else SUB_SCOPED,
+                                  auds, res.file, res.line, possible=not known))
+    return out
+
+
+def federated_trusts(graph: "_Graph") -> list[FederatedTrust]:
+    """Every federated trust source of every role, in role order."""
+    ag = cached_access_graph(graph)
+    return [t for ts in ag.federated.values() for t in ts]
+
+
+def ci_subject(t: FederatedTrust) -> str:
+    """The workflow identity a GitHub OIDC trust admits, for display (`repo:org/name:ref:...`)."""
+    if t.sub_state == SUB_MISSING:
+        return "any repository (no sub condition)"
+    if t.sub_state == SUB_UNRESOLVED and not t.subs:
+        return "sub condition not resolved"
+    return ", ".join(safe_inline(v, 120) for v in t.subs[:3]) + (f" (+{len(t.subs) - 3} more)" if len(t.subs) > 3 else "")
+
+
 def _trust_level_possible(raw: iam.Statement, res: iam.Statement) -> bool:
     from .exposure import _trust_allows_assume
 
@@ -888,6 +1020,13 @@ def _build_edges(graph: "_Graph", ag: AccessGraph) -> None:
                               source_node=role.id, principals_unknown=True, possible=True),
             ) * 2]
         for raw, res in pairs:
+            fed = _federated_trusts(graph, role, raw, res)
+            if fed:
+                ag.federated.setdefault(role.id, []).extend(fed)
+                for t in fed:
+                    if t.kind == "eks_irsa":
+                        ag.gaps.append(Gap(B.id, f"which Kubernetes service account assumes {safe_inline(B.id, 120)} through {safe_inline(t.provider, 120)} is not known from this code",
+                                           res.file, res.line, GapQuestion.SERVICE_ACCOUNT_UNRESOLVED, B.name or "", B.kind))
             if not _trust_allows(res):
                 continue
             tpos = _trust_level_possible(raw, res)
@@ -1931,7 +2070,8 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
         if A.kind != "role":
             continue
         workloads = workload_links(graph, A.node)
-        if not workloads:
+        ci_sources = [t for t in ag.federated.get(aid, ()) if t.kind == "github_oidc"]
+        if not workloads and not ci_sources:
             continue
         rA = identity_reach(graph, ag, aid)
         a_resolved = not rA.has_possible
@@ -1948,9 +2088,16 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
             tier = min([TIERS[c.tier] for c in base] + ([TIERS["account"]] if cross or _account_unknown(A, B) else []))
             cands.append(((tier, any(e.possible for e in edges), len(edges), bid), bid, B, cross))
         cands.sort(key=lambda c: c[0])
-        for W, link_possible in workloads:
-            w_hop = HopSpec(W.id, W.file, W.start_line, f"{safe_inline(W.type, 60)} {safe_inline(W.id, 120)} runs as {safe_inline(aid, 120)}"
-                            + (" (possible: the role is named by a literal that may match several identities or an unknown account)" if link_possible else ""))
+        sources: list[tuple["NodeRecord", bool, FederatedTrust | None]] = [(W, p, None) for W, p in workloads]
+        sources += [(A.node, t.possible or t.sub_state == SUB_UNRESOLVED, t) for t in ci_sources]
+        for W, link_possible, ci in sources:
+            first = len(out)
+            if ci is None:
+                w_hop = HopSpec(W.id, W.file, W.start_line, f"{safe_inline(W.type, 60)} {safe_inline(W.id, 120)} runs as {safe_inline(aid, 120)}"
+                                + (" (possible: the role is named by a literal that may match several identities or an unknown account)" if link_possible else ""))
+            else:
+                w_hop = HopSpec(W.id, ci.file, ci.line, f"CI job of GitHub Actions ({ci_subject(ci)}) assumes {safe_inline(aid, 120)} through OIDC provider {safe_inline(ci.provider, 120)}"
+                                + (" (possible: the sub condition or provider is not resolved)" if link_possible else ""))
             if rA.credential_hops:
                 hops = sorted(rA.credential_hops.values(), key=lambda h: h.node.id)
                 path = [w_hop] + [HopSpec(h.node.id, h.node.file, h.node.start_line,
@@ -1973,6 +2120,9 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
                     "rank_key": f"9|{W.id}|~omitted", "target": aid, "target_account": A.account, "label": LABEL_REACHABLE,
                     "omitted": len(rest), "capabilities": [], "credential_hops": [],
                     "gaps": list(gaps_touching(graph, {aid, W.id}))}))
+            if ci is not None:  # the source is a CI workflow, not a resource that runs as the role
+                tag = {"source": "ci", "ci": {"provider": safe_inline(ci.provider, 160), "sub": safe_inline(ci_subject(ci), 240), "sub_state": ci.sub_state}}
+                out[first:] = [replace(r, payload={**r.payload, **tag}) for r in out[first:]]
     return out
 
 
@@ -2044,6 +2194,7 @@ _TEMPLATES: dict[GapQuestion, dict[str, tuple[tuple[str, ...], re.Pattern[str], 
 
 _NO_COMMAND = {
     GapQuestion.ARN_UNRESOLVED: "which identity an ARN names cannot be asked of AWS; pin the ARN or the reference in the code",
+    GapQuestion.SERVICE_ACCOUNT_UNRESOLVED: "no AWS call names the service account; read the cluster's annotated service accounts (eks.amazonaws.com/role-arn) or the Kubernetes manifests",
     GapQuestion.ACCOUNT_UNRESOLVED: "set allowed_account_ids (or assume_role.role_arn) on the stack's generated aws provider to one literal account",
 }
 
@@ -2086,6 +2237,7 @@ _NEEDED = {
     GapQuestion.RESOURCE_POLICY_UNRESOLVED: "the resource policy of the bucket or key",
     GapQuestion.WORKLOAD_ROLE_UNRESOLVED: "which role this workload runs as",
     GapQuestion.ACCOUNT_UNRESOLVED: "the account the identity's stack deploys to",
+    GapQuestion.SERVICE_ACCOUNT_UNRESOLVED: "which Kubernetes service account runs as this role",
 }
 QUESTION_ORDER = {q: i for i, q in enumerate(GapQuestion)}
 
@@ -2203,7 +2355,7 @@ def gap_records(graph: "_Graph") -> list[GapRecord]:
     sensitive = _sensitive_ids(graph)
     records: dict[tuple[str, GapQuestion, str], GapRecord] = {}
     for gap in gaps:
-        rec = _record(graph, gap, gap.question is GapQuestion.WORKLOAD_ROLE_UNRESOLVED or gap.identity in on_path or gap.identity in sensitive)
+        rec = _record(graph, gap, gap.question in (GapQuestion.WORKLOAD_ROLE_UNRESOLVED, GapQuestion.SERVICE_ACCOUNT_UNRESOLVED) or gap.identity in on_path or gap.identity in sensitive)
         records.setdefault((rec.resource, rec.question, gap.value), rec)  # one question per resource and value
     out = sorted(records.values(), key=lambda r: (r.rank_key, r.file, r.why_unresolved))
     setattr(graph, "_gap_records", out)

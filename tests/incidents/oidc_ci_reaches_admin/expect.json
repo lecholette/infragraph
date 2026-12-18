@@ -1,0 +1,15 @@
+{
+ "findings": [
+  {
+   "rule": "ACC002",
+   "anchor": "aws_iam_role.ci",
+   "target_account": "111111111111",
+   "present": true
+  },
+  {
+   "rule": "EXP008",
+   "anchor": "aws_iam_role.ci",
+   "present": false
+  }
+ ]
+}
