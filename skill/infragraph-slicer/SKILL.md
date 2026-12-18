@@ -95,6 +95,11 @@ connects to what. Each usually answers in one call.
   (`repo:org/name:ref:...`); EXP008 flags OIDC trust with no `sub` or a wildcard one. A workload
   whose role can't be placed is a gap, not a clean result. `replay DIR` runs incident cases
   (`expect.json` per case, format in docs/replay.md); exit 1 means a rule didn't fire as expected.
+- **Exposure output (v8):** read the compact markdown first; groups show the top reason, one mitigation and
+  one settle command, and `--expand possible` or `--format json`/`jsonl` gives every member. A possible
+  finding has a `possible_reason`: settle that item, not the whole group. Scope (`prod|nonprod|unknown`) is
+  a tag, not a filter on JSON; `--prod`/`--nonprod` filter markdown only. Unknown is never nonprod. Never
+  ask the user what production is: use their notes, else infer from account/stack names and paths.
 - **Live drift (v7):** `infragraph-slicer drift <db> --account <12-digit> [--profile P]` makes two read-only
   calls (sts get-caller-identity, iam get-account-authorization-details) and compares live IAM to code as
   match/drift/live-only/code-only/unresolved, then reruns ACC001/ACC002 on live IAM. `--from <snapshot>` reruns

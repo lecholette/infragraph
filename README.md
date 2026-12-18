@@ -106,11 +106,11 @@ Each pinned commit is checked out once, as a sparse worktree under `~/infragraph
 | `query` | List nodes by kind, type, module, name, attribute or references |
 | `show` | One node: attributes with source file:line, refs, instances, module chain |
 | `map` | Repo overview: stacks, modules, counts |
-| `slice` | A token-budgeted slice of the graph around targets, for feeding an LLM |
+| `slice` | A token-budgeted slice of the graph around targets, for feeding an LLM (falls back to stubs when the budget is too small) |
 | `route` | Suggests which command answers a question |
 | `impact` | Blast radius of changing a resource or module |
 | `coverage` | Unresolved values and diagnostics by stack and root cause |
-| `exposure` | Security findings (markdown, JSON or SARIF; `--fail-on` for CI) |
+| `exposure` | Security findings (compact markdown, JSON, JSONL or SARIF; `--fail-on` for CI) |
 | `delta` | What a change widens, base vs head (PR gate) |
 | `drift` | Compare live IAM with the code (read-only, see below) |
 | `replay` | Run incident and regression cases ([docs/replay.md](docs/replay.md)) |
@@ -123,7 +123,13 @@ Each command has `--help`.
 
 `exposure` reports findings with a confidence: **confirmed** (proven from the code), **possible** (depends on a value that couldn't be resolved, with the reason) or **mitigated** (a guard was found, such as a condition or a disabled endpoint). Unresolved values never read as safe.
 
-Rules cover public exposure, cross-account trust, wildcard grants, hardening (IMDSv2, encryption, logging) and access paths:
+Every possible finding carries a `possible_reason` and every finding a stable `id`, so you can settle one item at a time.
+
+The default markdown is compact: confirmed findings first with full evidence, then possible and mitigated findings collapsed by identity and granting statement, each group with its top reason and the read-only command that settles it. `--expand possible|mitigated|all` shows every member, and `--format jsonl` gives one finding per line for `grep` or `jq`. JSON always keeps every finding.
+
+Each finding is tagged `prod`, `nonprod` or `unknown`, inferred from paths like `aws/prod/<account>/` and from the stack that instantiates a shared module. `--prod` and `--nonprod` filter the markdown only and say how many findings they hid; `unknown` never counts as nonprod.
+
+Rules cover public exposure, cross-account trust, wildcard grants, hardening (IMDSv2, encryption, logging, WAF log redaction of Authorization and Cookie headers) and access paths:
 
 - **ACC001:** an identity can grant itself more access (policy edits, PassRole chains, function code updates and similar).
 - **ACC002:** a workload or CI role (EC2, Lambda, ECS, GitHub Actions OIDC) can reach broader credentials.
@@ -146,7 +152,7 @@ infragraph-slicer drift graph.db --account 123456789012 --profile my-readonly-pr
 
 `drift` makes exactly two read-only AWS calls: `sts get-caller-identity` and `iam get-account-authorization-details`. You type the account. If your credentials point at a different one, it stops before reading IAM. It needs `iam:GetAccountAuthorizationDetails`, which is included in the AWS managed `SecurityAudit` and `ReadOnlyAccess` policies. It then compares the IAM it read with the code and reruns ACC001/ACC002 on the live data. The snapshot it saves contains full policy text and is written mode 600. Keep it out of version control. Rerun offline with `--from drift/drift-<account>.json`. Details in [docs/drift.md](docs/drift.md).
 
-If you use AWS SSO and see "Token has expired", run `aws sso login --profile <profile>` first.
+If your AWS SSO session has expired, `drift` stops before reading IAM and tells you to run `aws sso login --profile <profile>`.
 
 ## Code plus real state
 
