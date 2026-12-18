@@ -310,6 +310,7 @@ class GapQuestion(enum.Enum):
     MANAGED_POLICY_UNKNOWN = "managed_policy_unknown"  # contents of an attached managed/customer policy
     ARN_UNRESOLVED = "arn_unresolved"  # which identity is this
     RESOURCE_POLICY_UNRESOLVED = "resource_policy_unresolved"  # bucket / key policy not readable
+    WORKLOAD_ROLE_UNRESOLVED = "workload_role_unresolved"  # which role does this workload run as
 
 
 @dataclass(frozen=True)
@@ -355,6 +356,7 @@ class AccessGraph:
     hubs: dict[str, Hub] = field(default_factory=dict)
     attached: dict[str, list[str]] = field(default_factory=dict)  # identity -> customer-managed policies it carries
     policy_targets: dict[str, arnmatch.Target] = field(default_factory=dict)  # those policies as ARN targets
+    workloads: dict[str, list[tuple["NodeRecord", bool]]] = field(default_factory=dict)  # role id -> (workload, link possible)
 
     _edge_at: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
     _reach: dict[str, "Reach"] = field(default_factory=dict, repr=False)
@@ -1003,6 +1005,7 @@ def build_access_graph(graph: "_Graph") -> AccessGraph:
     _index_attached_policies(graph, ag)
     _build_edges(graph, ag)
     _permission_gaps(graph, ag)
+    _link_workloads(graph, ag)
     return ag
 
 
@@ -1657,31 +1660,156 @@ def identity_reach(graph: "_Graph", ag: AccessGraph, ident_id: str) -> IdentityR
     return hit
 
 
-def _workload_map(graph: "_Graph") -> dict[str, list["NodeRecord"]]:
-    """role id -> workloads that run as it (directly or through an instance profile), built in one pass."""
-    cached = getattr(graph, "_workload_map", None)
-    if cached is not None:
-        return cached
-    profile_roles: dict[str, set[str]] = {}
-    for profile in graph.resources("aws_iam_instance_profile"):
-        profile_roles[profile.id] = {t.id for t in graph.resolved_targets(profile, ("role",))}
-    out: dict[str, list["NodeRecord"]] = {}
+@dataclass
+class _Linked:
+    """What one link attribute of a workload (or of an instance profile) names."""
+    roles: dict[str, bool] = field(default_factory=dict)  # role id -> link possible
+    profiles: dict[str, bool] = field(default_factory=dict)  # instance profile id -> link possible
+    unresolved: str = ""  # why some part of the value names nothing the graph can place
+    literal: str = ""  # a literal that matched nothing (for the settle command)
+
+
+def _literal_values(graph: "_Graph", node: "NodeRecord", attr: str) -> tuple[list[str], str]:
+    """Every string the attribute can be, looking inside blocks (a launch template's iam_instance_profile {name/arn});
+    the second item is why a part of it could not be read."""
+    raw = node.attrs[attr]
+    parts = [v for d in raw if isinstance(d, dict) for k, v in d.items() if k in ("name", "arn")] if isinstance(raw, list) else [raw]
+    out: list[str] = []
+    for part in parts:
+        res = graph.resolve_value(node, part)
+        if res.unresolved or not res.values:
+            return out, res.reason or "value not resolved"
+        for v in res.values:
+            if not isinstance(v, str):
+                return out, "value is not text"
+            if v:
+                out.append(v)
+    return out, ""
+
+
+def _name_tail(literal: str) -> str:
+    return literal.rsplit("/", 1)[-1]
+
+
+def _match_named(graph: "_Graph", W: "NodeRecord", literal: str, kind: str,
+                 pool: list[tuple[str, str | None, arnmatch.Target]]) -> list[tuple[str, bool]]:
+    """Identities / profiles (id, literal name, ARN target) a literal ARN or bare name may name, decided by the one
+    matcher. A bare name is read in the workload's account and any path; with no known account it is only POSSIBLE."""
+    facts = _provider_facts(graph, W)
+    if literal.startswith("arn:"):
+        sels, pinned = [arnmatch.selector(literal)], True
+    else:
+        part = facts.partition[0] or "aws"
+        acct = facts.account or "*"
+        sels = [arnmatch.selector(f"arn:{part}:iam::{acct}:{kind}/{literal}"),
+                arnmatch.selector(f"arn:{part}:iam::{acct}:{kind}/*/{literal}")]
+        pinned = facts.account is not None
+    tail = _name_tail(literal)
+    found: list[tuple[str, bool]] = []
+    for rid, name, target in pool:
+        if name is not None and name != tail:
+            continue  # proven a different name; the matcher still decides everything else
+        lvl = max((arnmatch.match(sel, target).level for sel in sels), default=Level.NONE)
+        if lvl is not Level.NONE:
+            found.append((rid, lvl is not Level.CERTAIN or not pinned))
+    return [(rid, True) for rid, _p in found] if len(found) > 1 else found
+
+
+def _link_workloads(graph: "_Graph", ag: AccessGraph) -> None:
+    """role id -> workloads that run as it, through a reference, a literal ARN or a literal name, across all stacks.
+    An unplaceable role (a variable, a literal that matches no identity) is a typed gap on the workload, never silence."""
+    roles_pool = [(i.id, i.name, i.target) for i in ag.identities.values() if i.kind == "role"]
+    profiles = graph.resources("aws_iam_instance_profile")
+    profile_pool: list[tuple[str, str | None, arnmatch.Target]] = []
+    for p in profiles:
+        facts = _provider_facts(graph, p)
+        part, assumed = facts.partition
+        path = _literal(graph, p, "path") if "path" in p.attrs else "/"
+        profile_pool.append((p.id, _literal(graph, p, "name"), arnmatch.identity_target(
+            "instance-profile", facts.account, None if path is None else ("" if path == "/" else path.strip("/") + "/"),
+            _literal(graph, p, "name"), p.id, part, assumed)))
+
+    def link(node: "NodeRecord", attr: str, kind: str) -> _Linked:
+        out = _Linked()
+        if attr not in node.attrs:
+            return out
+        targets = graph.resolved_targets(node, (attr,))
+        for t in targets:
+            if t.id in ag.identities:
+                out.roles[t.id] = False
+            elif t.type == "aws_iam_instance_profile":
+                out.profiles[t.id] = False
+        if targets:
+            return out
+        lits, why = _literal_values(graph, node, attr)
+        if why:
+            out.unresolved = why
+        for lit in lits:
+            as_role = kind == "role" or lit.startswith("arn:") and ":role/" in lit
+            if as_role and lit.startswith("arn:"):
+                hit = [(m.identity.id, m.possible) for m in arn_to_identity(ag, lit).matches]
+                if len(hit) > 1:
+                    hit = [(i, True) for i, _p in hit]
+            else:
+                hit = _match_named(graph, node, lit, "role" if as_role else "instance-profile", roles_pool if as_role else profile_pool)
+            dest = out.roles if as_role else out.profiles
+            for rid, poss in hit:
+                dest[rid] = dest.get(rid, True) and poss
+            if not hit:
+                out.unresolved = out.unresolved or f"{safe_inline(lit, 120)} names no {'role' if as_role else 'instance profile'} in the code"
+                out.literal = out.literal or lit
+        return out
+
+    profile_roles: dict[str, _Linked] = {p.id: link(p, "role", "role") for p in profiles}
+    seen: set[tuple[str, str]] = set()
+
+    def gap(W: "NodeRecord", why: str, literal: str) -> None:
+        if (W.id, why) in seen:
+            return
+        seen.add((W.id, why))
+        if W.type == "aws_lambda_function":
+            value, kind = _literal(graph, W, "function_name") or "", "lambda"
+        else:
+            value, kind = (_name_tail(literal) if literal else ""), "instance_profile"
+        ag.gaps.append(Gap(W.id, f"which role {safe_inline(W.id, 120)} runs as is not known: {why}", W.file, W.start_line,
+                           GapQuestion.WORKLOAD_ROLE_UNRESOLVED, value, kind))
+
     for node in graph.nodes:
         attrs = WORKLOAD_LINKS.get(node.type) if node.kind == "resource" else None
         if attrs is None:
             continue
-        roles: set[str] = set()
-        for t in graph.resolved_targets(node, attrs):
-            roles.add(t.id)
-            roles.update(profile_roles.get(t.id, ()))
-        for rid in roles:
-            out.setdefault(rid, []).append(node)
-    setattr(graph, "_workload_map", out)
-    return out
+        roles: dict[str, bool] = {}
+
+        def add(rid: str, possible: bool) -> None:
+            roles[rid] = roles.get(rid, True) and possible  # two routes to one role: the surer one counts
+
+        for attr in attrs:
+            linked = link(node, attr, "role" if attr == "role" else "profile")
+            for rid, poss in linked.roles.items():
+                add(rid, poss)
+            for pid, ppossible in linked.profiles.items():
+                inner = profile_roles.get(pid)
+                if inner is None:
+                    continue
+                for rid, poss in inner.roles.items():
+                    add(rid, poss or ppossible)
+                if inner.unresolved:
+                    prof = graph.by_id.get(pid)
+                    gap(node, f"instance profile {safe_inline(pid, 120)}: {inner.unresolved}",
+                        (_literal(graph, prof, "name") or "") if prof is not None else "")
+            if linked.unresolved:
+                gap(node, linked.unresolved, linked.literal)
+        for rid, poss in roles.items():
+            ag.workloads.setdefault(rid, []).append((node, poss))
+
+
+def workload_links(graph: "_Graph", role: "NodeRecord") -> list[tuple["NodeRecord", bool]]:
+    """(workload, link possible) for each workload that runs as the role."""
+    return list(cached_access_graph(graph).workloads.get(role.id, ()))
 
 
 def workloads_for_role(graph: "_Graph", role: "NodeRecord") -> list["NodeRecord"]:
-    return list(_workload_map(graph).get(role.id, ()))
+    return [w for w, _p in workload_links(graph, role)]
 
 
 def _sensitive_ids(graph: "_Graph") -> frozenset[str]:
@@ -1763,7 +1891,7 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
     for aid, A in ag.identities.items():
         if A.kind != "role":
             continue
-        workloads = workloads_for_role(graph, A.node)
+        workloads = workload_links(graph, A.node)
         if not workloads:
             continue
         rA = identity_reach(graph, ag, aid)
@@ -1781,8 +1909,9 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
             tier = min([TIERS[c.tier] for c in base] + ([TIERS["account"]] if cross or _account_unknown(A, B) else []))
             cands.append(((tier, any(e.possible for e in edges), len(edges), bid), bid, B, cross))
         cands.sort(key=lambda c: c[0])
-        for W in workloads:
-            w_hop = HopSpec(W.id, W.file, W.start_line, f"{safe_inline(W.type, 60)} {safe_inline(W.id, 120)} runs as {safe_inline(aid, 120)}")
+        for W, link_possible in workloads:
+            w_hop = HopSpec(W.id, W.file, W.start_line, f"{safe_inline(W.type, 60)} {safe_inline(W.id, 120)} runs as {safe_inline(aid, 120)}"
+                            + (" (possible: the role is named by a literal that may match several identities or an unknown account)" if link_possible else ""))
             if rA.credential_hops:
                 hops = sorted(rA.credential_hops.values(), key=lambda h: h.node.id)
                 path = [w_hop] + [HopSpec(h.node.id, h.node.file, h.node.start_line,
@@ -1794,7 +1923,8 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
                     "label": LABEL_REACHABLE, "capabilities": [], "credential_hops": [h.node.id for h in hops],
                     "gaps": list(gaps_touching(graph, {aid, W.id} | {h.node.id for h in hops}))}))
             for key, bid, B, cross in cands[:MAX_TARGETS_PER_WORKLOAD]:
-                out.append(_target_result(graph, ag, W, w_hop, A, rA, a_resolved, B, cross, rc.paths[bid], caps_of(bid)))
+                res = _target_result(graph, ag, W, w_hop, A, rA, a_resolved, B, cross, rc.paths[bid], caps_of(bid))
+                out.append(replace(res, possible=True) if link_possible else res)
             rest = cands[MAX_TARGETS_PER_WORKLOAD:]
             if rest:
                 note = (f"{len(rest)} more identities reachable from {safe_inline(W.id, 120)} carry ranked capabilities "
@@ -1847,6 +1977,7 @@ def narrow_acc002(findings: list[Any], prod_accounts: set[str]) -> list[Any]:
 _NAME_RE = re.compile(r"[\w+=,.@-]{1,64}", re.ASCII)
 _ARN_VALUE_RE = re.compile(r"arn:aws[a-z-]*:(?:iam|kms|s3)::?\d{0,12}:[\w+=,./@:-]+", re.ASCII)
 _BUCKET_RE = re.compile(r"[a-z0-9.-]{3,63}", re.ASCII)
+_FUNCTION_RE = re.compile(r"[\w-]{1,64}", re.ASCII)
 _KEY_ID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|alias/[\w/+=,.@-]{1,250}", re.ASCII)
 
@@ -1861,6 +1992,10 @@ _TEMPLATES: dict[GapQuestion, dict[str, tuple[tuple[str, ...], re.Pattern[str], 
     },
     GapQuestion.MANAGED_POLICY_UNKNOWN: {
         "": (("aws", "iam", "get-policy", "--policy-arn"), _ARN_VALUE_RE, ()),
+    },
+    GapQuestion.WORKLOAD_ROLE_UNRESOLVED: {
+        "lambda": (("aws", "lambda", "get-function-configuration", "--function-name"), _FUNCTION_RE, ("--query", "Role")),
+        "instance_profile": (("aws", "iam", "get-instance-profile", "--instance-profile-name"), _NAME_RE, ()),
     },
     GapQuestion.RESOURCE_POLICY_UNRESOLVED: {
         "bucket": (("aws", "s3api", "get-bucket-policy", "--bucket"), _BUCKET_RE, ()),
@@ -1909,6 +2044,7 @@ _NEEDED = {
     GapQuestion.MANAGED_POLICY_UNKNOWN: "the managed policy's current document",
     GapQuestion.ARN_UNRESOLVED: "which identity the ARN or reference names",
     GapQuestion.RESOURCE_POLICY_UNRESOLVED: "the resource policy of the bucket or key",
+    GapQuestion.WORKLOAD_ROLE_UNRESOLVED: "which role this workload runs as",
 }
 QUESTION_ORDER = {q: i for i, q in enumerate(GapQuestion)}
 
@@ -2026,7 +2162,7 @@ def gap_records(graph: "_Graph") -> list[GapRecord]:
     sensitive = _sensitive_ids(graph)
     records: dict[tuple[str, GapQuestion, str], GapRecord] = {}
     for gap in gaps:
-        rec = _record(graph, gap, gap.identity in on_path or gap.identity in sensitive)
+        rec = _record(graph, gap, gap.question is GapQuestion.WORKLOAD_ROLE_UNRESOLVED or gap.identity in on_path or gap.identity in sensitive)
         records.setdefault((rec.resource, rec.question, gap.value), rec)  # one question per resource and value
     out = sorted(records.values(), key=lambda r: (r.rank_key, r.file, r.why_unresolved))
     setattr(graph, "_gap_records", out)

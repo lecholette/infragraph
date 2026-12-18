@@ -89,7 +89,7 @@ def test_pending_case_that_starts_passing_fails_loudly(tmp_path, capsys):
 def test_pending_case_that_still_mismatches_is_not_a_failure(capsys):
     assert main(["replay", str(INCIDENTS)]) == 0
     out = capsys.readouterr().out
-    assert "PENDING tg_literal_link" in out and "FAIL" not in out
+    assert "PENDING tg_account" in out and "FAIL" not in out
 
 
 def test_empty_dir_is_exit_2(tmp_path):
