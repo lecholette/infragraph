@@ -1382,3 +1382,98 @@ def gap_records(graph: "_Graph") -> list[GapRecord]:
 def gaps_touching(graph: "_Graph", node_ids: set[str]) -> tuple[dict[str, Any], ...]:
     """Gap records whose resource is one of the nodes a finding's path runs through."""
     return tuple(r.to_dict() for r in gap_records(graph) if r.resource in node_ids)
+
+
+# ---- PR reach growth (delta) ----
+
+@dataclass(frozen=True)
+class GrowthItem:
+    """One thing an identity (or workload) can reach in head that it could not in base."""
+    identity: str
+    kind: str  # escalation | credential | resource | can_assume | identity
+    tier: str  # escalation | sensitive | account | other; anything but "other" widens
+    what: str
+    resource: str = ""
+    possible: bool = False
+
+    @property
+    def widens(self) -> bool:
+        return self.tier != "other"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"identity": self.identity, "kind": self.kind, "tier": self.tier, "what": self.what,
+                "resource": self.resource, "possible": self.possible}
+
+
+def _cross_account(a: Identity, b: Identity) -> bool:
+    return a.account is not None and b.account is not None and a.account != b.account
+
+
+def _growth_items(graph: "_Graph") -> tuple[dict[tuple[str, ...], GrowthItem], dict[str, list[Entry]]]:
+    ag = cached_access_graph(graph)
+    sensitive = _sensitive_ids(graph)
+    reaches: dict[str, IdentityReach] = {}
+
+    def own(i: str) -> IdentityReach:
+        if i not in reaches:
+            reaches[i] = identity_reach(graph, ag, i)
+        return reaches[i]
+
+    items: dict[tuple[str, ...], GrowthItem] = {}
+    entries: dict[str, list[Entry]] = {}
+
+    def put(key: tuple[str, ...], item: GrowthItem) -> None:
+        old = items.get(key)
+        if old is None or (old.possible and not item.possible):
+            items[key] = item
+
+    for aid, A in ag.identities.items():
+        rc = reach(ag, aid)
+        ents = entries.setdefault(aid, [])
+        for bid, edges in rc.paths.items():
+            B = ag.identities.get(bid)
+            if B is None:
+                continue
+            cross = _cross_account(A, B)
+            if bid != aid:
+                put((aid, "can_assume", bid), GrowthItem(
+                    aid, "can_assume", "account" if cross else "other",
+                    f"can assume {safe_inline(bid, 120)}", bid, any(e.possible for e in edges)))
+            rB = own(bid)
+            for eid, lvl in rB.escalations.items():
+                put((aid, "escalation", eid), GrowthItem(
+                    aid, "escalation", "escalation", f"{eid} via {safe_inline(bid, 120)}", bid, lvl is Level.POSSIBLE))
+            for nid, hop in rB.credential_hops.items():
+                put((aid, "credential", nid), GrowthItem(
+                    aid, "credential", "sensitive", f"can obtain stored credentials in {safe_inline(nid, 120)}", nid, hop.possible))
+            for e in rB.resources:
+                ents.append(e)
+                tier = "sensitive" if e.resource in sensitive else "account" if cross else "other"
+                put((aid, "resource", e.resource, e.action), GrowthItem(
+                    aid, "resource", tier, f"{safe_inline(e.action, 80)} on {safe_inline(e.resource, 160)}", e.resource, e.possible))
+        if A.kind == "role":
+            for W in workloads_for_role(graph, A.node):
+                for bid in rc.paths:
+                    B = ag.identities.get(bid)
+                    if B is None:
+                        continue
+                    poss = any(e.possible for e in rc.paths[bid])
+                    put((W.id, "identity", bid), GrowthItem(
+                        W.id, "identity", "account" if _cross_account(A, B) else "other",
+                        f"can reach identity {safe_inline(bid, 120)}", bid, poss))
+    return items, entries
+
+
+def reach_growth(base: "_Graph", head: "_Graph") -> list[GrowthItem]:
+    """Items in reach(head) that are not in reach(base), ranked most serious first. A base item that was only
+    possible and is now certain is not growth; a head item that is possible still counts."""
+    base_items, base_entries = _growth_items(base)
+    head_items, _ = _growth_items(head)
+    out: list[GrowthItem] = []
+    for key, item in head_items.items():
+        if key in base_items:
+            continue
+        if item.kind == "resource" and entry_covered(Entry(item.resource, key[3], item.possible), base_entries.get(item.identity, [])):
+            continue
+        out.append(item)
+    return sorted(out, key=lambda i: (TIERS[i.tier], i.identity, i.kind, i.what))

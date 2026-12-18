@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from infragraph_slicer import netcheck, store
+from infragraph_slicer import access, netcheck, store
 from infragraph_slicer.exposure import (
     SEVERITY_RANK,
     Finding,
@@ -70,6 +70,7 @@ class DeltaReport:
     widening: bool = False
     unknown_cidrs: tuple[str, ...] = ()
     unresolved_sg_rules: tuple[IngressRule, ...] = ()
+    reach_growth: tuple[access.GrowthItem, ...] = ()
     omitted: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -89,6 +90,7 @@ class DeltaReport:
             "unresolved_sg_rules": [
                 rule.to_dict() for rule in self.unresolved_sg_rules
             ],
+            "reach_growth": [item.to_dict() for item in self.reach_growth],
             "omitted": dict(self.omitted),
         }
 
@@ -105,6 +107,7 @@ class DeltaReport:
             "findings_resolved": self.findings_resolved,
             "findings_escalated": self.findings_escalated,
             "unresolved_sg_rules": self.unresolved_sg_rules,
+            "reach_growth": self.reach_growth,
         }
         omitted: dict[str, int] = {}
         trimmed: dict[str, tuple[Any, ...]] = {}
@@ -126,6 +129,7 @@ class DeltaReport:
             widening=self.widening,
             unknown_cidrs=self.unknown_cidrs,
             unresolved_sg_rules=trimmed["unresolved_sg_rules"],
+            reach_growth=trimmed["reach_growth"],
             omitted=omitted,
         )
 
@@ -317,6 +321,8 @@ def compute_delta(
     cidr_widening, unknown_cidrs, unresolved_sg_rules = _ingress_widening(
         base_conn, head_conn
     )
+    accounts = {str(a).strip() for a in owned_accounts or () if str(a).strip()}
+    growth = tuple(access.reach_growth(_Graph(base_conn, accounts), _Graph(head_conn, accounts)))
     report = DeltaReport(
         nodes_added=tuple(sorted(set(head_nodes) - set(base_nodes))),
         nodes_removed=tuple(sorted(set(base_nodes) - set(head_nodes))),
@@ -326,9 +332,10 @@ def compute_delta(
         findings_new=tuple(findings_new),
         findings_resolved=tuple(findings_resolved),
         findings_escalated=tuple(findings_escalated),
-        widening=findings_widening or cidr_widening,
+        widening=findings_widening or cidr_widening or any(item.widens for item in growth),
         unknown_cidrs=unknown_cidrs,
         unresolved_sg_rules=unresolved_sg_rules,
+        reach_growth=growth,
     )
     return report.bounded(full)
 
@@ -393,6 +400,13 @@ def _unresolved_rule_line(rule: IngressRule) -> str:
     )
 
 
+def _growth_line(item: access.GrowthItem) -> str:
+    return (
+        f"- [{safe_inline(item.tier)}] `{safe_inline(item.identity)}` "
+        f"{safe_inline(item.what)}" + (" (possible)" if item.possible else "")
+    )
+
+
 def _section(title: str, lines: list[str], omitted: int | None) -> list[str]:
     out = ["", f"## {title}", ""]
     out.extend(lines or ["- none"])
@@ -448,6 +462,11 @@ def render_report_markdown(report: DeltaReport) -> str:
         "Unresolved SG rules",
         [_unresolved_rule_line(rule) for rule in report.unresolved_sg_rules],
         omitted.get("unresolved_sg_rules"),
+    )
+    lines += _section(
+        "Reach growth",
+        [_growth_line(item) for item in report.reach_growth],
+        omitted.get("reach_growth"),
     )
     return "\n".join(lines).rstrip() + "\n"
 
