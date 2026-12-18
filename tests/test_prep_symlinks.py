@@ -156,3 +156,27 @@ def test_warm_cache_rebuilds_a_checkout_that_lacks_the_targets(tmp_path: Path) -
     assert (dest / "modules" / "common" / "shared.tf").read_text() == SHARED
     _out3, report3 = _prepare(tmp_path, repo)
     assert report3["commits"][0]["reused"] is True
+
+
+@pytest.mark.parametrize("method", ["archive", "sparse", "full"])
+@pytest.mark.parametrize("target", ["/etc", "../../..", "../../../.."])
+def test_link_at_module_dir_itself_is_diagnosed_and_dropped(tmp_path: Path, method: str, target: str) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    corpus._git(repo, "init", "-q", "-b", "main")
+    corpus._w(repo / "modules/common/shared.tf", SHARED)
+    (repo / "modules").mkdir(exist_ok=True)
+    os.symlink(target, repo / "modules/a")
+    corpus._git(repo, "add", "-A")
+    corpus._git(repo, "commit", "-q", "-m", "init")
+    corpus._git(repo, "tag", "v1.0.0")
+    out, report = _prepare(tmp_path, repo, method)
+    dest = _dest(report)
+    assert not (dest / "modules/a").is_symlink()
+    root = dest.resolve()
+    for p in dest.rglob("*"):
+        if p.is_symlink():
+            assert p.resolve().is_relative_to(root), p
+    if method == "full":
+        notes = {n["link"]: n["code"] for n in report["commits"][0]["symlink_diagnostics"]}
+        assert notes.get("modules/a") in (modules_prep.LINK_ESCAPES, modules_prep.LINK_ABSOLUTE)

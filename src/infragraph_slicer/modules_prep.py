@@ -565,17 +565,18 @@ def _resolve_link(clone: Path, tree: Tree, commit: str, link: str) -> tuple[str,
     return "", needs, final
 
 
-def close_symlinks(clone: Path, tree: Tree, commit: str, dirs: list[str]) -> tuple[list[str], list[tuple[str, str]], list[str]]:
+def close_symlinks(clone: Path, tree: Tree, commit: str, dirs: list[str], full: bool = False) -> tuple[list[str], list[tuple[str, str]], list[str]]:
     """Grow `dirs` with the directories that in-repository symlink targets (and the links of a chain) live in.
 
     Returns (dirs, [(code, link path)], links to delete from the checkout). A link whose target is absolute or
     climbs out of the repository is never followed: it is reported by its own path and removed from the prepared
-    tree. Only blobs of `commit` are read."""
+    tree. With `full` the whole tree is checked out, so every link is examined, not just those under `dirs`
+    (a link standing at a module directory path itself is not under any directory). Only blobs of `commit` are read."""
     have = set(dirs)
     notes: dict[str, str] = {}
     done: set[str] = set()
     for _ in range(MAX_LINK_ROUNDS):
-        todo = sorted(l for l in tree.links - done if any(l.startswith(d + "/") for d in have))
+        todo = sorted(l for l in tree.links - done if full or any(l.startswith(d + "/") for d in have))
         if not todo:
             break
         for link in todo:
@@ -860,7 +861,7 @@ def run(args: argparse.Namespace) -> int:
     naive = 0
     for (identity, commit), plan in sorted(plans.items()):
         tree = clone_objs[identity].tree(commit)
-        dirs, link_notes, link_drop = close_symlinks(clone_objs[identity].path, tree, commit, minimal_dirs(plan.dirs))
+        dirs, link_notes, link_drop = close_symlinks(clone_objs[identity].path, tree, commit, minimal_dirs(plan.dirs), full=method == "full")
         sel_bytes, sel_files = tree.selected_bytes(set(dirs))
         dest = out / "modules" / _slug(identity) / commit[:12]
         full_bytes = tree.total
