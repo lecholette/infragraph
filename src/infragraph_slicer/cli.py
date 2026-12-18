@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from infragraph_slicer import __version__
-from infragraph_slicer import modules_prep, progress, store
+from infragraph_slicer import modules_prep, progress, replay, store
 from infragraph_slicer.delta import DeltaReport, compute_delta, render_delta
 from infragraph_slicer.exposure import (
     SEVERITIES,
@@ -38,10 +38,10 @@ from infragraph_slicer.tf_extractor import sync_root
 from infragraph_slicer.wa.cli import add_wa_parser, run_wa
 
 IMPLEMENTED = (
-    "sync", "map", "slice", "route", "exposure", "impact", "delta", "query", "show", "prepare-modules", "coverage",
+    "sync", "map", "slice", "route", "exposure", "impact", "delta", "query", "show", "prepare-modules", "coverage", "replay",
 )
 
-SUBCOMMANDS = ("sync", "map", "route", "slice", "impact", "exposure", "delta", "verify")
+SUBCOMMANDS = ("sync", "map", "route", "slice", "impact", "exposure", "delta", "verify", "replay")
 
 
 def _add_quiet_argument(parser: argparse.ArgumentParser) -> None:
@@ -111,6 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_query_parser(subparsers)
     _add_batch_parser(subparsers)
     modules_prep.add_parser(subparsers)
+    replay.add_parser(subparsers)
     add_wa_parser(subparsers)
     for name in SUBCOMMANDS:
         if name not in IMPLEMENTED:
@@ -787,5 +788,7 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         return modules_prep.cmd(args)
     if args.command == "coverage":
         return _cmd_coverage(args)
+    if args.command == "replay":
+        return replay.cmd(args)
     print("not implemented yet", file=sys.stderr)
     return 2

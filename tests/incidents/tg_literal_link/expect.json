@@ -1,0 +1,5 @@
+{"pending": "literal",
+ "findings": [
+  {"rule": "ACC002", "anchor": "stack.live/dev/fnlit.aws_lambda_function.f", "present": true},
+  {"rule": "ACC002", "anchor": "stack.live/dev/ec2.aws_instance.i", "present": true}
+]}

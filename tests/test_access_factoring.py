@@ -235,10 +235,11 @@ def test_acc002_rendering_is_capped_per_workload_with_omitted_count(tmp_path):
         tf += _role(f"t{i}", ROOT) + _policy(f"t{i}", ESC)
     r = _run(tmp_path, {"main.tf": tf})
     f2 = [f for f in r.findings if f.rule_id == "ACC002"]
-    shown = [f for f in f2 if "omitted" not in f.access]
-    roll = [f for f in f2 if f.access.get("omitted")]
+    assert all(f.access is not None for f in f2)
+    shown = [f for f in f2 if "omitted" not in (f.access or {})]
+    roll = [f for f in f2 if (f.access or {}).get("omitted")]
     assert len(shown) == access.MAX_TARGETS_PER_WORKLOAD and len(roll) == 1
-    assert roll[0].access["omitted"] == n - access.MAX_TARGETS_PER_WORKLOAD
+    assert (roll[0].access or {})["omitted"] == n - access.MAX_TARGETS_PER_WORKLOAD
     assert any("omitted" in str(u) for u in r.unknown_values)
 
 

@@ -85,7 +85,7 @@ def test_not_action():
     "principals_unknown", "not_principals_unknown",
 ])
 def test_any_unknown_flag_is_possible_for_every_entry(flag):
-    s = _st(["s3:GetObject"], **{flag: True})
+    s = _st(["s3:GetObject"], **{flag: True})  # pyright: ignore[reportArgumentType]
     for e in access.load_escalation():
         assert access.matches(e, s) is Level.POSSIBLE
 

@@ -1,0 +1,199 @@
+"""Incident/regression replay: run every case under a directory and compare to its expect.json.
+
+Format is documented in docs/replay.md. Everything runs in-process on fixture trees; nothing touches the
+network and the sync databases live in a temp directory outside the repo.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from infragraph_slicer import store, terragrunt
+from infragraph_slicer.exposure import evaluate, load_default_spec
+from infragraph_slicer.safe_text import safe_inline
+from infragraph_slicer.tf_extractor import sync_root
+
+TOP_KEYS = {"pending", "findings", "widening", "exit_code"}
+FINDING_KEYS = {"rule", "anchor", "confidence", "present", "target_account"}
+CONFIDENCES = {"confirmed", "possible"}
+
+
+class ExpectError(ValueError):
+    """expect.json is malformed (unknown key or rule, wrong type)."""
+
+
+@dataclass
+class Expectation:
+    findings: list[dict[str, Any]] = field(default_factory=list)
+    widening: bool | None = None
+    exit_code: int | None = None
+    pending: str | None = None
+
+
+@dataclass
+class CaseResult:
+    case: str
+    status: str  # PASS | FAIL | PENDING
+    detail: list[str] = field(default_factory=list)
+
+    @property
+    def failed(self) -> bool:
+        return self.status == "FAIL"
+
+
+def load_expectation(path: Path) -> Expectation:
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ExpectError(f"{path.name}: unreadable ({exc})") from exc
+    if not isinstance(raw, dict):
+        raise ExpectError("expect.json: top level must be an object")
+    unknown = set(raw) - TOP_KEYS
+    if unknown:
+        raise ExpectError(f"expect.json: unknown key(s) {sorted(unknown)}")
+    rules = set(load_default_spec())
+    findings: list[dict[str, Any]] = []
+    for index, entry in enumerate(raw.get("findings", [])):
+        if not isinstance(entry, dict):
+            raise ExpectError(f"findings[{index}]: must be an object")
+        bad = set(entry) - FINDING_KEYS
+        if bad:
+            raise ExpectError(f"findings[{index}]: unknown key(s) {sorted(bad)}")
+        if entry.get("rule") not in rules:
+            raise ExpectError(f"findings[{index}]: unknown rule {entry.get('rule')!r}")
+        if not isinstance(entry.get("anchor"), str) or not entry["anchor"]:
+            raise ExpectError(f"findings[{index}]: anchor must be a non-empty string")
+        if entry.get("target_account") is not None and not isinstance(entry["target_account"], str):
+            raise ExpectError(f"findings[{index}]: target_account must be a string")
+        if entry.get("confidence") not in (None, *CONFIDENCES):
+            raise ExpectError(f"findings[{index}]: confidence must be one of {sorted(CONFIDENCES)}")
+        if not isinstance(entry.get("present"), bool):
+            raise ExpectError(f"findings[{index}]: present must be true or false")
+        findings.append(entry)
+    widening, exit_code, pending = raw.get("widening"), raw.get("exit_code"), raw.get("pending")
+    if widening is not None and not isinstance(widening, bool):
+        raise ExpectError("widening must be a boolean")
+    if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+        raise ExpectError("exit_code must be an integer")
+    if pending is not None and (not isinstance(pending, str) or not pending):
+        raise ExpectError("pending must be a non-empty string")
+    return Expectation(findings, widening, exit_code, pending)
+
+
+def _tree_root(case: Path) -> Path:
+    return case / "tf" if (case / "tf").is_dir() else case
+
+
+def _check_findings(conn: Any, expect: Expectation) -> list[str]:
+    result = evaluate(conn)
+    mismatches: list[str] = []
+    for entry in expect.findings:
+        anchor = terragrunt.translate_alias(conn, entry["anchor"]) or entry["anchor"]
+        hits = [f for f in result.findings if f.rule_id == entry["rule"] and f.anchor == anchor
+                and entry.get("confidence") in (None, f.confidence)
+                and entry.get("target_account") in (None, (f.access or {}).get("target_account"))]
+        label = f"{entry['rule']} at {safe_inline(entry['anchor'])}" + (
+            f" ({entry['confidence']})" if entry.get("confidence") else "") + (
+            f" target {safe_inline(entry['target_account'])}" if entry.get("target_account") else "")
+        if entry["present"] and not hits:
+            mismatches.append(f"expected {label}, not found")
+        if not entry["present"] and hits:
+            mismatches.append(f"expected no {label}, found {len(hits)}")
+    return mismatches
+
+
+def _run_delta(case: Path, expect: Expectation, tmp: Path) -> list[str]:
+    from infragraph_slicer.cli import main as cli_main  # lazy: cli imports this module
+
+    mismatches: list[str] = []
+    dbs: dict[str, Path] = {}
+    exit_code = 0
+    try:
+        for side in ("base", "head"):
+            dbs[side] = tmp / f"{side}.db"
+            sync_root(case / side, dbs[side])
+    except Exception:  # noqa: BLE001 - a sync that fails is exit 2, as the CLI reports it
+        exit_code = 2
+    widening: bool | None = None
+    if exit_code == 0:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            exit_code = cli_main(["delta", "--base-db", str(dbs["base"]), "--head-db", str(dbs["head"]),
+                                  "--fail-on", "widening", "--format", "json"])
+        try:
+            widening = bool(json.loads(out.getvalue())["widening"])
+        except (ValueError, KeyError):
+            widening = None
+        if expect.findings:
+            conn = store.connect(dbs["head"])
+            try:
+                mismatches += _check_findings(conn, expect)
+            finally:
+                conn.close()
+    if expect.exit_code is not None and exit_code != expect.exit_code:
+        mismatches.append(f"expected exit_code {expect.exit_code}, got {exit_code}")
+    if expect.widening is not None and widening != expect.widening:
+        mismatches.append(f"expected widening {expect.widening}, got {widening}")
+    return mismatches
+
+
+def run_case(case: Path) -> CaseResult:
+    try:
+        expect = load_expectation(case / "expect.json")
+    except ExpectError as exc:
+        return CaseResult(case.name, "FAIL", [f"invalid expect.json: {safe_inline(exc)}"])
+    with tempfile.TemporaryDirectory() as tmpname:
+        tmp = Path(tmpname)
+        try:
+            if (case / "base").is_dir() and (case / "head").is_dir():
+                mismatches = _run_delta(case, expect, tmp)
+            else:
+                db = tmp / "g.db"
+                sync_root(_tree_root(case), db)
+                conn = store.connect(db)
+                try:
+                    mismatches = _check_findings(conn, expect)
+                finally:
+                    conn.close()
+        except Exception as exc:  # noqa: BLE001 - one broken case must not stop the run
+            mismatches = [f"case raised {type(exc).__name__}: {safe_inline(exc)}"]
+    if expect.pending is not None:
+        if mismatches:
+            return CaseResult(case.name, "PENDING", [f"step {safe_inline(expect.pending)}", *mismatches])
+        return CaseResult(case.name, "FAIL",
+                          [f"pending step {safe_inline(expect.pending)} now passes: remove the pending key"])
+    return CaseResult(case.name, "FAIL" if mismatches else "PASS", mismatches)
+
+
+def case_dirs(root: Path) -> list[Path]:
+    return sorted(p for p in root.iterdir() if p.is_dir() and (p / "expect.json").is_file())
+
+
+def add_parser(subparsers: argparse._SubParsersAction) -> None:
+    parser = subparsers.add_parser("replay", help="run every incident/regression case under DIR (docs/replay.md)")
+    parser.add_argument("dir")
+
+
+def cmd(args: argparse.Namespace) -> int:
+    root = Path(args.dir)
+    if not root.is_dir():
+        print(f"error: not a directory: {safe_inline(args.dir)}", file=sys.stderr)
+        return 2
+    cases = case_dirs(root)
+    if not cases:
+        print(f"error: no cases (directories with expect.json) under {safe_inline(args.dir)}", file=sys.stderr)
+        return 2
+    failed = 0
+    for case in cases:
+        result = run_case(case)
+        failed += result.failed
+        tail = f": {'; '.join(result.detail)}" if result.detail else ""
+        print(f"{result.status} {safe_inline(result.case)}{tail}")
+    return 1 if failed else 0
