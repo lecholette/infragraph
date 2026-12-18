@@ -123,3 +123,43 @@ def test_non_aws_principal_type_never_gets_account_wording(tmp_path: Path) -> No
     finding, text = _why(_run("kms_fed", tmp_path), "HRD008", "aws_kms_key.fed")
     assert finding.confidence == "possible"
     assert "account unresolved" not in text
+
+
+# ---- review fixes ----
+
+def test_account_principal_titles_do_not_claim_star_or_no_condition(tmp_path: Path) -> None:
+    fs = _run("kms_acct", tmp_path)
+    h, _ = _why(fs, "HRD008", "aws_kms_key.unres")
+    e, _ = _why(fs, "EXP002", "aws_kms_key.unres")
+    assert "all principals" not in h.title and "account" in h.title
+    assert "without a condition" not in e.title and "account" in e.title
+    star, _ = _why(fs, "HRD008", "aws_kms_key.star")
+    assert "all principals" in star.title
+
+
+def test_hrd006_possible_reason_names_the_inline_block(tmp_path: Path) -> None:
+    fs = _rule(_run("dyn_review", tmp_path), "HRD006")
+    assert {f.anchor for f in fs} == {"aws_s3_bucket.d", "aws_s3_bucket.e"}
+    for f in fs:
+        assert f.confidence == "possible" and "server_side_encryption_configuration" in f.possible_reason
+
+
+def test_hrd009_destination_text_is_never_empty_or_a_list_repr(tmp_path: Path) -> None:
+    resolved = _rule(_run("waf", tmp_path), "HRD009")[0].path[0].why
+    assert "[" not in resolved and "'" not in resolved and "aws-waf-logs-a" in resolved
+    unresolved = _why(_run("dyn_review", tmp_path), "HRD009", "aws_wafv2_web_acl_logging_configuration.l2")[1]
+    assert "logging to  " not in unresolved and "destination unresolved" in unresolved
+
+
+def test_account_principal_with_an_interpolated_partition_keeps_account_wording(tmp_path: Path) -> None:
+    f, text = _why(_run("kms_partition", tmp_path), "HRD008", "aws_kms_key.k")
+    assert f.confidence == "possible" and "principal *" not in text and "account principal, account unresolved" in text
+    e, etext = _why(_run("kms_partition", tmp_path), "EXP002", "aws_kms_key.k")
+    assert "Service principal" not in etext and "account principal, account unresolved" in etext
+
+
+def test_account_plus_service_principal_mix_keeps_the_service_wording(tmp_path: Path) -> None:
+    f, text = _why(_run("kms_service_mix", tmp_path), "HRD008", "aws_kms_key.k")
+    assert f.confidence == "possible" and "account unresolved" not in text
+    e, etext = _why(_run("kms_service_mix", tmp_path), "EXP002", "aws_kms_key.k")
+    assert "Service principal" in etext and "account unresolved" not in etext

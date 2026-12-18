@@ -429,7 +429,7 @@ def _load_root_tfvars(conn: sqlite3.Connection) -> dict[str, Any]:
 
 # arn:<partition>:iam::${<one expression>}:(root|role/<name>|user/<name>): only the account id is interpolated.
 _ACCOUNT_SHAPE_RE = re.compile(
-    r"arn:(?:aws|aws-cn|aws-us-gov|aws-iso|aws-iso-b|aws-iso-e|aws-iso-f):iam::\$\{[^${}]+\}"
+    r"arn:(?:aws|aws-cn|aws-us-gov|aws-iso|aws-iso-b|aws-iso-e|aws-iso-f|\$\{[^${}]+\}):iam::\$\{[^${}]+\}"
     r":(?:root|(?:role|user)/[A-Za-z0-9_+=,.@/*?-]+)"
 )
 def _is_partial_template(node: Any) -> bool:
@@ -1353,11 +1353,12 @@ def _finding(
     contributing_rules: list[str] | None = None,
     possible: bool = False,
     reason: str = "",
+    title: str = "",
 ) -> Finding:
     return Finding(
         rule_id=meta.id,
         severity=severity if severity is not None else meta.severity,
-        title=meta.title,
+        title=title or meta.title,
         anchor=anchor,
         path=path,
         remediation=meta.remediation,
@@ -1847,6 +1848,7 @@ def _account_principal_only(statement: iam.Statement) -> bool:
         statement.principals_unknown and statement.principals_account_unresolved
         and not statement.principals_opaque
         and not _principal_allows_public(statement.principals)
+        and all(ptype == "AWS" for ptype, _ in statement.principals)  # a resolved Service or Federated entry is a mix
     )
 
 
@@ -1988,7 +1990,10 @@ def _emit_exp002(
         or statement.effect_unknown
         or possible_public
     )
-    out.append(_finding(meta, anchor, path, possible=possible))
+    title = ""
+    if _account_principal_only(statement) and not _principal_allows_public(statement.principals):
+        title = "Resource policy grants access to an account principal whose account id is unresolved"
+    out.append(_finding(meta, anchor, path, possible=possible, title=title))
 
 
 def _has_concrete_trust_condition(statement: iam.Statement) -> bool:
@@ -2573,22 +2578,23 @@ def _bucket_rule(graph: _Graph, meta: RuleMeta, out: list[Finding], config_type:
     pairs = [(b, [l for l, _ in graph.instance_nodes(b)]) for b in graph.resources("aws_s3_bucket")]
     buckets = {b.id: (b, labels) for b, labels in pairs if labels}
     confirmed: set[tuple[str, str]] = set(); possible: set[tuple[str, str]] = set()
+    reasons: dict[tuple[str, str], str] = {}
     for config in graph.resources(config_type):
         protects, protect_possible = protection(graph, config)
         if not protects and not protect_possible: continue
         definite, maybe = _bucket_config_bindings(graph, config, buckets)
-        if protects: confirmed |= definite; possible |= maybe
-        else: possible |= definite | maybe
+        if protects: confirmed |= definite; possible |= maybe; reasons.update({k: f"{config_type} may apply to this bucket (bucket reference unresolved)" for k in maybe})
+        else: possible |= definite | maybe; reasons.update({k: f"{config_type} has a value that did not resolve" for k in definite | maybe})
     for bid, (bucket, labels) in buckets.items():
         for label, variant in graph.instance_nodes(bucket):
             key = (bid, label)
             if inline is not None and label in labels:
                 safe, unsure = inline(graph, variant)
                 if safe: confirmed.add(key)
-                elif unsure: possible.add(key)
+                elif unsure: possible.add(key); reasons[key] = "inline server_side_encryption_configuration unresolved"
             if key not in confirmed:
                 address = _instance_address(bucket.id, label)
-                out.append(_finding(meta, address, [Hop(address, bucket.file, bucket.start_line, why)], possible=key in possible))
+                out.append(_finding(meta, address, [Hop(address, bucket.file, bucket.start_line, why)], possible=key in possible, reason=reasons.get(key, "")))
 
 
 def _rule_hrd001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -2938,6 +2944,21 @@ def _wafv2_header_names(graph: _Graph, node: NodeRecord) -> tuple[set[str], bool
     return names, uncertain
 
 
+def _waf_destination_text(graph: _Graph, variant: NodeRecord, dests: Any) -> str:
+    if dests is None:
+        return "an unknown destination (destination unresolved)"
+    result = graph.resolve_value(variant, dests)
+    flat: list[str] = []
+    def add(v: Any) -> None:
+        if isinstance(v, (list, tuple)):
+            for item in v: add(item)
+        elif isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip(): flat.append(str(v))
+    for v in result.values: add(v)
+    if result.unresolved or not flat:
+        return ", ".join(flat + ["an unresolved destination (destination unresolved)"])
+    return ", ".join(flat)
+
+
 def _rule_hrd009(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for node in graph.resources("aws_wafv2_web_acl_logging_configuration"):
         for _label, variant in graph.instance_nodes(node):
@@ -2945,7 +2966,7 @@ def _rule_hrd009(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             missing = [h for h in ("authorization", "cookie") if h not in names]
             if not missing: continue
             dests = variant.attrs.get("log_destination_configs")
-            dest = ", ".join(str(v) for v in graph.resolve_value(variant, dests).values) if dests is not None else "unknown"
+            dest = _waf_destination_text(graph, variant, dests)
             why = f"WAF logging to {dest} does not redact header(s): missing {', '.join(missing)}"
             if uncertain: why += WORST_CASE_NOTE; graph.note_unknown(variant, "redacted_fields unresolved")
             out.append(_finding(meta, node.id, [_hop(variant, why)], possible=uncertain, reason="redacted_fields unresolved" if uncertain else ""))
@@ -3026,6 +3047,10 @@ def _rule_hrd008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                         )
                     ],
                     possible=possible,
+                    title=(
+                        "KMS key policy grants a kms action to an account principal whose account id is unresolved"
+                        if _account_principal_only(statement) else ""
+                    ),
                 )
             )
 
