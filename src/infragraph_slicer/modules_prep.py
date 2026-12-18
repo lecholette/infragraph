@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tarfile
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -323,6 +323,7 @@ class Tree:
         self.sizes: dict[str, int] = {}
         self.dirs: set[str] = {""}
         self.by_dir: dict[str, list[str]] = {}
+        self.links: set[str] = set()  # blobs of mode 120000 (symlinks)
         done = subprocess.run(
             ["git", "-C", str(clone), "ls-tree", "-r", "-l", "-z", commit], capture_output=True, env=_git_env(),
             timeout=GIT_TIMEOUT,
@@ -336,6 +337,8 @@ class Tree:
                 continue
             name = path.decode(errors="replace")
             self.sizes[name] = int(fields[3])
+            if fields[0] == b"120000":
+                self.links.add(name)
             parent = str(PurePosixPath(name).parent)
             parent = "" if parent == "." else parent
             self.by_dir.setdefault(parent, []).append(name)
@@ -499,6 +502,92 @@ def minimal_dirs(dirs: set[str]) -> list[str]:
     return out
 
 
+# ------------------------------------------------------------------ in-repository symlinks
+
+MAX_LINK_HOPS = 16  # links followed to resolve one link (chains); also stops cycles
+MAX_LINK_ROUNDS = 16  # growth rounds of the directory set (a linked directory can hold further links)
+LINK_ESCAPES = "LINK_ESCAPES_REPO"
+LINK_ABSOLUTE = "LINK_ABSOLUTE"
+LINK_TOO_DEEP = "LINK_CHAIN_TOO_DEEP_OR_CYCLIC"
+LINK_DANGLING = "LINK_TARGET_MISSING"
+LINK_UNREADABLE = "LINK_UNREADABLE"
+_DROP_CODES = (LINK_ESCAPES, LINK_ABSOLUTE)
+
+
+def _link_text(clone: Path, commit: str, path: str) -> str | None:
+    done = _git(clone, "cat-file", "blob", f"{commit}:{path}")
+    return done.stdout if done.returncode == 0 and len(done.stdout) <= 4096 else None
+
+
+def _resolve_link(clone: Path, tree: Tree, commit: str, link: str) -> tuple[str, set[str], str]:
+    """Follow one committed symlink inside the repository tree of `commit`: (problem code or "", directories the
+    result needs, resolved in-repo path). Only blob contents of that commit are read; the host filesystem is never
+    consulted, and a target that leaves the repository or is absolute is a problem, not a path."""
+    needs: set[str] = set()
+    cur = link.split("/")[:-1]
+    text = _link_text(clone, commit, link)
+    hops = 1
+    if not text:
+        return LINK_UNREADABLE, needs, ""
+    if text.startswith("/"):
+        return LINK_ABSOLUTE, needs, ""
+    pending = deque(text.split("/"))
+    while pending:
+        part = pending.popleft()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not cur:
+                return LINK_ESCAPES, needs, ""
+            cur.pop()
+            continue
+        cur.append(part)
+        here = "/".join(cur)
+        if here in tree.links:
+            hops += 1
+            if hops > MAX_LINK_HOPS:
+                return LINK_TOO_DEEP, needs, ""
+            nxt = _link_text(clone, commit, here)
+            if not nxt:
+                return LINK_UNREADABLE, needs, ""
+            if nxt.startswith("/"):
+                return LINK_ABSOLUTE, needs, ""
+            needs.add("/".join(cur[:-1]))
+            cur.pop()
+            pending.extendleft(reversed(nxt.split("/")))
+    final = "/".join(cur)
+    if final in tree.dirs:
+        needs.add(final)
+    elif final in tree.sizes:
+        needs.add("/".join(cur[:-1]))
+    else:
+        return LINK_DANGLING, needs, final
+    return "", needs, final
+
+
+def close_symlinks(clone: Path, tree: Tree, commit: str, dirs: list[str]) -> tuple[list[str], list[tuple[str, str]], list[str]]:
+    """Grow `dirs` with the directories that in-repository symlink targets (and the links of a chain) live in.
+
+    Returns (dirs, [(code, link path)], links to delete from the checkout). A link whose target is absolute or
+    climbs out of the repository is never followed: it is reported by its own path and removed from the prepared
+    tree. Only blobs of `commit` are read."""
+    have = set(dirs)
+    notes: dict[str, str] = {}
+    done: set[str] = set()
+    for _ in range(MAX_LINK_ROUNDS):
+        todo = sorted(l for l in tree.links - done if any(l.startswith(d + "/") for d in have))
+        if not todo:
+            break
+        for link in todo:
+            done.add(link)
+            code, needs, _final = _resolve_link(clone, tree, commit, link)
+            if code:
+                notes[link] = code
+            have.update(n for n in needs if n)
+    drop = sorted(l for l, c in notes.items() if c in _DROP_CODES)
+    return minimal_dirs(have), sorted((c, l) for l, c in notes.items()), drop
+
+
 # ------------------------------------------------------------------ materialization
 
 
@@ -538,7 +627,9 @@ def _rmtree_owned(dest: Path, out: Path) -> None:
         shutil.rmtree(dest, ignore_errors=True)
 
 
-def materialize(clone: Path, commit: str, dirs: list[str], tree: Tree, dest: Path, out: Path, method: str) -> str:
+def materialize(
+    clone: Path, commit: str, dirs: list[str], tree: Tree, dest: Path, out: Path, method: str, drop: list[str] | None = None,
+) -> str:
     """Create or extend the checkout of `commit` at `dest`; returns the method actually used."""
     marker = _marker(dest)
     prior: dict[str, Any] = {}
@@ -582,8 +673,22 @@ def materialize(clone: Path, commit: str, dirs: list[str], tree: Tree, dest: Pat
                 if added.returncode:
                     raise PrepError(f"git worktree add failed: {_last_line(added.stderr)}")
                 used = "full-worktree"
+    for rel in drop or ():  # links that leave the repository are not part of a prepared tree
+        victim = dest / rel
+        if victim.is_symlink():
+            victim.unlink()
     marker.write_text(json.dumps({"commit": commit, "method": used, "dirs": union}) + "\n")
     return used
+
+
+def _data_filter_skipping_links(member: tarfile.TarInfo, path: str) -> tarfile.TarInfo | None:
+    """The stdlib `data` filter, except a link it refuses (absolute, or out of the destination) is left out."""
+    try:
+        return tarfile.data_filter(member, path)
+    except tarfile.FilterError:
+        if member.issym() or member.islnk():
+            return None
+        raise
 
 
 def _archive(clone: Path, commit: str, dirs: list[str], tree: Tree, dest: Path) -> None:
@@ -605,7 +710,7 @@ def _archive(clone: Path, commit: str, dirs: list[str], tree: Tree, dest: Path) 
     stream = proc.stdout
     try:
         with tarfile.open(fileobj=stream, mode="r|") as tar:
-            tar.extractall(dest, filter="data")
+            tar.extractall(dest, filter=_data_filter_skipping_links)
     finally:
         stream.close()
         err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
@@ -755,7 +860,7 @@ def run(args: argparse.Namespace) -> int:
     naive = 0
     for (identity, commit), plan in sorted(plans.items()):
         tree = clone_objs[identity].tree(commit)
-        dirs = minimal_dirs(plan.dirs)
+        dirs, link_notes, link_drop = close_symlinks(clone_objs[identity].path, tree, commit, minimal_dirs(plan.dirs))
         sel_bytes, sel_files = tree.selected_bytes(set(dirs))
         dest = out / "modules" / _slug(identity) / commit[:12]
         full_bytes = tree.total
@@ -765,6 +870,7 @@ def run(args: argparse.Namespace) -> int:
             "repo": identity, "commit": commit, "refs": sorted(plan.refs), "stacks": len(plan.stacks), "dirs": dirs,
             "dir_count": len(dirs), "files": sel_files, "est_bytes": will_write, "full_tree_bytes": full_bytes,
             "dest": str(dest), "reused": _reusable(dest, commit, dirs, method), "escaped_relative_refs": plan.escaped,
+            "symlink_diagnostics": [{"code": c, "link": l} for c, l in link_notes], "_drop": link_drop,
             "_plan": plan,
         })
     to_write = sum(int(r["est_bytes"]) for r in commit_rows if not r["reused"])
@@ -790,13 +896,14 @@ def run(args: argparse.Namespace) -> int:
         for n_row, row in enumerate(commit_rows, 1):
             progress.step("checkout", n_row, len(commit_rows), str(row["repo"]))
             plan = row.pop("_plan")
+            drop = row.pop("_drop")
             dest = Path(row["dest"])
             if row["reused"]:
                 row["method"] = json.loads(_marker(dest).read_text()).get("method", method)
                 continue
             clone = clone_objs[plan.identity]
             try:
-                row["method"] = materialize(clone.path, plan.commit, list(row["dirs"]), clone.tree(plan.commit), dest, out, method)
+                row["method"] = materialize(clone.path, plan.commit, list(row["dirs"]), clone.tree(plan.commit), dest, out, method, drop)
                 written += int(row["est_bytes"])
             except (PrepError, OSError, tarfile.TarError, subprocess.SubprocessError) as exc:
                 row["method"] = "failed"
@@ -805,6 +912,7 @@ def run(args: argparse.Namespace) -> int:
     else:
         for row in commit_rows:
             row.pop("_plan")
+            row.pop("_drop")
     failed_commits = {(r["repo"], r["commit"]) for r in commit_rows if r.get("failed")}
     for (identity, ref), (commit, _kind) in sorted(resolved.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
         if (identity, commit) in failed_commits:
@@ -899,6 +1007,13 @@ def run(args: argparse.Namespace) -> int:
             shown += 1
             ex = ", ".join(safe_inline(s, 60) for s in _example(f.stacks, 2))
             print(f"  {f.code} {safe_inline(f.identity, 80)} ref={safe_inline(",".join(f.refs), 60)}: {len(f.stacks)} stacks (e.g. {ex}) {safe_inline(f.detail, 100)}")
+    link_rows = [(r, d) for r in commit_rows for d in r["symlink_diagnostics"]]
+    if link_rows:
+        print(f"symlinks not resolved ({len(link_rows)}):")
+        for r, d in link_rows[:12]:
+            print(f"  {d['code']} {safe_inline(r['repo'], 60)}@{str(r['commit'])[:12]} link={safe_inline(d['link'], 100)}")
+        if len(link_rows) > 12:
+            print(f"  ... {len(link_rows) - 12} more in the report")
     if unpinned:
         print("unpinned (no ?ref=): " + ", ".join(f"{safe_inline(i, 60)} {len(s)} stacks" for i, s in unpinned.items()))
     unused = report["unused_repo_args"]
