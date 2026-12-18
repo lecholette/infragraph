@@ -113,3 +113,57 @@ def test_prod_and_nonprod_together_is_an_error(tmp_path: Path, capsys: pytest.Ca
     db = _db(tmp_path)
     assert main(["exposure", "--db", str(db), "--quiet", "--prod", "--nonprod"]) == 2
     assert "--prod" in capsys.readouterr().err
+
+
+# ---- review: unknown target account and shared-module paths ----
+
+def test_infer_scope_unknown_target_account_with_a_prod_list_is_unknown_not_path() -> None:
+    s, why = infer_scope("aws/dev/222222222222/x.tf", 1, None, {"999988887777"}, account_required=True)
+    assert s == "unknown" and "target account" in why
+    # without a prod list, or for a finding that has no account concept, the path still speaks
+    assert infer_scope("aws/dev/222222222222/x.tf", 1, None, set(), account_required=True)[0] == "nonprod"
+    assert infer_scope("aws/dev/222222222222/x.tf", 1, None, {"999988887777"})[0] == "nonprod"
+
+
+def test_acc002_with_unresolved_target_account_stays_visible_under_prod(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root = tmp_path / "tree"
+    d = root / "aws/dev/222222222222"
+    (d / "bm").mkdir(parents=True)
+    (root / ".git").mkdir()
+    (d / "terragrunt.hcl").write_text("")
+    (d / "main.tf").write_text(
+        'resource "aws_iam_role" "a" {\n  name = "a"\n  assume_role_policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", '
+        'Principal={Service="ec2.amazonaws.com"}, Action="sts:AssumeRole"}]})\n}\n'
+        'resource "aws_iam_instance_profile" "ip" { role = aws_iam_role.a.name }\n'
+        'resource "aws_instance" "web" { iam_instance_profile = aws_iam_instance_profile.ip.name }\n'
+        'resource "aws_iam_role_policy" "ap" {\n  role = aws_iam_role.a.id\n  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", '
+        'Action=["sts:AssumeRole"], Resource="arn:aws:iam::${var.tgt}:role/b"}]})\n}\nvariable "tgt" {}\nmodule "bm" { source = "./bm" }\n')
+    (d / "bm" / "main.tf").write_text(
+        'resource "aws_iam_role" "b" {\n  name = "b"\n  assume_role_policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", '
+        'Principal={AWS="arn:aws:iam::222222222222:role/a"}, Action="sts:AssumeRole"}]})\n}\n'
+        'resource "aws_iam_role_policy" "bp" {\n  role = aws_iam_role.b.id\n  policy = jsonencode({Version="2012-10-17", '
+        'Statement=[{Effect="Allow", Action=["iam:PutRolePolicy","s3:*"], Resource="*"}]})\n}\n')
+    db = tmp_path / "g.db"
+    sync_root(root, db)
+    acc = [f for f in _json(db, capsys, "--prod", "999988887777")["findings"] if f["rule_id"] == "ACC002"]
+    assert acc and all(f["scope"] == "unknown" for f in acc)
+    assert "ACC002" in _md(db, capsys, "--prod", "999988887777")
+
+
+def test_shared_module_path_does_not_hide_the_prod_stack_that_uses_it(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root = tmp_path / "tree"
+    mod = root / "aws/dev/222233334444/modules/kms"
+    stack = root / "aws/prod/111122223333/east"
+    mod.mkdir(parents=True)
+    stack.mkdir(parents=True)
+    (root / ".git").mkdir()
+    (mod / "main.tf").write_text(
+        'variable "a" {}\nresource "aws_kms_key" "k" {\n  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", '
+        'Principal={AWS="arn:aws:iam::${var.a}:root"}, Action="kms:*", Resource="*"}]})\n}\n')
+    (stack / "terragrunt.hcl").write_text('terraform { source = "../../../dev/222233334444/modules/kms" }\ninputs = {}\n')
+    db = tmp_path / "g.db"
+    sync_root(root, db)
+    fs = _json(db, capsys)["findings"]
+    assert {f["rule_id"] for f in fs} >= {"EXP002", "HRD008"}
+    assert {f["scope"] for f in fs} == {"prod"}
+    assert "EXP002" in _md(db, capsys, "--prod")

@@ -13,12 +13,16 @@ NONPROD_TOKENS = frozenset({"nonprod", "non-prod", "dev", "development", "stg", 
 _ACCOUNT_RE = re.compile(r"\d{12}", re.ASCII)
 
 
-def infer_scope(file: str, line: int, account: str | None, prod_accounts: set[str]) -> tuple[str, str]:
-    """(scope, evidence). A named --prod account list decides when the finding's account is known."""
+def infer_scope(file: str, line: int, account: str | None, prod_accounts: set[str], *, account_required: bool = False) -> tuple[str, str]:
+    """(scope, evidence). A named --prod account list decides when the finding's account is known. A finding about a
+    target account (account_required) whose target is not known is unknown under a named list: its source path does
+    not say where the target lives."""
     if prod_accounts and account:
         if account in prod_accounts:
             return "prod", f"account {account} is in --prod"
         return "nonprod", f"account {account} is not in --prod"
+    if prod_accounts and account_required:
+        return "unknown", "target account not resolved, so --prod cannot place it"
     segments = [s.lower() for s in file.replace("\\", "/").split("/")[:-1]]
     kinds: set[str] = set()
     for i, seg in enumerate(segments):

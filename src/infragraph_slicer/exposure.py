@@ -3288,6 +3288,25 @@ def _annotate_sources(graph: _Graph, findings: list[Finding]) -> list[Finding]:
     return findings
 
 
+def _scope_site(graph: _Graph, finding: Finding) -> tuple[str, int]:
+    """File and line that place a finding in an environment. A resource inside a module is deployed where the
+    outermost module call sits (the stack or root that instantiates it), not where the shared module's files live."""
+    if not finding.path:
+        return "", 0
+    hop = finding.path[0]
+    node = graph.by_id.get(hop.node)
+    seen: set[str] = set()
+    while node is not None and node.module_path and node.module_path not in seen:
+        seen.add(node.module_path)
+        call = graph.by_id.get(node.module_path)
+        if call is None:
+            break
+        node = call
+    if node is not None and node.kind == "module" and not node.module_path and node.file:
+        return node.file, node.start_line
+    return hop.file, hop.line
+
+
 def _module_src(graph: _Graph, finding: Finding) -> str:
     """source@ref of the module holding the finding's last hop (its statement), for grouping in compact views."""
     if not finding.path:
@@ -3403,10 +3422,11 @@ def evaluate(
         finding.module_src = _module_src(graph, finding)
     named = {str(a).strip() for a in prod_accounts or () if str(a).strip()}
     for finding in findings:
-        hop = finding.path[0] if finding.path else None
+        site = _scope_site(graph, finding)
         target = (finding.access or {}).get("target_account")
         finding.scope, finding.scope_evidence = infer_scope(
-            hop.file if hop else "", hop.line if hop else 0, target if isinstance(target, str) else None, named)
+            site[0], site[1], target if isinstance(target, str) else None, named,
+            account_required=finding.access is not None and "target_account" in finding.access)
     findings.sort(
         key=lambda f: (
             f.anchor,
