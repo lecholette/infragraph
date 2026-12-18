@@ -122,6 +122,10 @@ class Statement:
     resources_unknown: bool = False
     not_resources_unknown: bool = False
     principals_unknown: bool = False
+    # AWS principals shaped arn:<partition>:iam::${...}:(root|role/..|user/..) whose account id did not resolve; the
+    # statement stays principals_unknown. Opaque: some other principal did not resolve, so no account claim holds.
+    principals_account_unresolved: list[str] = field(default_factory=list)
+    principals_opaque: bool = False
     conditions_unknown: bool = False
     effect_unknown: bool = False
     possible: bool = False

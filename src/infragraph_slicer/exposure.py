@@ -421,6 +421,18 @@ def _load_root_tfvars(conn: sqlite3.Connection) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+# arn:<partition>:iam::${<one expression>}:(root|role/<name>|user/<name>): only the account id is interpolated.
+_ACCOUNT_SHAPE_RE = re.compile(
+    r"arn:(?:aws|aws-cn|aws-us-gov|aws-iso|aws-iso-b|aws-iso-e|aws-iso-f):iam::\$\{[^${}]+\}"
+    r":(?:root|(?:role|user)/[A-Za-z0-9_+=,.@/*?-]+)"
+)
+def _is_partial_template(node: Any) -> bool:
+    """Literal text around at least one interpolation, e.g. arn:aws:iam::${var.a}:role/x-*; a bare ${...} is not."""
+    if not isinstance(node, str) or "${" not in node:
+        return False
+    return re.fullmatch(r"\s*\$\{[^${}]*\}\s*", node) is None
+
+
 _ARN_REF_RE = re.compile(r"(?:\$\{\s*([A-Za-z0-9_.\-]+)\.arn\s*\}|([A-Za-z0-9_.\-]+)\.arn)")
 _ARN_REF_TYPES = frozenset({"aws_iam_role", "aws_iam_user", "aws_iam_group", "aws_iam_policy"})
 
@@ -814,10 +826,10 @@ class _Graph:
             for name, (label, raws) in fields.items()
         }
         ref_nodes, ref_only = self._arn_reference_operands(source, unresolved_raws["resources"], env)
-        principals, arns, p_unk, p_pos, p_why = self._resolve_principals(
+        principals, arns, p_unk, p_pos, p_why, p_acct, p_opaque = self._resolve_principals(
             source, statement.principals, statement.line, env
         )
-        not_principals, not_arns, np_unk, np_pos, np_why = self._resolve_principals(
+        not_principals, not_arns, np_unk, np_pos, np_why, _, _ = self._resolve_principals(
             source, statement.not_principals, statement.line, env
         )
         effect, e_unk, e_pos, e_why = self._resolve_effect(source, statement, env)
@@ -836,6 +848,8 @@ class _Graph:
             "effect": effect,
             "conditions": conds,
             "principals_unknown": p_unk,
+            "principals_account_unresolved": p_acct,
+            "principals_opaque": p_opaque,
             "effect_unknown": e_unk,
             "conditions_unknown": c_unk,
             "unresolved_reason": next((r for r in reasons if r), ""),
@@ -925,15 +939,23 @@ class _Graph:
     def _resolve_principals(
         self, source: NodeRecord, pairs: list[tuple[str, str]], line: int,
         env: dict[str, Any] | None = None,
-    ) -> tuple[list[tuple[str, str]], list[Any], bool, bool, str]:
+    ) -> tuple[list[tuple[str, str]], list[Any], bool, bool, str, list[str], bool]:
         principals: list[tuple[str, str]] = []
         account_arns: list[Any] = []
         unknown = possible = False
         reason = ""
+        account_unresolved: list[str] = []
+        opaque = False
         for ptype, pid in pairs:
             out, arns, unk, pos, why = self._principal_pair(
                 source, ptype, pid, env
             )
+            if unk:
+                text = self._account_unresolved_text(source, ptype, pid, env)
+                if text is None:
+                    opaque = True
+                else:
+                    account_unresolved.append(text)
             principals.extend(out)
             account_arns.extend(arns)
             unknown = unknown or unk
@@ -945,7 +967,21 @@ class _Graph:
                 f"policy principal value unresolved ({reason}); possible exposure",
                 line,
             )
-        return principals, account_arns, unknown, possible, reason
+        return principals, account_arns, unknown, possible, reason, account_unresolved, opaque
+
+    def _account_unresolved_text(
+        self, source: NodeRecord, ptype: str, pid: str,
+        env: dict[str, Any] | None = None,
+    ) -> str | None:
+        """The text of an AWS principal whose only unknown part is the account id, else None."""
+        if not isinstance(pid, str) or _ACCOUNT_SHAPE_RE.fullmatch(pid.strip()) is None:
+            return None
+        type_result = self.resolve_value(source, ptype, env)
+        if type_result.unresolved or list(type_result.values) != ["AWS"]:
+            return None
+        if not self.resolve_value(source, pid, env).unresolved:
+            return None
+        return pid.strip()
 
     def _principal_pair(
         self, source: NodeRecord, ptype: str, pid: str,
@@ -1062,6 +1098,8 @@ class _Graph:
             )
             if ref is not None:
                 return ref, True, False, result.reason
+            if _is_partial_template(node):
+                return node.strip(), True, False, result.reason
             return None, True, False, result.reason
         if len(result.values) == 1:
             return result.values[0], False, False, ""
@@ -1797,6 +1835,19 @@ def _principal_allows_public(principals: list[tuple[str, str]]) -> bool:
     )
 
 
+def _account_principal_only(statement: iam.Statement) -> bool:
+    """Every unresolved principal is an account-scoped ARN whose account id did not resolve (never `*`)."""
+    return bool(
+        statement.principals_unknown and statement.principals_account_unresolved
+        and not statement.principals_opaque
+        and not _principal_allows_public(statement.principals)
+    )
+
+
+def _account_principal_text(statement: iam.Statement) -> str:
+    return "account principal, account unresolved (" + ", ".join(statement.principals_account_unresolved) + ")"
+
+
 def _principal_public_state(
     statement: iam.Statement,
 ) -> tuple[bool, bool]:
@@ -1908,6 +1959,8 @@ def _emit_exp002(
     targets = _rule_targets(graph, statement)
     if _principal_allows_public(statement.principals):
         why = "Allow with public Principal"
+    elif _account_principal_only(statement):
+        why = "Allow to " + _account_principal_text(statement)
     else:
         why = "Allow to Service principal without concrete aws:SourceArn/aws:SourceAccount scoping"
     why += _condition_evidence(statement)
@@ -2957,7 +3010,11 @@ def _rule_hrd008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                             statement.line,
                             _statement_why(
                                 statement,
-                                "KMS key policy grants kms action to principal *"
+                                "KMS key policy grants kms action to "
+                                + (
+                                    _account_principal_text(statement)
+                                    if _account_principal_only(statement) else "principal *"
+                                )
                                 + _condition_evidence(statement),
                             ),
                         )

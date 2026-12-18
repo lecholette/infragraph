@@ -78,3 +78,48 @@ def test_hrd009_partial_redaction_names_only_the_missing_header(tmp_path: Path) 
     finally:
         conn.close()
     assert len(found) == 1 and "cookie" in found[0].path[0].why and "authorization" not in found[0].path[0].why.split("missing")[1]
+
+
+def _why(findings, rule, anchor):
+    found = [f for f in _rule(findings, rule) if f.anchor == anchor]
+    assert len(found) == 1
+    return found[0], " ".join(h.why for h in found[0].path)
+
+
+def test_hrd008_account_root_with_unresolved_account_is_not_star(tmp_path: Path) -> None:
+    finding, text = _why(_run("kms_acct", tmp_path), "HRD008", "aws_kms_key.unres")
+    assert finding.confidence == "possible"
+    assert "principal *" not in text
+    assert "account principal, account unresolved" in text
+    assert "arn:aws:iam::${var.account_id}:role/kms-admin-*" in text
+
+
+def test_exp002_account_root_with_unresolved_account_is_not_service(tmp_path: Path) -> None:
+    finding, text = _why(_run("kms_acct", tmp_path), "EXP002", "aws_kms_key.unres")
+    assert finding.confidence == "possible"
+    assert "Service principal" not in text
+    assert "account principal, account unresolved" in text
+    assert "arn:aws:iam::${var.account_id}:role/kms-admin-*" in text
+
+
+def test_literal_star_principal_with_account_conditions_is_unchanged(tmp_path: Path) -> None:
+    _, text = _why(_run("kms_acct", tmp_path), "HRD008", "aws_kms_key.star")
+    assert "principal *" in text and "account unresolved" not in text
+
+
+def test_mixed_account_and_bare_unknown_principal_keeps_star_wording(tmp_path: Path) -> None:
+    finding, text = _why(_run("kms_mixed", tmp_path), "HRD008", "aws_kms_key.mixed")
+    assert finding.confidence == "possible"
+    assert "principal *" in text and "account unresolved" not in text
+
+
+def test_bare_unknown_principal_keeps_star_wording(tmp_path: Path) -> None:
+    finding, text = _why(_run("kms_bare", tmp_path), "HRD008", "aws_kms_key.bare")
+    assert finding.confidence == "possible"
+    assert "principal *" in text and "account unresolved" not in text
+
+
+def test_non_aws_principal_type_never_gets_account_wording(tmp_path: Path) -> None:
+    finding, text = _why(_run("kms_fed", tmp_path), "HRD008", "aws_kms_key.fed")
+    assert finding.confidence == "possible"
+    assert "account unresolved" not in text
