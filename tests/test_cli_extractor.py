@@ -76,7 +76,7 @@ def test_cli_risky_rules_and_dynamic_argument(tmp_path: Path) -> None:
 
 def test_cli_call_sliced_through_normal_anchor(tmp_path: Path, capsys) -> None:
     db = _sync("cli_script", tmp_path)
-    assert main(["slice", "--db", str(db), "cli.deploy.sh:4"]) == 0
+    assert main(["slice", "--db", str(db), "cli.deploy.sh:4", "--format", "xml"]) == 0
     out = capsys.readouterr().out
     root = ET.fromstring(out)
     target = root.find("target")

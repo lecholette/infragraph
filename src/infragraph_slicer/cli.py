@@ -397,7 +397,7 @@ def _add_slice_parser(subparsers: argparse._SubParsersAction) -> None:
         help="fail with exit 2 when the targets alone exceed --max-tokens (default: degrade to stubs)",
     )
     slice_parser.add_argument(
-        "--format", choices=("xml", "markdown", "json"), default="xml"
+        "--format", choices=("xml", "markdown", "json"), default="markdown"
     )
     slice_parser.add_argument(
         "--no-coverage", dest="no_coverage", action="store_true"

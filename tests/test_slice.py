@@ -39,7 +39,7 @@ def _copy_fixture(fixture: str, tmp_path: Path) -> Path:
 def test_slice_db_instance_includes_sg_and_subnet_group(tmp_path, capsys):
     db = _sync_fixture("open_sg_rds", tmp_path)
     capsys.readouterr()
-    assert main(["slice", "--db", str(db), "aws_db_instance.main"]) == 0
+    assert main(["slice", "--db", str(db), "aws_db_instance.main", "--format", "xml"]) == 0
     out = capsys.readouterr().out
     root = ET.fromstring(out)
     target = root.find("target")
@@ -124,7 +124,7 @@ def test_file_line_anchor_resolves_to_resource(tmp_path, capsys):
         ]
     finally:
         conn.close()
-    assert main(["slice", "--db", str(db), f"main.tf:{start_line}"]) == 0
+    assert main(["slice", "--db", str(db), f"main.tf:{start_line}", "--format", "xml"]) == 0
     root = ET.fromstring(capsys.readouterr().out)
     target = root.find("target")
     assert target is not None
@@ -232,7 +232,7 @@ def test_slice_module_chain_listener_xml_parses(tmp_path, capsys):
     db = _sync_fixture("module_chain", tmp_path)
     capsys.readouterr()
     anchor = "module.app.aws_lb_listener.https"
-    assert main(["slice", "--db", str(db), anchor]) == 0
+    assert main(["slice", "--db", str(db), anchor, "--format", "xml"]) == 0
     out = capsys.readouterr().out
     root = ET.fromstring(out)
     target = root.find("target")
