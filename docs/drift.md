@@ -17,7 +17,7 @@ Live mode makes exactly two calls, as argv lists with no shell, and nothing else
 
 You type `--account`. If the caller's account differs, the run stops with exit 2 and the IAM call is never made.
 The subprocess gets a scrubbed environment (PATH, HOME, the AWS credential/profile/region/SSO/CA variables);
-`AWS_ENDPOINT_URL*` is always stripped. Timeouts: 30s and 180s. Output over 64 MiB is refused. The permission
+`AWS_ENDPOINT_URL*` is always stripped. `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CA_BUNDLE` are kept, so an `endpoint_url` or `credential_process` in your own aws config is trusted exactly as it is for any aws command; the scrub does not defend against a hostile environment or home directory. A `--from` snapshot must carry all four lists (`UserDetailList`, `GroupDetailList`, `RoleDetailList`, `Policies`). Timeouts: 30s and 180s. Output over 64 MiB is refused. The permission
 needed is `iam:GetAccountAuthorizationDetails` (in SecurityAudit and ReadOnlyAccess).
 
 The raw response is saved to `<out>/drift-<account>.json`, mode 0600. It contains full policy text: treat it as
@@ -44,15 +44,16 @@ is `unresolved`, never `holds`.
 
 - 0: no drift and no live-only control failure.
 - 1: an identity is `drift` or `live-only`, a control fails live but not in source, or a control differs.
-- 2: could not run (missing aws CLI, auth error, AccessDenied, account mismatch, bad snapshot or source).
+- 2: could not run (missing aws CLI, auth error, AccessDenied, account mismatch, bad or truncated snapshot, JSON nested too deeply, bad source).
+- 3: no drift seen, but a live policy could not be read, so the account's state is unknown. Drift (1) wins over 3.
 
-`unresolved` and `code-only` alone exit 0 but mark the report INCOMPLETE (`"incomplete": true` in JSON), because a
+`unresolved` source values and `code-only` alone exit 0 but mark the report INCOMPLETE (`"incomplete": true` in JSON), because a
 clean exit with unresolved values is not a clean bill. JSON is `schema: 1`: account, snapshot.origin,
 incomplete, summary (per kind: match, drift, live_only, code_only, unresolved), items, controls, rules,
 unplaced, unattributed, exit.
 
 ## Limits
 
-- Group membership is not compared between source and live as a facet (it is used for the live controls).
+- Group membership is compared per user (facet `group:<name>`); a membership the source cannot resolve is `unresolved`.
 - Instance profiles, S3/KMS resource policies, security groups and SCPs are out of scope (v7.1).
 - If any source side is unresolved the item is `unresolved` even when the known part already differs.

@@ -33,7 +33,8 @@ def _region(arn: str) -> str:
 def _policy_text(doc: LivePolicyDoc | None) -> str:
     if doc is None or not doc.parsed or doc.raw is None:
         return _UNREADABLE
-    return json.dumps(doc.raw, sort_keys=True)
+    # live `${aws:username}` is IAM policy-variable text, not Terraform interpolation: escape it so it stays literal
+    return json.dumps(doc.raw, sort_keys=True).replace("${", "$${").replace("%{", "%%{")
 
 
 class _Writer:

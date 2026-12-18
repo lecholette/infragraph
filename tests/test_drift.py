@@ -333,3 +333,92 @@ resource "aws_iam_user_group_membership" "m" {
     rep = run(tmp_path, tf, live(users=[user], groups=[group]))
     bob = [c for c in rep.controls if c.identity == "user:bob" and c.rule == "ACC001"]
     assert bob and bob[0].source == "fails" and bob[0].live == "holds" and bob[0].relation == "differs"
+
+
+# ---- review round: principals, group membership, policy variables, dropped statements ----
+
+def _trust(principal: Any) -> dict[str, Any]:
+    return {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": principal, "Action": "sts:AssumeRole"}]}
+
+
+def test_bare_account_principal_equals_its_root_arn(tmp_path):
+    tf = PROVIDER + """
+resource "aws_iam_role" "app" {
+  name = "app"
+  assume_role_policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={AWS="222222222222"}, Action="sts:AssumeRole"}]})
+}
+"""
+    rep = run(tmp_path, tf, live([role(trust=_trust({"AWS": "arn:aws:iam::222222222222:root"}))]))
+    assert status(rep, "role", "app") == "match" and rep.exit_code == 0
+    rep = run(tmp_path, tf, live([role(trust=_trust({"AWS": "arn:aws:iam::333333333333:root"}))]))
+    assert status(rep, "role", "app", "trust") == "drift"  # a different account is still drift
+
+
+USER_TF = PROVIDER + """
+resource "aws_iam_user" "u" {
+  name = "u"
+}
+resource "aws_iam_group" "g" {
+  name = "g"
+}
+resource "aws_iam_group_membership" "m" {
+  name = "m"
+  users = [aws_iam_user.u.name]
+  group = aws_iam_group.g.name
+}
+"""
+
+
+def _user(groups: list[str]) -> dict[str, Any]:
+    return {"UserName": "u", "Path": "/", "Arn": f"arn:aws:iam::{ACCT}:user/u", "GroupList": groups}
+
+
+def _group() -> dict[str, Any]:
+    return {"GroupName": "g", "Path": "/", "Arn": f"arn:aws:iam::{ACCT}:group/g"}
+
+
+def test_group_membership_dropped_live_is_drift(tmp_path):
+    rep = run(tmp_path, USER_TF, live(users=[_user([])], groups=[_group()]))
+    assert status(rep, "user", "u", "group:g") == "code-only" and status(rep, "user", "u") == "drift"
+    assert rep.exit_code == 1
+
+
+def test_group_membership_added_live_is_live_only_drift(tmp_path):
+    rep = run(tmp_path, USER_TF, live(users=[_user(["g", "extra"])], groups=[_group()]))
+    assert status(rep, "user", "u", "group:extra") == "live-only" and rep.exit_code == 1
+
+
+def test_group_membership_match_and_unresolved(tmp_path):
+    rep = run(tmp_path, USER_TF, live(users=[_user(["g"])], groups=[_group()]))
+    assert status(rep, "user", "u") == "match" and rep.exit_code == 0
+    tf = USER_TF.replace("group = aws_iam_group.g.name", "group = var.g")
+    rep = run(tmp_path, tf, live(users=[_user(["g"])], groups=[_group()]))
+    assert status(rep, "user", "u", "group:g") == "unresolved" and status(rep, "user", "u") != "match"
+
+
+def test_live_policy_variable_is_not_terraform_interpolation(tmp_path):
+    tf = PROVIDER + TF_ROLE.split("resource \"aws_iam_role_policy\" \"s3\"")[0] + """
+resource "aws_iam_role_policy" "p" {
+  name = "p"
+  role = aws_iam_role.app.id
+  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Action="s3:GetObject", Resource="arn:aws:s3:::b/$${aws:username}/*"}]})
+}
+"""
+    doc = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/${aws:username}/*"}]}
+    rep = run(tmp_path, tf, live([role(inline={"p": doc})]))
+    assert status(rep, "role", "app") == "match"
+    assert not rep.incomplete and all(c.live == "holds" for c in rep.controls)
+
+
+def test_live_document_with_an_unreadable_statement_is_unresolved(tmp_path):
+    good = {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}
+    tf = PROVIDER + TF_ROLE.split("resource \"aws_iam_role_policy\" \"s3\"")[0] + """
+resource "aws_iam_role_policy" "p" {
+  name = "p"
+  role = aws_iam_role.app.id
+  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Action="s3:GetObject", Resource="*"}]})
+}
+"""
+    rep = run(tmp_path, tf, live([role(inline={"p": {"Version": "2012-10-17", "Statement": [good, "oops"]}})]))
+    assert status(rep, "role", "app", "inline:p") == "unresolved"
+    assert rep.exit_code == 3

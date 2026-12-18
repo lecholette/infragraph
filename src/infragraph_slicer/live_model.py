@@ -98,10 +98,17 @@ def _sub_list(entry: dict[str, Any], key: str, where: str) -> list[dict[str, Any
 def _decode_document(value: Any) -> Any:
     """URL-decode a string document (the API returns them encoded) and parse it; raise ValueError when unreadable."""
     if isinstance(value, str):
-        return json.loads(urllib.parse.unquote(value))
+        try:
+            return json.loads(urllib.parse.unquote(value))
+        except RecursionError:  # a document nested past the parser's limit is unreadable, not a crash
+            raise ValueError("document nested too deeply") from None
     if isinstance(value, (dict, list)):
         return value
     raise ValueError("unsupported document type")
+
+
+def _statement_count(raw: Any) -> int:
+    return len(raw) if isinstance(raw, list) else 1 if raw else 0
 
 
 def _doc(name: str, value: Any, account: str) -> LivePolicyDoc:
@@ -109,9 +116,12 @@ def _doc(name: str, value: Any, account: str) -> LivePolicyDoc:
         decoded = _decode_document(value)
     except (ValueError, TypeError):
         return LivePolicyDoc(name, (), False)
-    statements = tuple(parse_policy(decoded, {"file": f"live:{account}", "line": 1}))
-    if isinstance(decoded, dict) and "Statement" in decoded and not statements and decoded["Statement"]:
+    try:
+        statements = tuple(parse_policy(decoded, {"file": f"live:{account}", "line": 1}))
+    except RecursionError:
         return LivePolicyDoc(name, (), False)
+    if isinstance(decoded, dict) and "Statement" in decoded and len(statements) != _statement_count(decoded["Statement"]):
+        return LivePolicyDoc(name, (), False)  # a statement was dropped by the parser: the document is not fully read
     return LivePolicyDoc(name, statements, True, decoded)
 
 
@@ -185,8 +195,9 @@ def parse_snapshot(raw: Any, account: str | None = None) -> LiveSnapshot:
     """Validate and parse raw IAM JSON. `account` (if given) must equal the account the ARNs name."""
     if not isinstance(raw, dict):
         raise SnapshotError("snapshot must be a JSON object")
-    if not any(key in raw for key in _LIST_KEYS):
-        raise SnapshotError("not an IAM authorization-details document (no identity or policy lists)")
+    missing = [key for key in _LIST_KEYS if key not in raw]
+    if missing:  # real aws output always carries all four; a missing one would read as an empty account
+        raise SnapshotError(f"not a complete IAM authorization-details document (missing {', '.join(missing)})")
     accounts: set[str] = set()
     roles = tuple(_identity("role", e, accounts) for e in _entries(raw, "RoleDetailList"))
     users = tuple(_identity("user", e, accounts) for e in _entries(raw, "UserDetailList"))

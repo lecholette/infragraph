@@ -264,3 +264,25 @@ def test_endpoint_strip_holds_even_if_the_allowlist_were_widened(monkeypatch):
     monkeypatch.setattr(drift_live, "_ENV_PREFIX", ("AWS_",))
     env = scrubbed_env({"AWS_ENDPOINT_URL": "http://e", "AWS_ENDPOINT_URL_IAM": "http://e", "AWS_FOO": "x"})
     assert env == {"AWS_FOO": "x"}
+
+
+def test_snapshot_write_never_goes_through_a_hardlink(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious")
+    victim.chmod(0o644)
+    os.link(victim, out / "drift-111122223333.json")
+    write_snapshot({"UserDetailList": []}, out, "111122223333")
+    assert victim.read_text() == "precious" and stat.S_IMODE(victim.stat().st_mode) == 0o644
+    assert json.loads((out / "drift-111122223333.json").read_text()) == {"UserDetailList": []}
+    assert [p.name for p in out.iterdir()] == ["drift-111122223333.json"]  # no temp file left behind
+
+
+def test_deeply_nested_iam_output_is_a_run_error():
+    def runner(argv, env, timeout):
+        if argv[1] == "sts":
+            return 0, '{"Account": "111122223333"}', ""
+        return 0, "[" * 100000, ""
+    with pytest.raises(DriftRunError):
+        fetch_snapshot("111122223333", runner=runner, environ={})

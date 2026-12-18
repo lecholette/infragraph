@@ -28,8 +28,15 @@ _UNRESOLVED_FLAGS = (
 
 # ---- normalization (pure) ----
 
+_BARE_ACCOUNT = re.compile(r"^\d{12}$")
+
+
 def _norm_principal(p: tuple[str, str]) -> tuple[str, str]:
-    return ("AWS", "*") if p == ("*", "*") else p
+    if p == ("*", "*"):
+        return ("AWS", "*")
+    if p[0] == "AWS" and _BARE_ACCOUNT.match(p[1]):  # IAM stores a bare account id as the account root ARN
+        return ("AWS", f"arn:aws:iam::{p[1]}:root")
+    return p
 
 
 def _norm_condition(conditions: Any) -> str:
@@ -87,6 +94,13 @@ def _src_doc(statements: list[iam.Statement], attr_present: bool) -> Doc:
     return Doc(canon_policy(statements))
 
 
+def doc_item(kind: str, name: str, facet: str, src: Doc, live: Doc) -> Item | None:
+    status, why = compare_docs(src, live)
+    if status == MATCH:
+        return None
+    return Item(kind, name, facet, status, why, live_unknown=status == UNRESOLVED and not src.unresolved and bool(live.unresolved))
+
+
 def compare_docs(src: Doc, live: Doc) -> tuple[str, str]:
     if src.unresolved:  # never match on a value we could not read
         return UNRESOLVED, src.unresolved
@@ -116,6 +130,8 @@ class SrcIdentity:
     attached_unresolved: list[str] = field(default_factory=list)
     boundary: str | None = None
     boundary_unresolved: str = ""
+    groups: set[str] = field(default_factory=set)  # users only
+    groups_unresolved: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -209,6 +225,24 @@ def _inline_for(graph: _Graph, node: NodeRecord, out: SrcIdentity) -> None:
             out.inline[name] = _src_doc(graph.inline_policy_statements(node, block["policy"]) if "policy" in block else [], True)
 
 
+def _groups_for(graph: _Graph, node: NodeRecord, out: SrcIdentity) -> None:
+    """Source group memberships of a user, from aws_iam_group_membership and aws_iam_user_group_membership."""
+    for m in graph.nodes:
+        if m.kind != "resource" or m.type not in ("aws_iam_group_membership", "aws_iam_user_group_membership"):
+            continue
+        by_group = m.type == "aws_iam_group_membership"
+        users = graph._principal_nodes(m, "users" if by_group else "user", "aws_iam_user")
+        if node.id not in {u.id for u in users}:
+            continue
+        groups = graph._principal_nodes(m, "group" if by_group else "groups", "aws_iam_group")
+        raw = m.attrs.get("group" if by_group else "groups")
+        expected = len(raw) if isinstance(raw, list) else 1
+        names = [access._literal(graph, g, "name") for g in groups]
+        if len(groups) < expected or any(n is None for n in names):
+            out.groups_unresolved.append("group membership not resolved")
+        out.groups.update(n for n in names if n is not None)
+
+
 def _boundary_for(graph: _Graph, node: NodeRecord, account: str, out: SrcIdentity) -> None:
     if "permissions_boundary" not in node.attrs:
         return
@@ -244,6 +278,8 @@ def source_view(graph: _Graph, account: str) -> SourceView:
         _inline_for(graph, node, sid)
         _attached_for(graph, ag, node, account, sid)
         _boundary_for(graph, node, account, sid)
+        if ident.kind == "user":
+            _groups_for(graph, node, sid)
         key = (ident.kind, sid.name)
         if key in view.identities:  # two source resources claim one live name: not decidable
             view.identities[key].attached_unresolved.append("several source resources name this identity")
@@ -289,6 +325,7 @@ class Item:
     facet: str  # identity | path | trust | boundary | inline:<name> | attached:<arn> | document
     status: str
     detail: str = ""
+    live_unknown: bool = False  # the live side could not be read: the state of the account is unknown
 
 
 @dataclass(frozen=True)
@@ -327,7 +364,14 @@ class DriftReport:
             return 1
         if any(c.live == "fails" and c.source != "fails" for c in self.controls) or any(c.relation == "differs" for c in self.controls):
             return 1
+        if self.live_unknown:
+            return 3
         return 0
+
+    @property
+    def live_unknown(self) -> bool:
+        """The live side of something could not be read, so a clean result says nothing about it."""
+        return any(it.live_unknown for it in self.items) or any(c.live == "unresolved" for c in self.controls)
 
 
 def _set_compare(kind: str, name: str, prefix: str, src: set[str], live: set[str], unresolved: list[str]) -> list[Item]:
@@ -359,17 +403,17 @@ def _compare_identity(src: SrcIdentity, live: LiveIdentity) -> list[Item]:
         if src.trust is None:
             items.append(Item(kind, name, "trust", UNRESOLVED, "no trust policy in code"))
         else:
-            status, why = compare_docs(src.trust, _live_doc(live.trust))
-            if status != MATCH:
-                items.append(Item(kind, name, "trust", status, why))
+            if (it := doc_item(kind, name, "trust", src.trust, _live_doc(live.trust))) is not None:
+                items.append(it)
     live_inline = {d.name: d for d in live.inline}
     items += _set_compare(kind, name, "inline", set(src.inline), set(live_inline), src.inline_unresolved)
     for pname in sorted(set(src.inline) & set(live_inline)):
-        status, why = compare_docs(src.inline[pname], _live_doc(live_inline[pname]))
-        if status != MATCH:
-            items.append(Item(kind, name, f"inline:{pname}", status, why))
+        if (it := doc_item(kind, name, f"inline:{pname}", src.inline[pname], _live_doc(live_inline[pname]))) is not None:
+            items.append(it)
     live_att = {norm_arn(a.arn) for a in live.attached}
     items += _set_compare(kind, name, "attached", src.attached, live_att, src.attached_unresolved)
+    if kind == "user":
+        items += _set_compare(kind, name, "group", src.groups, set(live.groups), src.groups_unresolved)
     live_boundary = norm_arn(live.boundary) if live.boundary else None
     if src.boundary_unresolved:
         items.append(Item(kind, name, "boundary", UNRESOLVED, src.boundary_unresolved))
@@ -410,9 +454,10 @@ def compare(view: SourceView, snapshot: LiveSnapshot) -> list[Item]:
             out.append(Item("policy", arn, "identity", LIVE_ONLY, "present live, absent in code"))
         else:
             status, why = compare_docs(src_p.doc, _live_doc(live_p.document))
-            out.append(Item("policy", arn, "identity", status, why))
+            unknown = status == UNRESOLVED and not src_p.doc.unresolved
+            out.append(Item("policy", arn, "identity", status, why, live_unknown=unknown))
             if status != MATCH:
-                out.append(Item("policy", arn, "document", status, why))
+                out.append(Item("policy", arn, "document", status, why, live_unknown=unknown))
     return out
 
 

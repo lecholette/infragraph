@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -53,7 +54,7 @@ def scrubbed_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     out: dict[str, str] = {}
     for key, value in source.items():
         if key.startswith("AWS_ENDPOINT_URL"):
-            continue  # an endpoint override could send the credentials elsewhere
+            continue  # an endpoint override could send the credentials elsewhere (kept even if the allowlist widens)
         if key in _ENV_EXACT or key.startswith(_ENV_PREFIX):
             out[key] = value
     return out
@@ -148,7 +149,7 @@ def fetch_snapshot(
     out = _run(runner, iam_argv, env, iam_timeout)
     try:
         data = json.loads(out)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise DriftRunError("iam get-account-authorization-details did not return JSON") from None
     if not isinstance(data, dict):
         raise DriftRunError("iam get-account-authorization-details did not return a JSON object")
@@ -162,13 +163,15 @@ def write_snapshot(raw: dict[str, Any], out_dir: Path | str, account: str) -> Pa
     path = directory / f"drift-{account}.json"
     if path.is_symlink():
         raise DriftRunError(f"{path} is a symlink; refusing to write the snapshot through it")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    # write a fresh private file beside the target and rename it over the path: a hardlink or symlink planted at the
+    # path is replaced, never written through, and no other file's content or mode is touched
+    fd, tmp = tempfile.mkstemp(prefix=".drift-", suffix=".tmp", dir=directory)
     try:
-        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as handle:
-            fd = -1
             json.dump(raw, handle, indent=2, sort_keys=True)
-    finally:
-        if fd != -1:
-            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
     return path

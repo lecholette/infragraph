@@ -1,7 +1,7 @@
 """`drift` command: load source, get a live IAM snapshot (live read or --from file), compare, render, exit.
 
-Exit codes: 0 no drift and no live-only control failure, 1 drift or a live control failure, 2 could not run.
-`unresolved` and `code-only` alone exit 0 but set `incomplete`, which both renderings state first."""
+Exit codes: 0 no drift and no live-only control failure, 1 drift or a live control failure, 2 could not run, 3 no drift seen but a live policy was unreadable.
+`unresolved` source values and `code-only` alone exit 0 but set `incomplete`, which both renderings state first."""
 from __future__ import annotations
 
 import argparse
@@ -68,7 +68,7 @@ def render_json(report: DriftReport, origin: str) -> str:
 def render_markdown(report: DriftReport, origin: str) -> str:
     s = safe_inline
     lines = [f"# Drift: account {s(report.account)} ({origin} snapshot)", ""]
-    verdict = "DRIFT FOUND" if report.exit_code else "no drift found"
+    verdict = {0: "no drift found", 3: "UNKNOWN: a live policy could not be read"}.get(report.exit_code, "DRIFT FOUND")
     lines.append(f"Result: {verdict}." + (" INCOMPLETE: some values are unresolved, code-only or unplaced; that is not a clean bill." if report.incomplete else ""))
     lines += ["", "## Summary", "", "| kind | match | drift | live-only | code-only | unresolved |", "|---|---|---|---|---|---|"]
     for kind, row in report.summary().items():
@@ -107,6 +107,8 @@ def _read_snapshot_file(path: str) -> Any:
         return json.loads(p.read_text())
     except ValueError as exc:
         raise SnapshotError(f"snapshot is not valid JSON ({exc})") from None
+    except RecursionError:
+        raise SnapshotError("snapshot JSON is nested too deeply") from None
 
 
 def _open_source(source: str, load_db: LoadDb, tmp: Path) -> sqlite3.Connection | None:
@@ -138,7 +140,7 @@ def cmd(args: argparse.Namespace, load_db: LoadDb) -> int:
             path = drift_live.write_snapshot(raw, args.out, args.account)
             print(f"snapshot written (mode 0600, contains policy text): {safe_inline(path)}", file=sys.stderr)
             snapshot = parse_snapshot(raw, args.account)
-    except (drift_live.DriftRunError, SnapshotError, OSError) as exc:
+    except (drift_live.DriftRunError, SnapshotError, OSError, RecursionError) as exc:
         return _fail(str(exc))
     with tempfile.TemporaryDirectory() as tmpname:
         try:

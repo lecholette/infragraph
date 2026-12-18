@@ -230,3 +230,48 @@ def test_oversize_snapshot_file_is_refused(tmp_path, tree, capsys, monkeypatch):
     monkeypatch.setattr(drift_cmd, "MAX_SNAPSHOT_BYTES", 10)
     rc, _, err = drift([str(tree), "--from", str(write(tmp_path, snap(role())))], capsys)
     assert rc == 2 and "64 MiB" in err
+
+
+# ---- review round: crashes, truncated snapshots, unreadable live policy ----
+
+def test_deeply_nested_snapshot_is_exit_2_not_a_crash(tmp_path, tree, capsys):
+    deep = tmp_path / "deep.json"
+    deep.write_text('{"RoleDetailList": [], "x": ' + "[" * 100000)
+    rc, _, err = drift([str(tree), "--from", str(deep), "--account", ACCT], capsys)
+    assert rc == 2 and "Traceback" not in err
+
+
+def test_deeply_nested_policy_document_is_unreadable_not_a_crash(tmp_path, tree, capsys):
+    raw = snap(role())
+    raw["RoleDetailList"][0]["AssumeRolePolicyDocument"] = urllib.parse.quote('{"Statement":' + "[" * 3000 + "]" * 3000 + "}")
+    rc, out, err = drift([str(tree), "--from", str(write(tmp_path, raw)), "--json"], capsys)
+    assert rc == 3 and "Traceback" not in err  # unknown, never 0 (clean) or 1 (drift)
+    assert json.loads(out)["incomplete"] is True
+
+
+def test_snapshot_missing_an_identity_list_is_refused(tmp_path, tree, capsys):
+    for key in ("RoleDetailList", "UserDetailList", "GroupDetailList", "Policies"):
+        raw = snap(role())
+        del raw[key]
+        rc, _, err = drift([str(tree), "--from", str(write(tmp_path, raw)), "--account", ACCT], capsys)
+        assert rc == 2 and key in err, key
+
+
+def test_unreadable_live_policy_is_exit_3_not_clean(tmp_path, capsys):
+    root = tmp_path / "t"
+    root.mkdir()
+    (root / "main.tf").write_text(TF + '''
+resource "aws_iam_role_policy" "p" {
+  name = "p"
+  role = aws_iam_role.app.id
+  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Action="s3:GetObject", Resource="*"}]})
+}
+''')
+    raw = snap(role(inline={"p": "%7Bnot-json"}))
+    rc, out, _ = drift([str(root), "--from", str(write(tmp_path, raw)), "--json"], capsys)
+    assert rc == 3, out
+    assert json.loads(out)["exit"] == 3
+    # drift still wins over unknown
+    raw2 = snap(role(attached=(RO, ADMIN), inline={"p": "%7Bnot-json"}))
+    rc2, _, _ = drift([str(root), "--from", str(write(tmp_path, raw2, "s2.json"))], capsys)
+    assert rc2 == 1
