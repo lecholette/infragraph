@@ -8,17 +8,17 @@ half of an assume-role edge, yields POSSIBLE, never an absent edge or finding.
 from __future__ import annotations
 
 import enum
-import fnmatch
 import heapq
 import json
 import re
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import iam
+from . import arnmatch, iam
+from .arnmatch import Level
 from .safe_text import safe_inline
 from .verdict import _unresolved
 
@@ -34,12 +34,6 @@ ESCALATION_PATH = Path(str(resources.files(_RULES_PKG).joinpath("escalation.json
 
 class SchemaError(ValueError):
     pass
-
-
-class Level(enum.IntEnum):
-    NONE = 0
-    POSSIBLE = 1
-    CERTAIN = 2
 
 
 @dataclass(frozen=True)
@@ -150,7 +144,7 @@ def _resource_level(statement: iam.Statement) -> tuple[Level, str]:
         return Level.POSSIBLE, "resource unresolved"
     if statement.not_resources:
         return Level.POSSIBLE, "NotResource present"
-    if any(r.strip() == "*" for r in statement.resources):
+    if any(arnmatch.universal(arnmatch.selector(r)) for r in statement.resources):
         return Level.CERTAIN, ""
     return Level.POSSIBLE, "resource scoped or empty"
 
@@ -228,10 +222,20 @@ def _unresolved_policy(arn: str, gap: str) -> PolicyResolution:
     return PolicyResolution((stmt,), gap)
 
 
+def _aws_managed_arn(arn: str) -> str | None:
+    """The table key of an AWS managed policy ARN (`arn:aws:iam::aws:policy/<path>`), None for anything else."""
+    parts = arnmatch.parse_arn(arn)
+    if (parts is None or "${" in arn or parts.partition != "aws" or parts.service != "iam" or parts.region
+            or parts.account != "aws" or not parts.resource.startswith("policy/") or "*" in arn or "?" in arn):
+        return None
+    return AWS_MANAGED_PREFIX + parts.resource[len("policy/"):]
+
+
 def policy_statements_for_arn(arn: str) -> PolicyResolution:
-    if not arn.startswith(AWS_MANAGED_PREFIX):
+    key = _aws_managed_arn(arn)
+    if key is None:
         return _unresolved_policy(arn, "policy ARN is not an AWS managed policy; contents not resolved")
-    entry = _managed_table().get(arn)
+    entry = _managed_table().get(key)
     if entry is None:
         return _unresolved_policy(arn, "AWS managed policy not in the built-in table")
     entry = _check_keys(entry, {"statements", "approx", "comment"}, arn)
@@ -247,10 +251,7 @@ def policy_statements_for_arn(arn: str) -> PolicyResolution:
 MAX_DEPTH = 6
 MAX_CANDIDATES = 20
 IDENTITY_TYPES = {"aws_iam_role": "role", "aws_iam_user": "user", "aws_iam_group": "group"}
-_ARN_RE = re.compile(r"^arn:aws[a-z-]*:iam::([^:]*):(role|user)/(.*)$")
-_ROOT_RE = re.compile(r"^arn:aws[a-z-]*:iam::([^:]*):root$")
 _ACCOUNT_RE = re.compile(r"^\d{12}$")
-_INTERP_RE = re.compile(r"\$\{[^}]*\}")
 _PURE_REF_RE = re.compile(r"^\$\{\s*([^}]+?)\.(?:arn|unique_id)\s*\}$")
 _INLINE_TYPES = ("aws_iam_role_policy", "aws_iam_user_policy", "aws_iam_group_policy")
 
@@ -265,10 +266,17 @@ class Identity:
     name: str | None  # literal name, None when unresolved
     path: str | None  # "" or "a/b/"; None when the path is set but unresolved
     account: str | None  # 12-digit account when known
+    partition: str | None = "aws"  # None when the provider's region is set but not known
+    partition_assumed: bool = True  # `aws` only because no region says otherwise
 
     @property
     def full_name(self) -> str | None:
         return None if self.name is None or self.path is None else self.path + self.name
+
+    @cached_property
+    def target(self) -> arnmatch.Target:
+        return arnmatch.identity_target(self.kind, self.account, self.path, self.name, self.id,
+                                        self.partition, self.partition_assumed)
 
 
 @dataclass(frozen=True)
@@ -280,6 +288,8 @@ class Grant:
     line: int
     via: str
     approx: bool = False
+    scope: str = ""  # a resource policy's protected resource: the grant reaches only that node
+    scope_possible: bool = False  # the statement's Resource may or may not name that node
 
 
 @dataclass(frozen=True)
@@ -310,6 +320,7 @@ class Gap:
     value: str = ""  # literal the settle command would name (role name, ARN, bucket); "" when not known
     kind: str = ""  # role | user | bucket | key
     quiet: bool = False  # derived from statements that already read POSSIBLE; not a new unknown-value note
+    account: str = ""  # account the stack deploys to, when known (a bucket's owner for the settle command)
 
 
 @dataclass(frozen=True)
@@ -357,83 +368,132 @@ def _literal(graph: "_Graph", node: "NodeRecord", attr: str) -> str | None:
     return res.values[0]
 
 
-def _provider_account(graph: "_Graph", node: "NodeRecord") -> str | None:
-    """Account of the aws provider the node uses: its `provider = aws.<alias>` when set, else the default one
-    (deploy.effective_provider over the provider blocks of its module, else the root's); falls back to the single
-    owned account when exactly one is configured. None when the provider or its account is not known."""
+@dataclass(frozen=True)
+class ProviderFacts:
+    """What the aws provider a resource runs under says about its account and partition."""
+    account: str | None = None  # 12-digit account when known
+    region: str | None = None  # literal region when known
+    region_set: bool = False  # a region is configured (literal or not)
+
+    @property
+    def partition(self) -> tuple[str | None, bool]:
+        """(partition, assumed): assumed means no region is configured, so `aws` is only the default."""
+        if self.region is not None:
+            for prefix, part in (("us-gov-", "aws-us-gov"), ("cn-", "aws-cn"), ("us-isob-", "aws-iso-b"), ("us-iso-", "aws-iso")):
+                if self.region.startswith(prefix):
+                    return part, False
+            return "aws", False
+        return (None, False) if self.region_set else ("aws", True)
+
+
+def _provider_alias(raw: Any) -> tuple[bool, str | None]:
+    """(understood, alias) of a `provider = aws.<alias>` meta-argument."""
+    if raw is None:
+        return True, None
+    parts = str(raw).strip().removeprefix("${").removesuffix("}").strip().split(".")
+    if len(parts) != 2 or parts[0] != "aws" or not parts[1]:
+        return False, None
+    return True, parts[1]
+
+
+def _provider_of(graph: "_Graph", scope: str, alias: str | None) -> ProviderFacts:
+    """The aws provider (default, or the named alias) in force in module `scope`: the provider blocks written there,
+    else the one its module call passes down (`providers = { aws = aws.b }`), else the parent's default."""
     from . import deploy
 
-    raw = node.attrs.get("provider")
-    alias: str | None = None
-    if raw is not None:
-        parts = str(raw).strip().removeprefix("${").removesuffix("}").strip().split(".")
-        if len(parts) != 2 or parts[0] != "aws" or not parts[1]:
-            return None
-        alias = parts[1]
-    for scope in (node.module_path, ""):
+    blocks = [p for p in graph.nodes if p.kind == "provider" and p.type == "aws" and p.module_path == scope]
+    if blocks:
         entries = [
             {**{k: v for k, v in p.attrs.items() if k != "alias"}, "name": "aws", "file": p.file, "line": p.start_line,
              **({"alias": p.attrs["alias"]} if p.attrs.get("alias") else {})}
-            for p in graph.nodes
-            if p.kind == "provider" and p.type == "aws" and p.module_path == scope
+            for p in blocks
         ]
-        if entries:
-            eff = deploy.effective_provider(entries)
-            answer = eff["account"]
-            if alias is not None:
-                found = [a for a in eff.get("aliases", []) if a["alias"] == alias]
-                if len(found) != 1:
-                    return None
-                answer = found[0]["account"]
-            value = answer.get("value")
-            if isinstance(value, str) and _ACCOUNT_RE.match(value):
-                return value
-            return None
-    return None if alias is not None else (next(iter(graph.accounts)) if len(graph.accounts) == 1 else None)
+        eff = deploy.effective_provider(entries)
+        if alias is not None:
+            found = [a for a in eff.get("aliases", []) if a["alias"] == alias]
+            if len(found) != 1:
+                return ProviderFacts()
+            eff = found[0]
+        account, region = eff["account"].get("value"), eff["region"]
+        return ProviderFacts(
+            account if isinstance(account, str) and _ACCOUNT_RE.match(account) else None,
+            region.get("value") if isinstance(region.get("value"), str) else None,
+            "via" in region,
+        )
+    if scope == "":
+        if alias is not None:
+            return ProviderFacts()
+        return ProviderFacts(next(iter(graph.accounts)) if len(graph.accounts) == 1 else None)
+    parent = scope.rsplit(".module.", 1)[0] if ".module." in scope else ""
+    call = graph.by_id.get(scope)
+    if call is None or call.kind != "module":
+        return ProviderFacts()
+    mapping = call.attrs.get("providers")
+    if mapping is None:
+        return _provider_of(graph, parent, None) if alias is None else ProviderFacts()
+    key = "aws" if alias is None else f"aws.{alias}"
+    if not isinstance(mapping, dict) or key not in mapping:
+        return ProviderFacts()
+    parts = str(mapping[key]).strip().removeprefix("${").removesuffix("}").strip().split(".")
+    if parts == ["aws"]:
+        return _provider_of(graph, parent, None)
+    if len(parts) == 2 and parts[0] == "aws" and parts[1]:
+        return _provider_of(graph, parent, parts[1])
+    return ProviderFacts()
+
+
+def _provider_facts(graph: "_Graph", node: "NodeRecord") -> ProviderFacts:
+    """Per resource: its `provider` meta-argument, the module mapping and the provider blocks. Anything not
+    determinable has no account (so matches against it are POSSIBLE)."""
+    memo: dict[str, ProviderFacts] = graph.__dict__.setdefault("_provider_memo", {})
+    hit = memo.get(node.id)
+    if hit is None:
+        ok, alias = _provider_alias(node.attrs.get("provider"))
+        hit = memo[node.id] = _provider_of(graph, node.module_path, alias) if ok else ProviderFacts()
+    return hit
 
 
 def _identity(graph: "_Graph", node: "NodeRecord") -> Identity:
     path: str | None = "/"
     if "path" in node.attrs:
         path = _literal(graph, node, "path")
+    facts = _provider_facts(graph, node)
+    partition, assumed = facts.partition
     return Identity(
         id=node.id, kind=IDENTITY_TYPES[node.type], node=node, name=_literal(graph, node, "name"),
         path=None if path is None else ("" if path == "/" else path.strip("/") + "/"),
-        account=_provider_account(graph, node),
+        account=facts.account, partition=partition, partition_assumed=assumed,
     )
 
 
-def _name_regex(text: str) -> re.Pattern[str]:
-    parts = _INTERP_RE.split(text)
-    return re.compile("^" + ".*".join(re.escape(p) for p in parts) + "$")
+def _iam_principal_kind(text: str) -> str | None:
+    """`role` / `user` when the text is an IAM ARN of one (possibly with wildcards or interpolation), else None."""
+    parts = arnmatch.parse_arn(text)
+    if parts is None or parts.service != "iam":
+        return None
+    for kind in ("role", "user"):
+        if parts.resource.startswith(kind + "/"):
+            return kind
+    return None
 
 
 def arn_to_identity(ag: AccessGraph, arn: str) -> ArnResolution:
-    """Role/user ARN -> identities in the graph, matching account (when both sides know it) and name across ALL
-    stacks. Several candidates with an uncertain account, or an interpolated ARN, give POSSIBLE matches; more than
-    MAX_CANDIDATES possible matches is an overflow (the caller records a gap instead of edges)."""
-    m = _ARN_RE.match(arn.strip())
-    if not m:
+    """Role/user ARN -> identities in the graph, through the one matcher, across ALL stacks. A selector that is not
+    proven to name exactly one identity (interpolation, an identity with unknown account/path/name, several
+    candidates) gives POSSIBLE matches; more than MAX_CANDIDATES possible matches is an overflow (the caller records
+    a gap instead of edges)."""
+    sel = arnmatch.selector(arn)
+    kind = _iam_principal_kind(sel.text)
+    if kind is None:
         return ArnResolution()
-    acct, kind, tail = m.groups()
-    acct_unknown = "${" in acct or not _ACCOUNT_RE.match(acct)
-    interpolated = acct_unknown or "${" in tail
-    name_re = _name_regex(tail)
-    found: list[Identity] = []
+    found: list[tuple[Identity, Level]] = []
     for ident in ag.identities.values():
         if ident.kind != kind:
             continue
-        if ident.full_name is not None and not name_re.match(ident.full_name):
-            continue
-        if not acct_unknown and ident.account is not None and ident.account != acct:
-            continue
-        found.append(ident)
-    certain_account = (not acct_unknown) and all(i.account == acct for i in found)
-    uncertain = interpolated or (len(found) > 1 and not certain_account)
-    matches = [
-        ArnMatch(i, uncertain or i.full_name is None or (not acct_unknown and i.account is None and len(found) > 1))
-        for i in found
-    ]
+        level = arnmatch.match(sel, ident.target).level
+        if level is not Level.NONE:
+            found.append((ident, level))
+    matches = [ArnMatch(i, lv is not Level.CERTAIN) for i, lv in found]
     return ArnResolution(matches, sum(1 for x in matches if x.possible) > MAX_CANDIDATES)
 
 
@@ -460,6 +520,70 @@ def _managed_grants(att: "NodeRecord", arn: str) -> list[Grant]:
     return [Grant(s, att.id, att.file, att.start_line, f"{arn}", res.approx) for s in res.statements]
 
 
+def _customer_policies(graph: "_Graph", arn: str) -> list[tuple["NodeRecord", Level]]:
+    """aws_iam_policy resources the ARN may name, through the one matcher."""
+    sel = arnmatch.selector(arn)
+    out: list[tuple["NodeRecord", Level]] = []
+    for pol in graph.resources("aws_iam_policy"):
+        facts = _provider_facts(graph, pol)
+        path = _literal(graph, pol, "path") if "path" in pol.attrs else "/"
+        partition, assumed = facts.partition
+        target = arnmatch.policy_target(
+            facts.account, None if path is None else ("" if path == "/" else path.strip("/") + "/"),
+            _literal(graph, pol, "name"), pol.id, partition, assumed)
+        level = arnmatch.match(sel, target).level
+        if level is not Level.NONE:
+            out.append((pol, level))
+    return out
+
+
+def _possible_grants(grants: list[Grant], why: str) -> list[Grant]:
+    return [replace(g, statement=replace(g.statement, possible=True, unresolved_reason=g.statement.unresolved_reason or why))
+            for g in grants]
+
+
+def _managed_entry_grants(graph: "_Graph", role: "NodeRecord", item: Any) -> list[Grant]:
+    """One managed_policy_arns entry: a reference to an aws_iam_policy, an AWS managed policy ARN, a customer policy
+    ARN found in the inventory (through the matcher), or an unresolved grant. Nothing is dropped."""
+    refs = [t for t in graph.resolved_refs(role, item) if t.type == "aws_iam_policy"]
+    if refs:
+        return [g for pol in refs for g in _statement_grants(graph, pol, role, pol.id)]
+    res = graph.resolve_value(role, item)
+    if res.unresolved or not res.values or not all(isinstance(v, str) for v in res.values):
+        return [_unresolved_grant(role, "managed policy ARN not resolved")]
+    out: list[Grant] = []
+    for arn in (str(v) for v in res.values):
+        if _aws_managed_arn(arn) is not None:
+            out.extend(_managed_grants(role, arn))
+            continue
+        hits = _customer_policies(graph, arn)
+        if not hits:
+            out.extend(_managed_grants(role, arn))  # not in the inventory: an unresolved managed-policy grant
+        for pol, level in hits:
+            grants = _statement_grants(graph, pol, role, pol.id)
+            out.extend(grants if level is Level.CERTAIN else _possible_grants(grants, "managed policy ARN may name this policy"))
+    if len(res.values) > 1:
+        out = _possible_grants(out, "managed policy ARN has several candidates")
+    return out
+
+
+def _role_embedded_grants(graph: "_Graph", role: "NodeRecord") -> list[Grant]:
+    """What a role carries in its own block: managed_policy_arns entries and inline_policy blocks."""
+    out: list[Grant] = []
+    if "managed_policy_arns" in role.attrs:
+        raw = role.attrs["managed_policy_arns"]
+        for item in raw if isinstance(raw, list) else [raw]:
+            out.extend(_managed_entry_grants(graph, role, item))
+    if "inline_policy" in role.attrs:
+        raw = role.attrs["inline_policy"]
+        for block in raw if isinstance(raw, list) else [raw]:
+            stmts = graph.inline_policy_statements(role, block["policy"]) if isinstance(block, dict) and "policy" in block else []
+            if not stmts:
+                out.append(_unresolved_grant(role, "inline policy document not resolved"))
+            out.extend(Grant(st, st.source_node or role.id, st.file, st.line, role.id) for st in stmts)
+    return out
+
+
 def _owners(graph: "_Graph", principals: list["NodeRecord"], ag: AccessGraph) -> list[str]:
     out: list[str] = []
     for p in principals:
@@ -483,9 +607,8 @@ def _build_grants(graph: "_Graph", ag: AccessGraph) -> None:
                 give(owners, _statement_grants(graph, node))
             else:
                 ag.gaps.append(Gap(node.id, "policy principal not resolved", node.file, node.start_line, GapQuestion.ARN_UNRESOLVED))
-        elif node.type in IDENTITY_TYPES and node.type == "aws_iam_role":
-            for arn in graph._literal_candidates(node, ("managed_policy_arns",)):
-                give([node.id], _managed_grants(node, arn))
+        elif node.type == "aws_iam_role":
+            give([node.id], _role_embedded_grants(graph, node))
     by_att: dict[str, list["NodeRecord"]] = {}
     for policy_id, atts in graph._policy_attachments().items():
         for att in atts:
@@ -501,7 +624,7 @@ def _build_grants(graph: "_Graph", ag: AccessGraph) -> None:
             grants.extend(_statement_grants(graph, policy, att, policy.id))
         literals = graph._literal_candidates(att, ("policy_arn",))
         for arn in literals:
-            if arn.startswith(AWS_MANAGED_PREFIX):
+            if _aws_managed_arn(arn) is not None:
                 grants.extend(_managed_grants(att, arn))
             elif not policies:
                 grants.append(_unresolved_grant(att, "policy ARN is not an AWS managed policy; contents not resolved"))
@@ -512,58 +635,20 @@ def _build_grants(graph: "_Graph", ag: AccessGraph) -> None:
 
 # ---- assume-role edges ----
 
+def _operands(stmt: iam.Statement) -> tuple[list[arnmatch.Selector], bool]:
+    """The Resource operands of a statement as typed selectors: proven references first, then every resolved
+    string, never one instead of the other. The flag says an unresolved remainder exists."""
+    sels = [arnmatch.ref_selector(n) for n in dict.fromkeys(stmt.resolved_nodes)]
+    sels.extend(arnmatch.selector(r) for r in dict.fromkeys(stmt.resources) if r.strip())
+    return sels, stmt.resources_unknown or stmt.not_resources_unknown
+
+
 def _resource_level_for(stmt: iam.Statement, target: Identity) -> Level:
-    if stmt.resources_unknown or stmt.not_resources_unknown or stmt.not_resources:
-        return Level.POSSIBLE
-    best = Level.NONE
-    for res in stmt.resources:
-        res = res.strip()
-        if res == "*":
-            return Level.CERTAIN
-        m = _ARN_RE.match(res)
-        if not m and res.startswith("arn:"):
-            best = max(best, _wild_arn_level(res, target))
-            continue
-        if not m or m.group(2) != target.kind:
-            if "${" in res and res.startswith("arn:"):
-                best = max(best, Level.POSSIBLE)
-            continue
-        acct, _, tail = m.groups()
-        if "${" in acct or acct in ("", "*") or not _ACCOUNT_RE.match(acct):
-            acct_level = Level.CERTAIN if acct == "*" else Level.POSSIBLE
-        elif target.account is None:
-            acct_level = Level.POSSIBLE
-        else:
-            acct_level = Level.CERTAIN if acct == target.account else Level.NONE
-        if acct_level is Level.NONE:
-            continue
-        if target.full_name is None:
-            name_level = Level.POSSIBLE
-        elif _name_glob(tail, target.full_name):
-            name_level = Level.CERTAIN if "${" not in tail else Level.POSSIBLE
-        else:
-            continue
-        best = max(best, min(acct_level, name_level))
+    sels, unknown = _operands(stmt)
+    best = Level.POSSIBLE if unknown or stmt.not_resources else Level.NONE
+    for sel in sels:
+        best = max(best, arnmatch.match(sel, target.target).level)
     return best
-
-
-def _wild_arn_level(res: str, target: Identity) -> Level:
-    """An sts:AssumeRole Resource that is not the plain role/user form (`arn:aws:iam::123:*`, `arn:*:iam::...`): glob
-    it against the target's ARN. When the target's account or name is unresolved, any iam-shaped Resource is POSSIBLE."""
-    parts = res.split(":")
-    if len(parts) < 6 or not fnmatch.fnmatchcase("iam", parts[2]):
-        return Level.POSSIBLE if "${" in res and len(parts) < 6 else Level.NONE
-    if "${" in res:
-        return Level.POSSIBLE
-    if target.account is None or target.full_name is None:
-        return Level.POSSIBLE
-    arn = f"arn:aws:iam::{target.account}:{target.kind}/{target.full_name}"
-    return Level.CERTAIN if fnmatch.fnmatchcase(arn, res) else Level.NONE
-
-
-def _name_glob(pattern: str, name: str) -> bool:
-    pattern = _INTERP_RE.sub("*", pattern)
-    return fnmatch.fnmatchcase(name, pattern)
 
 
 @lru_cache(maxsize=8192)
@@ -575,6 +660,8 @@ def _assume_half(grants: list[Grant], target: Identity) -> tuple[Level, Evidence
     """Does this identity's own policy allow sts:AssumeRole on the target? Best level + evidence."""
     best, ev = Level.NONE, None
     for g in grants:
+        if g.scope:  # a resource policy's statement is about its own resource, not about assuming roles
+            continue
         cover = statement_covers_action(g.statement, "sts:AssumeRole")
         if cover is Level.NONE:
             continue
@@ -630,16 +717,19 @@ def _classify_principal(graph: "_Graph", ag: AccessGraph, role: "NodeRecord", pi
     out: list[_Source] = []
     for text in texts or []:
         text = text.strip()
-        root = _ROOT_RE.match(text)
+        parts = arnmatch.parse_arn(text)
         if text == "*":
             out.append(_Source("any", multi))
-        elif root or _ACCOUNT_RE.match(text):
-            acct = root.group(1) if root else text
+        elif (parts is not None and parts.service == "iam" and not parts.region and parts.resource == "root") or _ACCOUNT_RE.match(text):
+            acct = parts.account if parts is not None else text
             known = bool(_ACCOUNT_RE.match(acct))
             out.append(_Source("account", multi or not known, account=acct if known else None, text=text))
-        elif _ARN_RE.match(text) or (text.startswith("arn:") and "${" in text and ":iam::" in text):
+        elif _iam_principal_kind(text) is not None:
             r = arn_to_identity(ag, text)
-            out.append(_Source("arn", multi, identities=tuple(r.matches), text=text, overflow=r.overflow))
+            if not r.matches and "${" in text:  # an interpolated ARN that names nothing we hold: still some principal
+                out.append(_Source("unresolved", True, text=text))
+            else:
+                out.append(_Source("arn", multi, identities=tuple(r.matches), text=text, overflow=r.overflow))
         else:  # assumed-role / federated-user ARN, unique id, anything else: who it is is not known
             out.append(_Source("unresolved", True, text=text))
     return out
@@ -799,10 +889,27 @@ def _policy_owner(graph: "_Graph", node: "NodeRecord") -> "NodeRecord | None":
     return targets[0] if len(targets) == 1 else None
 
 
+def _protected_targets(graph: "_Graph", node: "NodeRecord", owner: "NodeRecord") -> list[arnmatch.Target]:
+    facts = _provider_facts(graph, owner)
+    partition, assumed = facts.partition
+    if node.type == "aws_s3_bucket_policy":
+        return arnmatch.bucket_targets(_literal(graph, owner, "bucket"), owner.id, partition, assumed)
+    return [arnmatch.kms_key_target(facts.account, facts.region, owner.id, None, partition, assumed)]
+
+
+def _identities_of(ag: AccessGraph, src: _Source) -> list[ArnMatch]:
+    """Who a Deny's principal reaches: named identities, or every identity when it is `*` / an account / unresolved."""
+    if src.kind in ("node", "arn"):
+        return list(src.identities)
+    return [ArnMatch(i, True) for i in ag.identities.values()
+            if i.kind != "group" and (src.kind != "account" or src.account is None or i.account in (None, src.account))]
+
+
 def _build_resource_policy_grants(graph: "_Graph", ag: AccessGraph) -> None:
-    """Allow statements of bucket/key policies that name a principal become extra grants of that identity, scoped
-    to the protected resource. Account-root and wildcard principals add nothing (they still need the identity half,
-    which is already counted); an ARN that cannot be pinned to one identity grants its candidates as POSSIBLE."""
+    """Statements of bucket/key policies that name a principal become extra grants of that identity, scoped to the
+    protected resource: the statement stays whole (effect, actions, Resource, NotResource, conditions), so a Deny
+    still reads as a Deny. Account-root and wildcard principals add nothing to an Allow (they still need the identity
+    half, which is already counted); an ARN that cannot be pinned to one identity grants its candidates as POSSIBLE."""
     for node in graph.nodes:
         if node.kind != "resource" or node.type not in RESOURCE_POLICIES:
             continue
@@ -812,15 +919,16 @@ def _build_resource_policy_grants(graph: "_Graph", ag: AccessGraph) -> None:
             is_bucket = node.type == "aws_s3_bucket_policy"
             bucket = (_literal(graph, owner, "bucket") if owner is not None else None) or _literal(graph, node, "bucket") if is_bucket else None
             ag.gaps.append(Gap(node.id, "resource policy not resolved", node.file, node.start_line,
-                               GapQuestion.RESOURCE_POLICY_UNRESOLVED, bucket or "", "bucket" if is_bucket else "key", True))
+                               GapQuestion.RESOURCE_POLICY_UNRESOLVED, bucket or "", "bucket" if is_bucket else "key", True,
+                               _provider_facts(graph, node).account or ""))
+        targets = _protected_targets(graph, node, owner) if owner is not None else []
         for raw, stmt in pairs:
-            if _effect_level(stmt) is Level.NONE:
+            is_deny = _is_deny(stmt)
+            if _effect_level(stmt) is Level.NONE and not is_deny:
                 continue
-            scoped = replace(
-                stmt, resources=[owner.id] if owner else [], resolved_nodes=[owner.id] if owner else [],
-                resources_unknown=owner is None, not_resources=[], not_resources_unknown=False,
-                possible=stmt.possible or owner is None,
-            )
+            scope = _scope_level(stmt, targets) if owner is not None else Level.POSSIBLE
+            if scope is Level.NONE:
+                continue  # its Resource names something else: proven not to apply to the protected resource
             pids = [pid for t, pid in raw.principals if str(t) in ("AWS", "*")]
             if raw.principals_unknown and not pids:
                 ag.gaps.append(Gap(node.id, "resource policy principal not resolved", stmt.file, stmt.line, GapQuestion.ARN_UNRESOLVED))
@@ -830,9 +938,10 @@ def _build_resource_policy_grants(graph: "_Graph", ag: AccessGraph) -> None:
                         ag.gaps.append(Gap(node.id, f"resource policy principal unresolved ({safe_inline(src.text, 160)})", stmt.file, stmt.line, GapQuestion.ARN_UNRESOLVED))
                     if src.overflow:
                         ag.gaps.append(Gap(node.id, f"resource policy principal {safe_inline(src.text, 160)} matches more than {MAX_CANDIDATES} identities", stmt.file, stmt.line, GapQuestion.ARN_UNRESOLVED))
-                    for m in src.identities:
-                        poss = src.possible or m.possible or stmt.principals_unknown or raw.principals_unknown
-                        g = Grant(replace(scoped, possible=scoped.possible or poss), node.id, stmt.file, stmt.line, node.id)
+                    for m in (_identities_of(ag, src) if is_deny else src.identities):
+                        poss = src.possible or m.possible or stmt.principals_unknown or raw.principals_unknown or owner is None
+                        g = Grant(replace(stmt, possible=stmt.possible or poss), node.id, stmt.file, stmt.line, node.id,
+                                  scope=owner.id if owner else "", scope_possible=scope is Level.POSSIBLE)
                         ag.grants.setdefault(m.identity.id, []).append(g)
 
 
@@ -902,8 +1011,9 @@ def _identity_matches(ag: AccessGraph, ident_id: str, catalog: tuple[EscalationE
         best: tuple[Level, tuple[Grant, ...], tuple[str, ...]] | None = None
         for g in grants:
             m = explain(entry, g.statement)
-            if m.level is not Level.NONE and (best is None or m.level > best[0]):
-                best = (m.level, (g,), m.matched_actions)
+            level = min(m.level, Level.POSSIBLE) if g.scope else m.level  # `Resource: *` there means that one resource
+            if level is not Level.NONE and (best is None or level > best[0]):
+                best = (level, (g,), m.matched_actions)
         if best is None and entry.requires:
             composed = _compose(entry, grants)
             if composed is not None:
@@ -1013,6 +1123,7 @@ class Entry:
     action: str
     possible: bool
     grant: Grant | None = field(default=None, compare=False)
+    is_ref: bool = False  # `resource` is a graph node id, not ARN text
 
 
 @dataclass(frozen=True)
@@ -1043,23 +1154,6 @@ class IdentityReach:
                 or any(h.possible for h in self.credential_hops.values()))
 
 
-def _glob(pattern: str, text: str) -> bool:
-    return fnmatch.fnmatchcase(text.lower(), _INTERP_RE.sub("*", pattern).lower())
-
-
-def entry_covered(entry: Entry, against: list[Entry]) -> bool:
-    """A certain entry is subtracted when a certain entry of the other side covers its resource and action."""
-    if entry.possible:
-        return False
-    for a in against:
-        if a.possible:
-            continue
-        if (a.resource == "*" or a.resource == entry.resource or _glob(a.resource, entry.resource)) and \
-                (a.action == "*" or _glob(a.action, entry.action)):
-            return True
-    return False
-
-
 def rank_adds(adds: list[Add]) -> list[Add]:
     return sorted(adds, key=lambda a: (TIERS[a.tier], a.resource, a.what))
 
@@ -1073,59 +1167,86 @@ def _entries(ag: AccessGraph, ident_id: str) -> list[Entry]:
         if _unresolved(s) and (s.actions_unknown or s.effect_unknown or not s.actions and not s.not_actions):
             out.append(Entry("?", "?", True, g))
             continue
-        keys = list(dict.fromkeys(s.resolved_nodes or s.resources)) or ["?"]
-        res_poss = _unresolved(s) or g.approx or s.resources_unknown or bool(s.not_resources) or not (s.resolved_nodes or s.resources)
-        for key in keys:
+        res_poss = _unresolved(s) or g.approx or bool(s.not_resources)
+        if g.scope:  # a resource policy's statement reaches the resource it is attached to, and nothing else
+            keys: list[tuple[str, bool]] = [(g.scope, True)]
+            res_poss = res_poss or g.scope_possible
+        else:
+            sels, unknown = _operands(s)
+            keys = [(x.ref, True) if x.kind is arnmatch.SelKind.REF else (x.text, False) for x in sels]
+            if unknown or not keys:
+                keys.append(("?", False))
+                res_poss = True
+        for key, is_ref in dict.fromkeys(keys):
             for action in s.actions or ["notaction:" + ",".join(s.not_actions)]:
-                out.append(Entry(key, action, res_poss or not s.actions, g))
+                out.append(Entry(key, action, res_poss or not s.actions or key == "?", g, is_ref))
     return out
 
 
-def _node_cover(stmt: iam.Statement, node: "NodeRecord", pattern_of: Any) -> Level:
-    """How well the statement's resource scope names this node: '*', a reference to it, or an ARN pattern."""
-    if stmt.resources_unknown or stmt.not_resources_unknown or stmt.not_resources:
-        return Level.POSSIBLE
-    best = Level.NONE
-    for res in stmt.resources:
-        res = res.strip()
-        if res == "*" or res == node.id:
-            return Level.CERTAIN
-        tail = pattern_of(res)
-        if tail is not None:
-            best = max(best, Level.POSSIBLE if "${" in res else Level.CERTAIN)
-        elif "${" in res:
-            best = max(best, Level.POSSIBLE)
-    if node.id in stmt.resolved_nodes:
-        return Level.CERTAIN
-    if not stmt.resources and stmt.actions_unknown:
-        return Level.POSSIBLE
+def entry_status(entry: Entry, against: list[Entry]) -> str:
+    """How `entry` stands against the entries of another identity: `covered` (proven inside one of them), `lacks`
+    (proven: a concrete (action, resource) it allows that no entry of the other identity can match) or `unknown`.
+    Only proven facts subtract anything; a spelling comparison of two wildcards never does."""
+    if entry.possible or entry.resource == "?" or entry.action == "?" or entry.action.startswith("notaction:"):
+        return "unknown"
+    ref = entry.is_ref
+    for a in against:
+        if a.possible or a.action.startswith("notaction:") or a.resource == "?":
+            continue
+        res_ok = (a.is_ref and ref and a.resource == entry.resource) or (
+            not a.is_ref and not ref and arnmatch.contains(a.resource, entry.resource))
+        if not a.is_ref and ref and a.resource.strip() == "*":
+            res_ok = True
+        if res_ok and arnmatch.contains(a.action, entry.action, fold=True):
+            return "covered"
+    w_act = arnmatch.witness(entry.action, fold=True)
+    w_res = ("\ue013" + entry.resource) if ref else arnmatch.witness(entry.resource)
+    for a in against:
+        if a.possible or a.resource == "?" or a.action in ("?",) or a.action.startswith("notaction:"):
+            return "unknown"
+        res_hit = (a.is_ref and ref and a.resource == entry.resource) or (
+            not a.is_ref and arnmatch.wild_match(a.resource, w_res))
+        if res_hit and arnmatch.wild_match(a.action, w_act, fold=True):
+            return "unknown"
+    return "lacks"
+
+
+def _targets_of(graph: "_Graph", node: "NodeRecord") -> list[arnmatch.Target]:
+    """Facts about a credential source or key as ARN targets, built once from the node and its provider."""
+    facts = _provider_facts(graph, node)
+    partition, assumed = facts.partition
+    name = _literal(graph, node, "name")
+    if node.type == "aws_secretsmanager_secret":
+        return arnmatch.secret_targets(name, facts.account, facts.region, node.id, partition, assumed)
+    if node.type == "aws_ssm_parameter":
+        return [arnmatch.ssm_target(name, facts.account, facts.region, node.id, partition, assumed)]
+    return [arnmatch.kms_key_target(facts.account, facts.region, node.id, None, partition, assumed)]
+
+
+def _scope_level(stmt: iam.Statement, targets: list[arnmatch.Target]) -> Level:
+    """How well the statement's Resource names the target: every operand through the one matcher."""
+    sels, unknown = _operands(stmt)
+    best = Level.POSSIBLE if unknown or stmt.not_resources else Level.NONE
+    if not sels and not unknown and stmt.actions_unknown:
+        best = Level.POSSIBLE
+    for sel in sels:
+        best = max(best, arnmatch.match(sel, targets).level)
     return best
 
 
 def _covering(graph: "_Graph", ag: AccessGraph, ident_id: str, node: "NodeRecord", actions: tuple[str, ...]
               ) -> tuple[Level, Grant | None]:
-    name = _literal(graph, node, "name")
-
-    def matcher(res: str) -> str | None:
-        if name is None:
-            return res  # name unknown: any ARN of this service could be it
-        if node.type == "aws_secretsmanager_secret":
-            tail = res.split(":", 6)[-1] if res.count(":") >= 6 else res
-            return res if _glob(tail, name) or _glob(tail, name + "-XXXXXX") else None
-        tail = res.split(":", 5)[-1] if res.count(":") >= 5 else res
-        want = "parameter" + (name if name.startswith("/") else "/" + name)
-        return res if _glob(tail, want) else None
-
+    targets = _targets_of(graph, node)
     best: tuple[Level, Grant | None] = (Level.NONE, None)
     for g in ag.grants.get(ident_id, []):
         s = g.statement
         act = max((statement_covers_action(s, a) for a in actions), default=Level.NONE)
         if act is Level.NONE:
             continue
-        if node.type == "aws_kms_key":
-            res = _node_cover(s, node, lambda r: r if _glob(r, "arn:aws:kms:x:x:key/x") else None)
+        if g.scope:
+            res = Level.NONE if g.scope != node.id else (Level.POSSIBLE if g.scope_possible else Level.CERTAIN)
         else:
-            res = _node_cover(s, node, matcher)
+            res = _scope_level(s, targets)
         lvl = min(act, res)
         if lvl is not Level.NONE and (_unresolved(s) or g.approx):
             lvl = Level.POSSIBLE
@@ -1194,22 +1315,34 @@ def _sensitive_ids(graph: "_Graph") -> frozenset[str]:
 
 def _compute_adds(graph: "_Graph", A: Identity, B: Identity, rA: IdentityReach, rB: IdentityReach
                   ) -> list[Add]:
+    """What B reaches that A is shown not to. A capability (an escalation id, a credential source) counts when A
+    does not have it; an (action, resource) entry counts unless it is proven inside one of A's, and reads possible
+    when that cannot be decided. A source whose capability is only possible does not prove a lack either."""
     cross = A.account is not None and B.account is not None and A.account != B.account
     sensitive = _sensitive_ids(graph)
     adds: list[Add] = []
     for eid, lvl in rB.escalations.items():
-        if eid not in rA.escalations:
+        have = rA.escalations.get(eid)
+        if have is None:
             adds.append(Add("escalation", eid, B.id, lvl is Level.POSSIBLE))
+        elif have is Level.POSSIBLE and lvl is Level.CERTAIN:
+            adds.append(Add("escalation", eid, B.id, True))
     for nid, hop in rB.credential_hops.items():
-        if nid not in rA.credential_hops:
-            adds.append(Add("sensitive", f"can obtain stored credentials in {safe_inline(nid, 120)}", nid, hop.possible, hop.grant))
+        have_hop = rA.credential_hops.get(nid)
+        if have_hop is None or (have_hop.possible and not hop.possible):
+            adds.append(Add("sensitive", f"can obtain stored credentials in {safe_inline(nid, 120)}", nid,
+                            hop.possible or have_hop is not None, hop.grant))
     seen: set[tuple[str, str]] = set()
     for e in rB.resources:
-        if entry_covered(e, rA.resources) or (e.resource, e.action) in seen:
+        if (e.resource, e.action) in seen:
+            continue
+        status = entry_status(e, rA.resources)
+        if status == "covered":
             continue
         seen.add((e.resource, e.action))
         tier = "sensitive" if e.resource in sensitive else "account" if cross else "other"
-        adds.append(Add(tier, f"{safe_inline(e.action, 80)} on {safe_inline(e.resource, 160)}", e.resource, e.possible, e.grant))
+        adds.append(Add(tier, f"{safe_inline(e.action, 80)} on {safe_inline(e.resource, 160)}", e.resource,
+                        e.possible or status == "unknown", e.grant))
     return rank_adds(adds)
 
 
@@ -1325,25 +1458,33 @@ _NO_COMMAND = {
 }
 
 
-def gap_cmd(question: GapQuestion, value: str, kind: str = "") -> tuple[str, ...] | None:
+def gap_cmd(question: GapQuestion, value: str, kind: str = "", account: str = "") -> tuple[str, ...] | None:
     """The only place a settle command is built: fixed argv template, one substituted value that must full-match an
-    anchored pattern. Anything else (empty, leading '-', URL, space, shell syntax, endpoint override) is None."""
+    anchored pattern. Anything else (empty, leading '-', URL, space, shell syntax, endpoint override) is None.
+    A bucket is named by the code's author, who may own it: the command is only built when the account that should
+    own it is known, and it pins that owner so a bucket owned by someone else is refused, not queried."""
     template = _TEMPLATES.get(question, {}).get(kind if kind in _TEMPLATES.get(question, {}) else "")
     if template is None:
         return None
     prefix, pattern, suffix = template
     if not isinstance(value, str) or value.startswith("-") or pattern.fullmatch(value) is None:  # pyright: ignore[reportUnnecessaryIsInstance]
         return None
+    if question is GapQuestion.RESOURCE_POLICY_UNRESOLVED and kind == "bucket":
+        if not isinstance(account, str) or not _ACCOUNT_RE.fullmatch(account):  # pyright: ignore[reportUnnecessaryIsInstance]
+            return None
+        suffix = ("--expected-bucket-owner", account)
     return prefix + (value,) + suffix
 
 
-def _no_cmd_reason(question: GapQuestion, value: str, kind: str) -> str:
+def _no_cmd_reason(question: GapQuestion, value: str, kind: str, account: str = "") -> str:
     if question in _NO_COMMAND:
         return _NO_COMMAND[question]
     if kind not in _TEMPLATES.get(question, {}) and "" not in _TEMPLATES.get(question, {}):
         return f"no read-only command applies to a {safe_inline(kind or 'unknown', 20)} here"
     if not value:
         return "the name is not a literal in the code (known only after apply); read it from the plan or state first"
+    if question is GapQuestion.RESOURCE_POLICY_UNRESOLVED and kind == "bucket" and not account:
+        return "the bucket owner is unknown (no account in the code), so a read could reach a bucket someone else owns; find the owning account first"
     return f"the value {safe_inline(value, 80)} is not a plain AWS name, so no command is built from it"
 
 
@@ -1399,7 +1540,7 @@ def _permission_gaps(graph: "_Graph", ag: AccessGraph) -> None:
                 add(ident, GapQuestion.MANAGED_POLICY_UNKNOWN, s.unresolved_reason or "managed policy not resolved", g, s.file[len("managed-policy:"):], "")
             elif s.unresolved_reason.startswith("policy ARN is not an AWS managed"):
                 node = graph.by_id.get(g.node_id)
-                arns = [a for a in graph._literal_candidates(node, ("policy_arn",)) if not a.startswith(AWS_MANAGED_PREFIX)] if node else []  # pyright: ignore[reportPrivateUsage]
+                arns = [a for a in graph._literal_candidates(node, ("policy_arn",)) if _aws_managed_arn(a) is None] if node else []  # pyright: ignore[reportPrivateUsage]
                 for arn in arns or [""]:
                     add(ident, GapQuestion.MANAGED_POLICY_UNKNOWN, s.unresolved_reason, g, arn, "")
             elif _unresolved(s) and not s.file.startswith("aws-managed:"):
@@ -1431,12 +1572,12 @@ def _on_path_ids(graph: "_Graph", ag: AccessGraph) -> tuple[set[str], dict[str, 
 
 def _record(graph: "_Graph", gap: Gap, on_path: bool) -> GapRecord:
     q = gap.question or GapQuestion.ARN_UNRESOLVED
-    cmd = gap_cmd(q, gap.value, gap.kind)
+    cmd = gap_cmd(q, gap.value, gap.kind, gap.account)
     needed = _NEEDED[q]
     if cmd is not None:
         evidence = f"{needed}: run {' '.join(cmd)} and compare it with the code"
     else:
-        evidence = f"{needed}: {_no_cmd_reason(q, gap.value, gap.kind)}"
+        evidence = f"{needed}: {_no_cmd_reason(q, gap.value, gap.kind, gap.account)}"
     return GapRecord(
         gap.identity, q, gap.why, evidence, cmd, gap.file, gap.line, on_path,
         f"{0 if on_path else 1}|{QUESTION_ORDER[q]:02d}|{gap.identity}|{gap.line}",
@@ -1485,6 +1626,7 @@ class GrowthItem:
     what: str
     resource: str = ""
     possible: bool = False
+    is_ref: bool = False  # `resource` is a graph node id
 
     @property
     def widens(self) -> bool:
@@ -1540,7 +1682,7 @@ def _growth_items(graph: "_Graph") -> tuple[dict[tuple[str, ...], GrowthItem], d
                 ents.append(e)
                 tier = "sensitive" if e.resource in sensitive else "account" if cross else "other"
                 put((aid, "resource", e.resource, e.action), GrowthItem(
-                    aid, "resource", tier, f"{safe_inline(e.action, 80)} on {safe_inline(e.resource, 160)}", e.resource, e.possible))
+                    aid, "resource", tier, f"{safe_inline(e.action, 80)} on {safe_inline(e.resource, 160)}", e.resource, e.possible, e.is_ref))
         if A.kind == "role":
             for W in workloads_for_role(graph, A.node):
                 for bid in rc.paths:
@@ -1563,7 +1705,11 @@ def reach_growth(base: "_Graph", head: "_Graph") -> list[GrowthItem]:
     for key, item in head_items.items():
         if key in base_items:
             continue
-        if item.kind == "resource" and entry_covered(Entry(item.resource, key[3], item.possible), base_entries.get(item.identity, [])):
-            continue
+        if item.kind == "resource":
+            status = entry_status(Entry(item.resource, key[3], item.possible, None, item.is_ref), base_entries.get(item.identity, []))
+            if status == "covered":
+                continue
+            if status == "unknown" and not item.possible:
+                item = replace(item, possible=True)
         out.append(item)
     return sorted(out, key=lambda i: (TIERS[i.tier], i.identity, i.kind, i.what))

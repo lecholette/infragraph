@@ -99,8 +99,11 @@ resource "aws_iam_role_policy_attachment" "adm" {
     assert any(h.line > 0 and h.file == "main.tf" for h in r[0].path[1:])
 
 
+PROV = 'provider "aws" { allowed_account_ids=["111122223333"] }\n'  # an ARN naming an account is only certain once the role's account is known
+
+
 def test_two_hop_chain_reports_on_caller(tmp_path):
-    tf = _role("a") + _role("b", '{AWS="arn:aws:iam::111122223333:role/a"}') + _policy("b", '["iam:AttachRolePolicy"]')
+    tf = PROV + _role("a") + _role("b", '{AWS="arn:aws:iam::111122223333:role/a"}') + _policy("b", '["iam:AttachRolePolicy"]')
     r = _acc(_run(tmp_path, tf))
     anchors = {f.anchor: f for f in r}
     assert set(anchors) == {"aws_iam_role.a", "aws_iam_role.b"}
@@ -217,7 +220,7 @@ resource "aws_iam_role_policy" "p" {
 
 def test_depth_cap_yields_possible_and_gap(tmp_path):
     names = [f"r{i}" for i in range(9)]
-    tf = _role(names[0])
+    tf = PROV + _role(names[0])
     for prev, cur in zip(names, names[1:]):
         tf += _role(cur, f'{{AWS="arn:aws:iam::111122223333:role/{prev}"}}')
     tf += _policy(names[-1], '["iam:PutRolePolicy"]')
@@ -233,7 +236,7 @@ def test_depth_cap_yields_possible_and_gap(tmp_path):
 # ---- pure functions ----
 
 def test_arn_to_identity_matches_by_name_and_account(tmp_path):
-    g, conn = _graph(tmp_path, _role("a") + _role("b"))
+    g, conn = _graph(tmp_path, PROV + _role("a") + _role("b"))
     try:
         ag = access.build_access_graph(g)
     finally:

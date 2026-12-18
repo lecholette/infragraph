@@ -745,6 +745,11 @@ class _Graph:
             }
         return self._statements.get(node_id, [])
 
+    def inline_policy_statements(self, node: NodeRecord, value: Any) -> list[iam.Statement]:
+        """Statements of a policy document written inside `node` (a role's inline_policy block), resolved like any other."""
+        ctx = iam.IamContext(set(self.by_id), None, node.file, node.start_line, node.id)
+        return [self._resolve_statement(s) for s in iam.parse_policy(value, ctx)]
+
     def _resolve_statement(self, statement: iam.Statement) -> iam.Statement:
         source = self.by_id.get(statement.source_node)
         if source is None:
@@ -1917,9 +1922,9 @@ def _foreign_principals(
 
 
 def _action_pattern_matches(pattern: str, target: str) -> bool:
-    import fnmatch
+    from infragraph_slicer.arnmatch import wild_match
 
-    return fnmatch.fnmatchcase(target.lower(), pattern.strip().lower())
+    return wild_match(pattern, target, fold=True)
 
 
 def _action_may_match(statement: iam.Statement, target: str, include_wildcard: bool = False) -> tuple[bool, bool]:

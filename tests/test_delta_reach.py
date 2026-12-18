@@ -156,3 +156,14 @@ def test_credential_hop_alone_sets_widening(tmp_path):
     assert p["findings_new"] == []
     assert any(i["kind"] == "credential" for i in p["reach_growth"])
     assert p["widening"] is True
+
+
+def test_entry_inside_a_wider_base_entry_is_not_growth_but_a_spelling_match_is_not_proof(tmp_path):
+    base = _db(tmp_path, "base", ACCT + LAMBDA + ROLE_A + _pol("base", '["s3:*"]', '"arn:aws:s3:::data/*"') + _pol("w", '["s3:GetObject"]', '"arn:aws:s3:::*/x"'))
+    head = _db(tmp_path, "head", ACCT + LAMBDA + ROLE_A + _pol("base", '["s3:*"]', '"arn:aws:s3:::data/*"') + _pol("w", '["s3:GetObject"]', '"arn:aws:s3:::*/x"')
+               + _pol("n", '["s3:GetObject"]', '"arn:aws:s3:::data/deep/*"') + _pol("c", '["s3:GetObject"]', '"arn:aws:s3:::Data/*"')
+               + _pol("u", '["s3:GetObject"]', '"arn:aws:s3:::d*/x"'))
+    got = {i["resource"]: i for i in _payload(base, head)["reach_growth"] if i["kind"] == "resource"}
+    assert "arn:aws:s3:::data/deep/*" not in got  # proven inside `data/*`
+    assert got["arn:aws:s3:::Data/*"]["possible"] is False  # case differs: proven not covered
+    assert got["arn:aws:s3:::d*/x"]["possible"] is True  # may or may not be inside `*/x`: not decided by spelling

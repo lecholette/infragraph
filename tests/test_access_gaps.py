@@ -22,7 +22,7 @@ ARN_OK = "arn:aws:iam::123456789012:policy/team-ro"
     (Q.PERMISSION_UNRESOLVED, "bob", "user", ("aws", "iam", "list-attached-user-policies", "--user-name", "bob")),
     (Q.MANAGED_POLICY_UNKNOWN, ARN_OK, "", ("aws", "iam", "get-policy", "--policy-arn", ARN_OK)),
     (Q.MANAGED_POLICY_UNKNOWN, "arn:aws:iam::aws:policy/Foo", "", ("aws", "iam", "get-policy", "--policy-arn", "arn:aws:iam::aws:policy/Foo")),
-    (Q.RESOURCE_POLICY_UNRESOLVED, "my-bucket.logs", "bucket", ("aws", "s3api", "get-bucket-policy", "--bucket", "my-bucket.logs")),
+    (Q.RESOURCE_POLICY_UNRESOLVED, "my-bucket.logs", "bucket", None),  # owner unknown: no command
     (Q.RESOURCE_POLICY_UNRESOLVED, "alias/app", "key", ("aws", "kms", "get-key-policy", "--key-id", "alias/app", "--policy-name", "default")),
     (Q.RESOURCE_POLICY_UNRESOLVED, "1234abcd-12ab-34cd-56ef-1234567890ab", "key",
      ("aws", "kms", "get-key-policy", "--key-id", "1234abcd-12ab-34cd-56ef-1234567890ab", "--policy-name", "default")),
@@ -41,7 +41,7 @@ HOSTILE = ["file:///etc/passwd", "https://x", "$(id)", "`id`", "-–endpoint-url
     (Q.MANAGED_POLICY_UNKNOWN, ""), (Q.RESOURCE_POLICY_UNRESOLVED, "bucket"), (Q.RESOURCE_POLICY_UNRESOLVED, "key"),
 ])
 def test_gap_cmd_refuses_hostile_values(question, kind, value):
-    assert access.gap_cmd(question, value, kind) is None
+    assert access.gap_cmd(question, value, kind, "123456789012") is None
 
 
 def test_gap_cmd_arn_pattern_and_no_template_questions():
@@ -157,7 +157,12 @@ resource "aws_s3_bucket_policy" "p" {
 }
 '''
     recs = [r for r in _records(_sync(tmp_path, tf)) if r.question is Q.RESOURCE_POLICY_UNRESOLVED]
-    assert recs and recs[0].settle_cmd == ("aws", "s3api", "get-bucket-policy", "--bucket", "data-bkt")
+    assert recs and recs[0].settle_cmd is None and "bucket owner is unknown" in recs[0].evidence_needed  # who owns data-bkt is not in the code
+    (tmp_path / "owned").mkdir()
+    owned = 'provider "aws" { allowed_account_ids = ["123456789012"] }\n' + tf
+    recs = [r for r in _records(_sync(tmp_path / "owned", owned)) if r.question is Q.RESOURCE_POLICY_UNRESOLVED]
+    assert recs and recs[0].settle_cmd == ("aws", "s3api", "get-bucket-policy", "--bucket", "data-bkt",
+                                           "--expected-bucket-owner", "123456789012")
 
 
 def test_on_path_gaps_sort_first(tmp_path):

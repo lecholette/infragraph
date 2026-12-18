@@ -246,11 +246,16 @@ def test_rank_tiers_are_ordered_and_stable():
     assert [a.tier for a in access.rank_adds(adds)] == ["escalation", "sensitive", "account", "other"]
 
 
-def test_entry_cover_subtracts_narrower_entries():
+def test_entry_status_subtracts_only_what_is_proven():
     a = [access.Entry("*", "s3:*", False)]
-    assert access.entry_covered(access.Entry("arn:aws:s3:::b/*", "s3:GetObject", False), a)
-    assert not access.entry_covered(access.Entry("*", "iam:PutRolePolicy", False), a)
-    assert not access.entry_covered(access.Entry("*", "s3:GetObject", True), [access.Entry("x", "s3:GetObject", False)])
+    assert access.entry_status(access.Entry("arn:aws:s3:::b/*", "s3:GetObject", False), a) == "covered"
+    assert access.entry_status(access.Entry("*", "iam:PutRolePolicy", False), a) == "lacks"
+    assert access.entry_status(access.Entry("*", "s3:GetObject", True), [access.Entry("x", "s3:GetObject", False)]) == "unknown"
+    # a wider spelling is not proof of containment: only a trailing `*`, `*` itself or a wildcard-free entry is
+    assert access.entry_status(access.Entry("arn:aws:s3:::*/x", "s3:GetObject", False), [access.Entry("*/x", "s3:*", False)]) == "unknown"
+    assert access.entry_status(access.Entry("arn:aws:s3:::b*", "s3:GetObject", False), [access.Entry("arn:aws:s3:::b*/x", "s3:*", False)]) == "lacks"
+    assert access.entry_status(access.Entry("arn:aws:s3:::b/*", "s3:Get*", False), [access.Entry("arn:aws:s3:::b/*", "s3:*", False)]) == "covered"
+    assert access.entry_status(access.Entry("arn:aws:s3:::b/x", "s3:GetObject", False), [access.Entry("arn:aws:s3:::B/*", "s3:*", False)]) == "lacks"
 
 
 def test_equal_reach_with_unresolved_source_side_is_possible_not_dropped(tmp_path):
@@ -283,4 +288,4 @@ resource "aws_s3_bucket_policy" "bp" {
 
 def test_possible_entry_never_covers():
     cover = [access.Entry("*", "*", True)]
-    assert not access.entry_covered(access.Entry("*", "s3:GetObject", False), cover)
+    assert access.entry_status(access.Entry("*", "s3:GetObject", False), cover) == "unknown"
