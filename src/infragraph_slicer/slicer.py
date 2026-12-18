@@ -210,6 +210,7 @@ class SliceResult:
     depth: int = 1
     max_tokens: int = 8000
     iam_statements: list[dict[str, Any]] = field(default_factory=list)
+    truncated_needed: int | None = None  # set when targets were degraded to stubs by the budget
 
 
 def token_cost(text: str) -> int:
@@ -349,7 +350,10 @@ class _SliceBuilder:
         conn: sqlite3.Connection,
         resolved: list[str],
         max_tokens: int,
+        strict_budget: bool = False,
     ) -> None:
+        self.strict_budget = strict_budget
+        self.truncated_needed: int | None = None
         self.node_map = _node_map(conn)
         self.resolved = resolved
         self.source_cache: dict[str, str] = {}
@@ -375,8 +379,17 @@ class _SliceBuilder:
         target_sources = {node_id: self.source_for(node_id) for node_id in self.resolved}
         required = sum(token_cost(text) for text in target_sources.values())
         if required > self.max_tokens:
-            raise BudgetOverflow(required, self.max_tokens)
-        self.remaining = self.max_tokens - required
+            if self.strict_budget:
+                raise BudgetOverflow(required, self.max_tokens)
+            # degrade: every target stays as a stub (address, file:line, refs); bodies are omitted
+            self.truncated_needed = required
+            self.remaining = 0
+            target_sources = {
+                node_id: f"# source omitted: slice budget (needs ~{required} tokens)"
+                for node_id in self.resolved
+            }
+        else:
+            self.remaining = self.max_tokens - required
         for node_id in self.resolved:
             node = self.node_map[node_id]
             self.targets.append(
@@ -678,10 +691,11 @@ def build_slice(
     anchors: list[str],
     depth: int = 1,
     max_tokens: int = 8000,
+    strict_budget: bool = False,
 ) -> SliceResult:
     """Build a bounded slice rooted at the given anchors."""
     resolved = _resolve_anchors(conn, anchors)
-    builder = _SliceBuilder(conn, resolved, max_tokens)
+    builder = _SliceBuilder(conn, resolved, max_tokens, strict_budget)
     builder.init_targets()
     builder.expand(depth)
     builder.attach_instances()
@@ -693,6 +707,7 @@ def build_slice(
         depth=depth,
         max_tokens=max_tokens,
         iam_statements=_collect_iam_statements(conn, resolved),
+        truncated_needed=builder.truncated_needed,
     )
 
 
@@ -740,6 +755,8 @@ def slice_payload(result: SliceResult) -> dict[str, Any]:
         "max_tokens": result.max_tokens,
         "targets": [_target_payload(t) for t in result.targets],
     }
+    if result.truncated_needed is not None:
+        payload["truncated"] = {"needed": result.truncated_needed}
     if result.iam_statements:
         payload["iam"] = result.iam_statements
     if not result.coverage.is_empty():
@@ -887,6 +904,8 @@ def render_xml(result: SliceResult) -> str:
         f'<infra_slice anchors="{_xml_attr(" ".join(result.anchors))}" '
         f'depth="{result.depth}" max_tokens="{result.max_tokens}">'
     )
+    if result.truncated_needed is not None:
+        lines.append(f'  <truncated needed="{result.truncated_needed}"/>')
     for target in result.targets:
         lines.extend(_xml_target_lines(target))
     if result.iam_statements:
@@ -977,6 +996,8 @@ def render_markdown(result: SliceResult) -> str:
         f"- depth: {result.depth}",
         f"- max_tokens: {result.max_tokens}",
     ]
+    if result.truncated_needed is not None:
+        lines.append(f"- truncated needed=~{result.truncated_needed} (bodies omitted; targets are stubs)")
     for target in result.targets:
         lines.extend(_md_target_lines(target))
     if result.iam_statements:

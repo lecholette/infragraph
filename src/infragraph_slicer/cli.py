@@ -33,6 +33,7 @@ from infragraph_slicer.slicer import (
     Coverage,
     build_slice,
     render_slice,
+    token_cost as slicer_token_cost,
 )
 from infragraph_slicer.tf_extractor import sync_root
 from infragraph_slicer.wa.cli import add_wa_parser, run_wa
@@ -347,6 +348,10 @@ def _add_slice_parser(subparsers: argparse._SubParsersAction) -> None:
     slice_parser.add_argument("--depth", type=int, default=1)
     slice_parser.add_argument("--max-tokens", dest="max_tokens", type=int, default=8000)
     slice_parser.add_argument(
+        "--strict-budget", action="store_true",
+        help="fail with exit 2 when the targets alone exceed --max-tokens (default: degrade to stubs)",
+    )
+    slice_parser.add_argument(
         "--format", choices=("xml", "markdown", "json"), default="xml"
     )
     slice_parser.add_argument(
@@ -552,10 +557,26 @@ def _cmd_slice(args: argparse.Namespace) -> int:
             list(args.anchors),
             depth=args.depth,
             max_tokens=args.max_tokens,
+            strict_budget=args.strict_budget,
         )
         if args.no_coverage:
             result.coverage = Coverage()
-        print(render_slice(result, args.format), end="")
+        text = render_slice(result, args.format)
+        print(text, end="")
+        if result.truncated_needed is not None:
+            needed = result.truncated_needed
+            print(
+                f"warning: slice truncated, targets are stubs (needs ~{needed} tokens)",
+                file=sys.stderr,
+            )
+            print(
+                f"rerun: infragraph-slicer slice --db {safe_inline(args.db)} "
+                f"{' '.join(safe_inline(a) for a in args.anchors)} "
+                f"--depth {args.depth} --format {safe_inline(args.format)} --max-tokens {needed}",
+                file=sys.stderr,
+            )
+            if slicer_token_cost(text) > args.max_tokens:
+                return 2  # even the stubs do not fit
         return 0
     except AnchorError as exc:
         _print_anchor_error(exc)
