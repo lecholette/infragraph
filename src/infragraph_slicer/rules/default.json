@@ -146,6 +146,13 @@
       "title": "aws CLI mutates a Terraform-managed resource out of band",
       "remediation": "Move the change into Terraform to prevent configuration drift.",
       "enabled": true
+    },
+    {
+      "id": "ACC001",
+      "severity": "high",
+      "title": "Identity can grant itself more access",
+      "remediation": "Remove the IAM write actions (policy attach/put, policy versions, trust updates, key creation, PassRole to compute) from this identity and from every role it can assume, or scope them to specific resources with a permissions boundary.",
+      "enabled": true
     }
   ]
 }

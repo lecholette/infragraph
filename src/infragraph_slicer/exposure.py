@@ -3027,6 +3027,14 @@ def _rule_cli006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
         out.append(_finding(meta, node.id, path))
 
 
+def _rule_acc001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
+    from infragraph_slicer import access
+
+    for res in access.escalation_results(graph):
+        path = [Hop(h.node, h.file, h.line, h.why) for h in res.path]
+        out.append(_finding(meta, res.identity.id, path, possible=res.possible))
+
+
 _RULES = {
     "EXP001": _rule_exp001,
     "EXP002": _rule_exp002,
@@ -3049,6 +3057,7 @@ _RULES = {
     "CLI004": _rule_cli004,
     "CLI005": _rule_cli005,
     "CLI006": _rule_cli006,
+    "ACC001": _rule_acc001,
 }
 
 

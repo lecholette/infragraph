@@ -289,7 +289,7 @@ EXPECTED_FIXTURE_RULES = {
     "public_s3_hardened": {"HRD007"},
     "open_sg_rds": {"EXP001", "HRD002", "HRD003", "HRD007"},
     "open_sg_rds_hardened": {"HRD007"},
-    "wildcard_iam": {"EXP004", "HRD004", "HRD007"},
+    "wildcard_iam": {"ACC001", "EXP004", "HRD004", "HRD007"},
     "wildcard_iam_hardened": {"HRD007"},
     "cross_account_trust": {"EXP003", "EXP005", "HRD007"},
     "cross_account_trust_hardened": {"HRD007"},
