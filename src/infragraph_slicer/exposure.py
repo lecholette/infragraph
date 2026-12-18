@@ -1941,22 +1941,31 @@ def _principal_account(principal_id: str) -> str | None:
 
 
 def _foreign_principals(
-    graph: _Graph, statement: iam.Statement
-) -> tuple[list[str], bool]:
+    graph: _Graph, statement: iam.Statement, role: NodeRecord
+) -> tuple[list[str], bool, bool]:
+    """(foreign principals, possible, ownership established). Our accounts are --account-id plus the role's own
+    account from the access graph's provider facts (the stack account in Terragrunt); with neither, who is foreign
+    cannot be told, and the finding says so instead of calling the account foreign."""
+    from . import access
+
     foreign: list[str] = []
     possible = False
+    own = set(graph.accounts)
+    role_account = access._provider_facts(graph, role).account  # pyright: ignore[reportPrivateUsage]
+    if role_account:
+        own.add(role_account)
     for ptype, pid in statement.principals:
         if ptype not in ("AWS", "*"):
             continue
         account = _principal_account(pid)
         if account is None:
             continue
-        if not graph.accounts or account not in graph.accounts:
+        if account not in own:
             foreign.append(pid)
     for account_arn in statement.account_arns:
         foreign.append(account_arn.display())
         possible = True
-    return foreign, possible
+    return foreign, possible, bool(own)
 
 
 def _action_pattern_matches(pattern: str, target: str) -> bool:
@@ -2028,7 +2037,7 @@ def _emit_exp003(
     allows, allows_possible = _trust_allows_assume(statement)
     if not allows or _has_concrete_trust_condition(statement):
         return
-    foreign, foreign_possible = _foreign_principals(graph, statement)
+    foreign, foreign_possible, owned = _foreign_principals(graph, statement, role)
     if not foreign:
         return
     path = [
@@ -2040,7 +2049,8 @@ def _emit_exp003(
                 + _condition_evidence(statement),
             ),
         ),
-        _hop(role, f"role {role.name} trusts a foreign account"),
+        _hop(role, f"role {role.name} trusts a foreign account" if owned
+             else f"role {role.name} trusts another account (account ownership not established: no --account-id and no provider account for the role)"),
     ]
     path.extend(_role_permission_hops(graph, role))
     anchor = _instance_address(role.id, label) if label else role.id

@@ -311,6 +311,7 @@ class GapQuestion(enum.Enum):
     ARN_UNRESOLVED = "arn_unresolved"  # which identity is this
     RESOURCE_POLICY_UNRESOLVED = "resource_policy_unresolved"  # bucket / key policy not readable
     WORKLOAD_ROLE_UNRESOLVED = "workload_role_unresolved"  # which role does this workload run as
+    ACCOUNT_UNRESOLVED = "account_unresolved"  # which account does this identity's stack deploy to
 
 
 @dataclass(frozen=True)
@@ -424,6 +425,27 @@ def _provider_alias(raw: Any) -> tuple[bool, str | None]:
 
 
 def _provider_of(graph: "_Graph", scope: str, alias: str | None) -> ProviderFacts:
+    """`_scope_provider`, with the account of a Terragrunt stack's own default provider taken from the one place that
+    decides it (coverage's deployment view, which also reads generate "provider" blocks and assume_role). Decided
+    value wins; a conflicting or unreadable one leaves the account unknown instead of guessing."""
+    facts = _scope_provider(graph, scope, alias)
+    if alias is not None:
+        return facts
+    from . import coverage
+
+    found = coverage.stack_account_of(graph, scope)
+    if found is None or found[0] != scope:
+        return facts
+    fact = found[1]
+    value = fact.get("value")
+    if isinstance(value, str) and _ACCOUNT_RE.match(value):
+        return replace(facts, account=value, instance=facts.instance or (scope, ""))
+    if "via" in fact:  # configured but conflicting / unresolved: not the parent's or --account-id's to fill in
+        return replace(facts, account=None)
+    return facts
+
+
+def _scope_provider(graph: "_Graph", scope: str, alias: str | None) -> ProviderFacts:
     """The aws provider (default, or the named alias) in force in module `scope`: the provider blocks written there,
     else the one its module call passes down (`providers = { aws = aws.b }`), else the parent's default."""
     from . import deploy
@@ -999,6 +1021,7 @@ def build_access_graph(graph: "_Graph") -> AccessGraph:
     for node in graph.nodes:
         if node.kind == "resource" and node.type in IDENTITY_TYPES:
             ag.identities[node.id] = _identity(graph, node)
+    _stack_account_gaps(graph, ag)
     _build_grants(graph, ag)
     _build_resource_policy_grants(graph, ag)
     _apply_denies(ag)
@@ -1007,6 +1030,22 @@ def build_access_graph(graph: "_Graph") -> AccessGraph:
     _permission_gaps(graph, ag)
     _link_workloads(graph, ag)
     return ag
+
+
+def _stack_account_gaps(graph: "_Graph", ag: AccessGraph) -> None:
+    """An identity in a Terragrunt stack whose account is still unknown after the stack's provider was read: say why,
+    so "may assume into another account" is a named unknown and not a silent one."""
+    from . import coverage
+
+    for ident in ag.identities.values():
+        if ident.account is not None:
+            continue
+        found = coverage.stack_account_of(graph, ident.node.module_path)
+        if found is None or "value" in found[1]:
+            continue
+        why = safe_inline(str(found[1].get("unresolved", "not decided")), 160)
+        ag.gaps.append(Gap(ident.id, f"account of its stack is not established ({why}); cross-account cannot be confirmed or ruled out",
+                           ident.node.file, ident.node.start_line, GapQuestion.ACCOUNT_UNRESOLVED, quiet=True))
 
 
 def _index_attached_policies(graph: "_Graph", ag: AccessGraph) -> None:
@@ -2005,6 +2044,7 @@ _TEMPLATES: dict[GapQuestion, dict[str, tuple[tuple[str, ...], re.Pattern[str], 
 
 _NO_COMMAND = {
     GapQuestion.ARN_UNRESOLVED: "which identity an ARN names cannot be asked of AWS; pin the ARN or the reference in the code",
+    GapQuestion.ACCOUNT_UNRESOLVED: "set allowed_account_ids (or assume_role.role_arn) on the stack's generated aws provider to one literal account",
 }
 
 
@@ -2045,6 +2085,7 @@ _NEEDED = {
     GapQuestion.ARN_UNRESOLVED: "which identity the ARN or reference names",
     GapQuestion.RESOURCE_POLICY_UNRESOLVED: "the resource policy of the bucket or key",
     GapQuestion.WORKLOAD_ROLE_UNRESOLVED: "which role this workload runs as",
+    GapQuestion.ACCOUNT_UNRESOLVED: "the account the identity's stack deploys to",
 }
 QUESTION_ORDER = {q: i for i, q in enumerate(GapQuestion)}
 

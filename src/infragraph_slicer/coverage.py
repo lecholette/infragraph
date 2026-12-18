@@ -205,8 +205,15 @@ def _access_gaps(graph: _Graph, stacks: "_Stacks") -> dict[str, Any]:
 class _Stacks:
     """Stack lookups by module id, by relative path and by the stack's terragrunt.hcl."""
 
-    def __init__(self, conn: sqlite3.Connection, nodes: dict[str, NodeRecord]) -> None:
-        self.path_of: dict[str, str] = {sid: path for path, sid in terragrunt.stack_paths(conn).items()}
+    def __init__(self, conn: sqlite3.Connection | None, nodes: dict[str, NodeRecord]) -> None:
+        if conn is not None:
+            self.path_of: dict[str, str] = {sid: path for path, sid in terragrunt.stack_paths(conn).items()}
+        else:  # from the loaded nodes: the stack module nodes carry their path in the stack metadata
+            self.path_of = {}
+            for sid, node in nodes.items():
+                meta = node.attrs.get(terragrunt.STACK_KEY) if node.kind == "module" and node.module_path == "" else None
+                if isinstance(meta, dict) and "path" in meta:
+                    self.path_of[sid] = str(meta["path"])
         self.by_hcl: dict[str, str] = {}
         for sid in self.path_of:
             node = nodes.get(sid)
@@ -415,7 +422,25 @@ def _stack_env(graph: _Graph, node: NodeRecord) -> tuple[tuple[str, dict[str, An
 def stack_deployments(conn: sqlite3.Connection, graph: _Graph | None = None, only: str | None = None) -> dict[str, dict[str, Any]]:
     """stack module id -> deployment view (effective provider account/region with provenance, state backend)."""
     graph = graph or _Graph(conn)
-    stacks = _Stacks(conn, graph.by_id)
+    return _deployments(graph, _Stacks(conn, graph.by_id), only)
+
+
+def stack_account_of(graph: _Graph, module_path: str) -> tuple[str, dict[str, Any]] | None:
+    """(stack module id, account fact) of the stack `module_path` lives in; None outside any stack.
+
+    The fact is the one coverage reports: `value` when decided, else `unresolved` (possibly with `candidates`).
+    Memoised on the graph."""
+    cache: dict[str, Any] | None = graph.__dict__.get("_stack_account_cache")
+    if cache is None:
+        stacks = _Stacks(None, graph.by_id)
+        cache = {"stacks": stacks, "account": {sid: dep["account"] for sid, dep in _deployments(graph, stacks, None).items()}}
+        graph.__dict__["_stack_account_cache"] = cache
+    sid = cache["stacks"].of_module_path(module_path)
+    fact = cache["account"].get(sid) if sid else None
+    return (sid, fact) if fact is not None else None
+
+
+def _deployments(graph: _Graph, stacks: _Stacks, only: str | None) -> dict[str, dict[str, Any]]:
     tf = _provider_entries(graph, stacks)
     out: dict[str, dict[str, Any]] = {}
     total = len(stacks.path_of)

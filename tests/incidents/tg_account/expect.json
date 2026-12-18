@@ -1,4 +1,4 @@
-{"pending": "account",
+{
  "findings": [
   {"rule": "ACC002", "anchor": "stack.live/dev/fn.aws_lambda_function.f", "confidence": "confirmed",
    "target_account": "222222222222", "present": true}
