@@ -1476,6 +1476,7 @@ class EscalationResult:
     reason: str = ""  # why the result is only possible, decided where the level is decided; "" when certain
     workloads: tuple[str, ...] = ()  # workloads that run as the escalating identity (bounded)
     workloads_omitted: int = 0
+    holder: Identity | None = None  # the identity whose own policy grants the entry; differs from `identity` across an assume chain
 
 
 MAX_WORKLOADS_NAMED = 5  # rendering only: workloads named on one ACC001 finding; the rest is a count
@@ -1701,7 +1702,7 @@ def escalation_results(graph: "_Graph") -> list[EscalationResult]:
                         *hops[1:])
             touched = {ident.id, rid} | {h.node for h in hops}
             results.append(EscalationResult(ident, entry, hops, possible, gaps_touching(graph, touched),
-                                            "; ".join(dict.fromkeys(reasons)) if possible else "", shown, omitted))
+                                            "; ".join(dict.fromkeys(reasons)) if possible else "", shown, omitted, ag.identities.get(rid)))
     return results
 
 

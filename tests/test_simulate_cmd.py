@@ -74,3 +74,32 @@ def test_hostile_name_has_no_simulate_cmd(tmp_path):
     tf = ACCT + ROLE.replace('"svc-a"', '"x y"')
     for f in _acc001(tmp_path, tf):
         assert "simulate_cmd" not in (f.to_dict().get("access") or {})
+
+
+CHAIN = '''
+resource "aws_iam_role" "ci" {
+  name = "ci"
+  assume_role_policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Service="ec2.amazonaws.com"}, Action="sts:AssumeRole"}]})
+}
+resource "aws_iam_role_policy" "ci" {
+  role = aws_iam_role.ci.id
+  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Action="sts:AssumeRole", Resource="arn:aws:iam::111122223333:role/admin"}]})
+}
+resource "aws_iam_role" "admin" {
+  name = "admin"
+  assume_role_policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={AWS="arn:aws:iam::111122223333:root"}, Action="sts:AssumeRole"}]})
+}
+resource "aws_iam_role_policy" "admin" {
+  role = aws_iam_role.admin.id
+  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Action="iam:PutRolePolicy", Resource="*"}]})
+}
+'''
+
+
+def test_escalation_through_an_assume_chain_names_the_role_that_holds_the_action(tmp_path):
+    """The settle line must test the role whose policy grants the action, not the one that merely reaches it."""
+    ci = [f for f in _acc001(tmp_path, ACCT + CHAIN) if f.anchor == "aws_iam_role.ci" and f.confidence == "confirmed"]
+    assert ci
+    for f in ci:
+        cmd = f.to_dict()["access"]["simulate_cmd"]
+        assert cmd[cmd.index("--policy-source-arn") + 1] == "arn:aws:iam::111122223333:role/admin"

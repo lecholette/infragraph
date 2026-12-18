@@ -29,7 +29,11 @@ packages = ["src/infragraph_slicer"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["perf: generates a large fixture and asserts a wall-clock bound; part of the normal run"]
+markers = [
+    "perf: generates a large fixture and asserts a wall-clock bound; part of the normal run",
+    "emulator: runs scripts/emulator_smoke.sh against a local AWS Emulator container; deselected by default, run with -m emulator",
+]
+addopts = "-m 'not emulator'"
 
 [tool.pyright]
 include = ["src", "tests"]

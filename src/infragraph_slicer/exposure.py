@@ -3342,7 +3342,7 @@ def _rule_acc001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for res in access.escalation_results(graph):
         path = [Hop(h.node, h.file, h.line, h.why) for h in res.path]
         finding = _finding(meta, res.identity.id, path, possible=res.possible, reason=res.reason)
-        sim = access.identity_simulate_cmd(res.identity, [*res.entry.requires, *res.entry.actions])
+        sim = access.identity_simulate_cmd(res.holder or res.identity, [*res.entry.requires, *res.entry.actions])
         if res.gaps or res.workloads or sim:
             finding.access = {"gaps": list(res.gaps), "workloads": list(res.workloads), "workloads_omitted": res.workloads_omitted}
             if sim:
