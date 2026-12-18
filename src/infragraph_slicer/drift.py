@@ -1,0 +1,483 @@
+"""Compare source (the synced Terraform graph) with a live IAM snapshot, offline, and re-run ACC001/ACC002 on the live data.
+
+Statuses per item: match | drift | live-only | code-only | unresolved. A source value that is not resolved is never
+`match`: the comparison says `unresolved`. Policy documents are compared semantically, so statement order,
+single-versus-list values and action case are not drift. Nothing here calls AWS.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import access, drift_overlay, exposure, iam
+from .exposure import NodeRecord, _Graph
+from .live_model import LiveIdentity, LivePolicyDoc, LiveSnapshot
+
+MATCH, DRIFT, LIVE_ONLY, CODE_ONLY, UNRESOLVED = "match", "drift", "live-only", "code-only", "unresolved"
+KINDS = ("role", "user", "group", "policy")
+CONTROL_RULES = ("ACC001", "ACC002")
+_ARN_TAIL = re.compile(r"^arn:[^:]*:iam::")
+_UNRESOLVED_FLAGS = (
+    "actions_unknown", "not_actions_unknown", "resources_unknown", "not_resources_unknown",
+    "principals_unknown", "not_principals_unknown", "conditions_unknown", "effect_unknown",
+)
+
+
+# ---- normalization (pure) ----
+
+def _norm_principal(p: tuple[str, str]) -> tuple[str, str]:
+    return ("AWS", "*") if p == ("*", "*") else p
+
+
+def _norm_condition(conditions: Any) -> str:
+    out: dict[str, dict[str, list[str]]] = {}
+    if isinstance(conditions, dict):
+        for op, body in conditions.items():
+            if not isinstance(body, dict):
+                out[str(op).lower()] = {"": [json.dumps(body, sort_keys=True)]}
+                continue
+            keys = out.setdefault(str(op).lower(), {})
+            for key, value in body.items():
+                vals = value if isinstance(value, list) else [value]
+                keys[str(key).lower()] = sorted({json.dumps(v, sort_keys=True) if not isinstance(v, str) else v for v in vals})
+    return json.dumps(out, sort_keys=True)
+
+
+def canon_statement(s: iam.Statement) -> str:
+    return json.dumps([
+        s.effect.lower(),
+        sorted({a.lower() for a in s.actions}), sorted({a.lower() for a in s.not_actions}),
+        sorted(set(s.resources)), sorted(set(s.not_resources)),
+        sorted({_norm_principal(p) for p in s.principals}), sorted({_norm_principal(p) for p in s.not_principals}),
+        _norm_condition(s.conditions),
+    ], sort_keys=True)
+
+
+def _stmt_unresolved(s: iam.Statement) -> bool:
+    return bool(s.possible or s.unresolved_reason or any(getattr(s, f) for f in _UNRESOLVED_FLAGS))
+
+
+def canon_policy(statements: list[iam.Statement] | tuple[iam.Statement, ...]) -> tuple[str, ...]:
+    return tuple(sorted(canon_statement(s) for s in statements))
+
+
+@dataclass(frozen=True)
+class Doc:
+    """A policy document for comparison: canonical statements, or why they cannot be compared."""
+    canon: tuple[str, ...] = ()
+    unresolved: str = ""
+
+
+def _live_doc(doc: LivePolicyDoc | None) -> Doc:
+    if doc is None:
+        return Doc(unresolved="document not readable in the snapshot")
+    if not doc.parsed:
+        return Doc(unresolved="live document could not be parsed")
+    return Doc(canon_policy(doc.statements))
+
+
+def _src_doc(statements: list[iam.Statement], attr_present: bool) -> Doc:
+    if not statements:
+        return Doc(unresolved="source document not resolved") if attr_present else Doc()
+    if any(_stmt_unresolved(s) for s in statements):
+        return Doc(unresolved="source document has unresolved values")
+    return Doc(canon_policy(statements))
+
+
+def compare_docs(src: Doc, live: Doc) -> tuple[str, str]:
+    if src.unresolved:  # never match on a value we could not read
+        return UNRESOLVED, src.unresolved
+    if live.unresolved:
+        return UNRESOLVED, live.unresolved
+    if src.canon == live.canon:
+        return MATCH, ""
+    return DRIFT, f"{len(src.canon)} statement(s) in code, {len(live.canon)} live"
+
+
+def norm_arn(arn: str) -> str:
+    return _ARN_TAIL.sub("", arn)
+
+
+# ---- source extraction ----
+
+@dataclass
+class SrcIdentity:
+    kind: str
+    name: str
+    node_id: str
+    path: str | None
+    trust: Doc | None = None
+    inline: dict[str, Doc] = field(default_factory=dict)
+    inline_unresolved: list[str] = field(default_factory=list)
+    attached: set[str] = field(default_factory=set)
+    attached_unresolved: list[str] = field(default_factory=list)
+    boundary: str | None = None
+    boundary_unresolved: str = ""
+
+
+@dataclass
+class SrcPolicy:
+    arn: str
+    node_id: str
+    doc: Doc
+
+
+@dataclass
+class SourceView:
+    identities: dict[tuple[str, str], SrcIdentity] = field(default_factory=dict)
+    policies: dict[str, SrcPolicy] = field(default_factory=dict)
+    unplaced: list[tuple[str, str]] = field(default_factory=list)  # (node id, why)
+    removed: set[str] = field(default_factory=set)  # node ids of the account's IAM, for the overlay
+    names: dict[str, tuple[str, str]] = field(default_factory=dict)  # node id -> (kind, name) of placed identities
+    unattributed: int = 0  # policy/attachment nodes whose principal could not be resolved
+
+
+def _policy_arn(graph: _Graph, pol: NodeRecord, account: str) -> tuple[str | None, str]:
+    facts = access._provider_facts(graph, pol)
+    name = access._literal(graph, pol, "name")
+    path: str | None = "/"
+    if "path" in pol.attrs:
+        path = access._literal(graph, pol, "path")
+    if facts.account is None or name is None or path is None:
+        return None, "policy name, path or account not resolved"
+    return f"{facts.account}:policy/{'' if path == '/' else path.strip('/') + '/'}{name}", ""
+
+
+def _attached_for(graph: _Graph, ag: access.AccessGraph, node: NodeRecord, account: str, out: SrcIdentity) -> None:
+    by_att: dict[str, list[NodeRecord]] = {}
+    for pid, atts in graph._policy_attachments().items():
+        for a in atts:
+            by_att.setdefault(a.id, []).append(graph.by_id[pid])
+    for att in graph._attachments():
+        if node.id not in {p.id for p in graph.direct_principals(att)}:
+            continue
+        policies = by_att.get(att.id, [])
+        literals = graph._literal_candidates(att, ("policy_arn",))
+        for pol in policies:
+            arn, why = _policy_arn(graph, pol, account)
+            if arn is None:
+                out.attached_unresolved.append(why)
+            else:
+                out.attached.add(arn)
+        for lit in literals:
+            out.attached.add(norm_arn(lit))
+        if not policies and not literals:
+            out.attached_unresolved.append("attached policy not resolved")
+    if node.type == "aws_iam_role" and "managed_policy_arns" in node.attrs:
+        raw = node.attrs["managed_policy_arns"]
+        for item in raw if isinstance(raw, list) else [raw]:
+            res = graph.resolve_value(node, item)
+            vals = [v for v in res.values if isinstance(v, str)]
+            refs = [t for t in graph.resolved_refs(node, item) if t.type == "aws_iam_policy"]
+            for pol in refs:
+                arn, why = _policy_arn(graph, pol, account)
+                if arn is None:
+                    out.attached_unresolved.append(why)
+                else:
+                    out.attached.add(arn)
+            if res.unresolved or (not vals and not refs):
+                if not refs:
+                    out.attached_unresolved.append("managed policy ARN not resolved")
+            elif not refs:
+                out.attached.update(norm_arn(v) for v in vals)
+
+
+def _inline_for(graph: _Graph, node: NodeRecord, out: SrcIdentity) -> None:
+    for pol in graph.nodes:
+        if pol.kind != "resource" or pol.type not in access._INLINE_TYPES:
+            continue
+        if node.id not in {p.id for p in graph.direct_principals(pol)}:
+            continue
+        name = access._literal(graph, pol, "name")
+        if name is None:
+            out.inline_unresolved.append("inline policy name not resolved")
+            continue
+        out.inline[name] = _src_doc(graph.statements(pol.id), "policy" in pol.attrs)
+    if node.type == "aws_iam_role" and "inline_policy" in node.attrs:
+        raw = node.attrs["inline_policy"]
+        for block in raw if isinstance(raw, list) else [raw]:
+            if not isinstance(block, dict):
+                out.inline_unresolved.append("inline_policy block not understood")
+                continue
+            name = block.get("name")
+            if not isinstance(name, str) or "${" in name:
+                out.inline_unresolved.append("inline_policy name not resolved")
+                continue
+            out.inline[name] = _src_doc(graph.inline_policy_statements(node, block["policy"]) if "policy" in block else [], True)
+
+
+def _boundary_for(graph: _Graph, node: NodeRecord, account: str, out: SrcIdentity) -> None:
+    if "permissions_boundary" not in node.attrs:
+        return
+    lit = access._literal(graph, node, "permissions_boundary")
+    if lit is not None:
+        out.boundary = norm_arn(lit)
+        return
+    pols = [t for t in graph.resolved_refs(node, node.attrs["permissions_boundary"]) if t.type == "aws_iam_policy"]
+    if len(pols) == 1:
+        arn, why = _policy_arn(graph, pols[0], account)
+        if arn:
+            out.boundary = arn
+            return
+        out.boundary_unresolved = why
+        return
+    out.boundary_unresolved = "permissions boundary not resolved"
+
+
+def source_view(graph: _Graph, account: str) -> SourceView:
+    ag = access.cached_access_graph(graph)
+    view = SourceView()
+    for ident in ag.identities.values():
+        if ident.account is None or (ident.account == account and ident.name is None):
+            why = "account not resolved" if ident.account is None else "name not resolved"
+            view.unplaced.append((ident.id, why))
+            continue
+        if ident.account != account:
+            continue
+        node = ident.node
+        sid = SrcIdentity(ident.kind, ident.name or "", node.id, ident.path)
+        if ident.kind == "role":
+            sid.trust = _src_doc(graph.statements(node.id), "assume_role_policy" in node.attrs) if "assume_role_policy" in node.attrs else None
+        _inline_for(graph, node, sid)
+        _attached_for(graph, ag, node, account, sid)
+        _boundary_for(graph, node, account, sid)
+        key = (ident.kind, sid.name)
+        if key in view.identities:  # two source resources claim one live name: not decidable
+            view.identities[key].attached_unresolved.append("several source resources name this identity")
+            continue
+        view.identities[key] = sid
+        view.names[node.id] = key
+        view.removed.add(node.id)
+    for pol in graph.resources("aws_iam_policy"):
+        facts = access._provider_facts(graph, pol)
+        if facts.account is None:
+            view.unplaced.append((pol.id, "account not resolved"))
+            continue
+        if facts.account != account:
+            continue
+        arn, why = _policy_arn(graph, pol, account)
+        view.removed.add(pol.id)
+        if arn is None:
+            view.unplaced.append((pol.id, why))
+            continue
+        view.policies[arn] = SrcPolicy(arn, pol.id, _src_doc(graph.statements(pol.id), "policy" in pol.attrs))
+    for node in graph.nodes:
+        if node.kind != "resource":
+            continue
+        if node.type in access._INLINE_TYPES or node.type in exposure.ATTACHMENT_PRINCIPAL_TYPES:
+            owners = {p.id for p in graph.direct_principals(node)}
+            if not owners:
+                view.unattributed += 1
+            elif owners <= view.removed:
+                view.removed.add(node.id)
+        elif node.type in ("aws_iam_group_membership", "aws_iam_user_group_membership"):
+            users = graph._principal_nodes(node, "users" if node.type == "aws_iam_group_membership" else "user", "aws_iam_user")
+            if users and {u.id for u in users} <= view.removed:
+                view.removed.add(node.id)
+    return view
+
+
+# ---- comparison ----
+
+@dataclass(frozen=True)
+class Item:
+    kind: str
+    name: str
+    facet: str  # identity | path | trust | boundary | inline:<name> | attached:<arn> | document
+    status: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class ControlRow:
+    rule: str
+    identity: str
+    live: str  # holds | fails | unresolved
+    source: str  # holds | fails | unresolved | absent
+    relation: str  # same | differs | unresolved
+
+
+@dataclass
+class DriftReport:
+    account: str
+    items: list[Item] = field(default_factory=list)
+    controls: list[ControlRow] = field(default_factory=list)
+    rules: dict[str, dict[str, str]] = field(default_factory=dict)
+    unplaced: list[tuple[str, str]] = field(default_factory=list)
+    unattributed: int = 0
+
+    def summary(self) -> dict[str, dict[str, int]]:
+        out = {k: {s: 0 for s in (MATCH, DRIFT, LIVE_ONLY, CODE_ONLY, UNRESOLVED)} for k in KINDS}
+        for it in self.items:
+            if it.facet == "identity":
+                out[it.kind][it.status] += 1
+        return out
+
+    @property
+    def incomplete(self) -> bool:
+        return bool(self.unplaced) or any(it.status in (UNRESOLVED, CODE_ONLY) for it in self.items) or any(
+            c.relation == "unresolved" for c in self.controls)
+
+    @property
+    def exit_code(self) -> int:
+        if any(it.facet == "identity" and it.status in (DRIFT, LIVE_ONLY) for it in self.items):
+            return 1
+        if any(c.live == "fails" and c.source != "fails" for c in self.controls) or any(c.relation == "differs" for c in self.controls):
+            return 1
+        return 0
+
+
+def _set_compare(kind: str, name: str, prefix: str, src: set[str], live: set[str], unresolved: list[str]) -> list[Item]:
+    items: list[Item] = []
+    for key in sorted(src | live):
+        if key in src and key in live:
+            continue
+        if key in live:  # present live only: a source value we could not read might be it
+            if unresolved:
+                items.append(Item(kind, name, f"{prefix}:{key}", UNRESOLVED, f"not in code, but code has unresolved entries ({unresolved[0]})"))
+            else:
+                items.append(Item(kind, name, f"{prefix}:{key}", LIVE_ONLY, "present live, absent in code"))
+        else:
+            items.append(Item(kind, name, f"{prefix}:{key}", CODE_ONLY, "in code, absent live"))
+    if unresolved and not live - src:
+        items.append(Item(kind, name, f"{prefix}:*", UNRESOLVED, unresolved[0]))
+    return items
+
+
+def _compare_identity(src: SrcIdentity, live: LiveIdentity) -> list[Item]:
+    kind, name = live.kind, live.name
+    items: list[Item] = []
+    live_path = "" if live.path == "/" else live.path.strip("/") + "/"
+    if src.path is None:
+        items.append(Item(kind, name, "path", UNRESOLVED, "path not resolved in code"))
+    elif src.path != live_path:
+        items.append(Item(kind, name, "path", DRIFT, "path differs"))
+    if kind == "role":
+        if src.trust is None:
+            items.append(Item(kind, name, "trust", UNRESOLVED, "no trust policy in code"))
+        else:
+            status, why = compare_docs(src.trust, _live_doc(live.trust))
+            if status != MATCH:
+                items.append(Item(kind, name, "trust", status, why))
+    live_inline = {d.name: d for d in live.inline}
+    items += _set_compare(kind, name, "inline", set(src.inline), set(live_inline), src.inline_unresolved)
+    for pname in sorted(set(src.inline) & set(live_inline)):
+        status, why = compare_docs(src.inline[pname], _live_doc(live_inline[pname]))
+        if status != MATCH:
+            items.append(Item(kind, name, f"inline:{pname}", status, why))
+    live_att = {norm_arn(a.arn) for a in live.attached}
+    items += _set_compare(kind, name, "attached", src.attached, live_att, src.attached_unresolved)
+    live_boundary = norm_arn(live.boundary) if live.boundary else None
+    if src.boundary_unresolved:
+        items.append(Item(kind, name, "boundary", UNRESOLVED, src.boundary_unresolved))
+    elif src.boundary != live_boundary:
+        items.append(Item(kind, name, "boundary", DRIFT, "permissions boundary differs"))
+    return items
+
+
+def _rollup(items: list[Item]) -> str:
+    if any(i.status in (DRIFT, LIVE_ONLY, CODE_ONLY) for i in items):
+        return DRIFT
+    if any(i.status == UNRESOLVED for i in items):
+        return UNRESOLVED
+    return MATCH
+
+
+def compare(view: SourceView, snapshot: LiveSnapshot) -> list[Item]:
+    out: list[Item] = []
+    live_idents = {(i.kind, i.name): i for i in snapshot.roles + snapshot.users + snapshot.groups}
+    for key in sorted(set(live_idents) | set(view.identities)):
+        kind, name = key
+        live, src = live_idents.get(key), view.identities.get(key)
+        if live is None:
+            out.append(Item(kind, name, "identity", CODE_ONLY, "in code, absent live"))
+        elif src is None:
+            note = f" ({len(view.unplaced)} source identity(ies) could not be placed in an account)" if view.unplaced else ""
+            out.append(Item(kind, name, "identity", LIVE_ONLY, "present live, absent in code" + note))
+        else:
+            facets = _compare_identity(src, live)
+            out.append(Item(kind, name, "identity", _rollup(facets)))
+            out.extend(facets)
+    live_pols = {norm_arn(p.arn): p for p in snapshot.policies}
+    for arn in sorted(set(live_pols) | set(view.policies)):
+        live_p, src_p = live_pols.get(arn), view.policies.get(arn)
+        if live_p is None:
+            out.append(Item("policy", arn, "identity", CODE_ONLY, "in code, absent live"))
+        elif src_p is None:
+            out.append(Item("policy", arn, "identity", LIVE_ONLY, "present live, absent in code"))
+        else:
+            status, why = compare_docs(src_p.doc, _live_doc(live_p.document))
+            out.append(Item("policy", arn, "identity", status, why))
+            if status != MATCH:
+                out.append(Item("policy", arn, "document", status, why))
+    return out
+
+
+# ---- controls ----
+
+def _control_states(findings: list[Any], names: dict[str, str]) -> dict[tuple[str, str], str]:
+    """(rule, label) -> fails | unresolved. ACC001 anchors are identities of the account (others are out of scope);
+    ACC002 anchors are workloads, labelled by node id. A finding is never dropped here, mitigated or not."""
+    out: dict[tuple[str, str], str] = {}
+    for f in findings:
+        if f.rule_id not in CONTROL_RULES:
+            continue
+        if f.rule_id == "ACC001":
+            label = names.get(f.anchor)
+            if label is None:
+                continue
+        else:
+            label = f"workload:{f.anchor}"
+        key = (f.rule_id, label)
+        if out.get(key) != "fails":
+            out[key] = "unresolved" if f.confidence == "possible" else "fails"
+    return out
+
+
+def controls(source_conn: sqlite3.Connection, overlay_conn: sqlite3.Connection, account: str, view: SourceView,
+             live_names: dict[str, tuple[str, str]]) -> tuple[list[ControlRow], dict[str, dict[str, str]]]:
+    src_labels = {nid: f"{k}:{n}" for nid, (k, n) in view.names.items()}
+    live_labels = {nid: f"{k}:{n}" for nid, (k, n) in live_names.items()}
+    src_state = _control_states(exposure.evaluate(source_conn, owned_accounts=[account]).findings, src_labels)
+    live_state = _control_states(exposure.evaluate(overlay_conn, owned_accounts=[account]).findings, live_labels)
+    placed = set(src_labels.values())
+    rows: list[ControlRow] = []
+    for rule, label in sorted(set(live_state) | set(src_state)):
+        live_s = live_state.get((rule, label), "holds")
+        in_source = label in placed or label.startswith("workload:")
+        src_s = src_state.get((rule, label), "holds" if in_source else "absent")
+        if "unresolved" in (live_s, src_s):
+            relation = "unresolved"
+        elif live_s == src_s or (live_s == "holds" and src_s == "absent"):
+            relation = "same"
+        else:
+            relation = "differs"
+        rows.append(ControlRow(rule, label, live_s, src_s, relation))
+    rules: dict[str, dict[str, str]] = {}
+    for rule in CONTROL_RULES:
+        mine = [r for r in rows if r.rule == rule]
+        live_all = "fails" if any(r.live == "fails" for r in mine) else "unresolved" if any(r.live == "unresolved" for r in mine) else "holds"
+        rel = "differs" if any(r.relation == "differs" for r in mine) else "unresolved" if any(r.relation == "unresolved" for r in mine) else "same"
+        rules[rule] = {"live": live_all, "relation": rel}
+    return rows, rules
+
+
+def run(source_conn: sqlite3.Connection, snapshot: LiveSnapshot, account: str | None = None) -> DriftReport:
+    """Compare source with a parsed live snapshot, offline. `account` defaults to the snapshot's."""
+    account = account or snapshot.account
+    graph = _Graph(source_conn, {account})
+    view = source_view(graph, account)
+    report = DriftReport(account, compare(view, snapshot), unplaced=sorted(view.unplaced), unattributed=view.unattributed)
+    reuse = {key: sid.node_id for key, sid in view.identities.items()}
+    overlay = drift_overlay.build_overlay(source_conn, snapshot, view.removed, reuse)
+    try:
+        ids = {nid: key for key, nid in reuse.items()}
+        for row in overlay.execute("SELECT id, type, name FROM nodes WHERE module_path = ? AND type IN ('aws_iam_role','aws_iam_user','aws_iam_group')", (drift_overlay.LIVE_SCOPE,)):
+            ids.setdefault(row["id"], (row["type"].removeprefix("aws_iam_"), row["name"]))
+        report.controls, report.rules = controls(source_conn, overlay, account, view, ids)
+    finally:
+        overlay.close()
+    return report

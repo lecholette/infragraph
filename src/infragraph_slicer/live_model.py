@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .iam import Statement, parse_policy
@@ -24,6 +24,7 @@ class LivePolicyDoc:
     name: str
     statements: tuple[Statement, ...]
     parsed: bool  # False when the text could not be read: the document is unresolved, not empty
+    raw: Any = field(default=None, compare=False, hash=False, repr=False)  # the decoded document, for the overlay
 
 
 @dataclass(frozen=True)
@@ -111,7 +112,7 @@ def _doc(name: str, value: Any, account: str) -> LivePolicyDoc:
     statements = tuple(parse_policy(decoded, {"file": f"live:{account}", "line": 1}))
     if isinstance(decoded, dict) and "Statement" in decoded and not statements and decoded["Statement"]:
         return LivePolicyDoc(name, (), False)
-    return LivePolicyDoc(name, statements, True)
+    return LivePolicyDoc(name, statements, True, decoded)
 
 
 def _arn_account(arn: str, where: str) -> str:
