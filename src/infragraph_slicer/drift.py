@@ -364,8 +364,8 @@ class DriftReport:
             return 1
         if any(c.live == "fails" and c.source != "fails" for c in self.controls) or any(c.relation == "differs" for c in self.controls):
             return 1
-        if self.live_unknown:
-            return 3
+        if self.live_unknown or any(it.status == UNRESOLVED for it in self.items):
+            return 3  # unresolved never reads as clean: a value we could not compare may hide a live-only grant
         return 0
 
     @property

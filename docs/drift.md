@@ -45,9 +45,9 @@ is `unresolved`, never `holds`.
 - 0: no drift and no live-only control failure.
 - 1: an identity is `drift` or `live-only`, a control fails live but not in source, or a control differs.
 - 2: could not run (missing aws CLI, auth error, AccessDenied, account mismatch, bad or truncated snapshot, JSON nested too deeply, bad source).
-- 3: no drift seen, but a live policy could not be read, so the account's state is unknown. Drift (1) wins over 3.
+- 3: no drift seen, but something could not be compared (a live policy could not be read, or a source value is unresolved), so the account's state is unknown. Drift (1) wins over 3.
 
-`unresolved` source values and `code-only` alone exit 0 but mark the report INCOMPLETE (`"incomplete": true` in JSON), because a
+`code-only` alone exits 0 but marks the report INCOMPLETE; `unresolved` exits 3 (`"incomplete": true` in JSON), because a
 clean exit with unresolved values is not a clean bill. JSON is `schema: 1`: account, snapshot.origin,
 incomplete, summary (per kind: match, drift, live_only, code_only, unresolved), items, controls, rules,
 unplaced, unattributed, exit.

@@ -131,7 +131,7 @@ def test_unresolved_source_value_is_never_match(tmp_path):
     rep = run(tmp_path, tf, good_live())
     assert status(rep, "role", "app", "inline:s3") == "unresolved"
     assert status(rep, "role", "app") == "unresolved"
-    assert rep.exit_code == 0 and rep.incomplete
+    assert rep.exit_code == 3 and rep.incomplete
 
 
 def test_unresolved_guard_mutation(tmp_path, monkeypatch):
@@ -146,7 +146,7 @@ def test_unresolved_inline_name_does_not_make_live_extra_look_live_only(tmp_path
     tf = PROVIDER + TF_ROLE.replace('  name = "s3"\n', '  name = var.n\n')
     rep = run(tmp_path, tf, good_live())
     assert status(rep, "role", "app", "inline:s3") == "unresolved"
-    assert rep.exit_code == 0
+    assert rep.exit_code == 3
 
 
 def test_code_only_and_live_only_identities(tmp_path):

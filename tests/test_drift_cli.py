@@ -110,12 +110,12 @@ def test_live_only_selfgrant_role_is_a_live_control_failure_exit_1(tmp_path, tre
     assert any(c["rule"] == "ACC001" and c["identity"] == "role:ops" and c["live"] == "fails" for c in p["controls"])
 
 
-def test_unresolved_source_exits_0_but_says_incomplete(tmp_path, capsys):
+def test_unresolved_source_exits_3_and_says_incomplete(tmp_path, capsys):
     root = tmp_path / "t"
     root.mkdir()
     (root / "main.tf").write_text(TF.replace('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Service="ec2.amazonaws.com"}, Action="sts:AssumeRole"}]})', "var.trust"))
     rc, out, _ = drift([str(root), "--from", str(write(tmp_path, snap(role())))], capsys)
-    assert rc == 0
+    assert rc == 3
     assert "INCOMPLETE" in out and "unresolved role app" in out
     assert "match role app" not in out
 
