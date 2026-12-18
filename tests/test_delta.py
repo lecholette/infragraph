@@ -164,3 +164,57 @@ def test_delta_refuses_stale_db(tmp_path: Path, capsys) -> None:
     err = capsys.readouterr().err
     assert "StaleSnapshotError" in err
     assert "hint: rerun infragraph-slicer sync" in err
+
+
+def _tree(root: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return root
+
+
+BUCKET = 'resource "aws_s3_bucket" "a" {\n  bucket = "a"\n}\n'
+SG_BASE = (
+    'resource "aws_security_group" "app" {\n  name = "acme-app"\n}\n\n'
+    'resource "aws_security_group_rule" "in" {\n  type = "ingress"\n'
+    "  security_group_id = aws_security_group.app.id\n  from_port = 443\n  to_port = 443\n"
+    '  protocol = "tcp"\n  cidr_blocks = %s\n}\n'
+)
+
+
+def test_unparseable_head_file_is_exit_2_and_names_the_file(tmp_path: Path, capsys) -> None:
+    base = _db_for(_tree(tmp_path / "b", {"main.tf": BUCKET, "ok.tf": BUCKET.replace('"a"', '"b"')}), tmp_path / "b.db")
+    head = _db_for(_tree(tmp_path / "h", {"main.tf": BUCKET[:-2], "ok.tf": BUCKET.replace('"a"', '"b"')}), tmp_path / "h.db")
+    assert _delta_cli(base, head, "--fail-on", "widening") == 2
+    captured = capsys.readouterr()
+    assert "main.tf" in captured.err
+    assert "findings_resolved" not in captured.out and captured.out == ""
+
+
+def test_unparseable_base_file_that_still_has_resources_at_head_is_exit_2(tmp_path: Path, capsys) -> None:
+    base = _db_for(_tree(tmp_path / "b", {"main.tf": BUCKET[:-2]}), tmp_path / "b.db")
+    head = _db_for(_tree(tmp_path / "h", {"main.tf": BUCKET}), tmp_path / "h.db")
+    assert _delta_cli(base, head) == 2
+    assert "main.tf" in capsys.readouterr().err
+
+
+def test_clean_parse_on_both_sides_is_not_incomplete(tmp_path: Path) -> None:
+    base = _db_for(_tree(tmp_path / "b", {"main.tf": BUCKET}), tmp_path / "b.db")
+    head = _db_for(_tree(tmp_path / "h", {"main.tf": BUCKET}), tmp_path / "h.db")
+    assert _delta_cli(base, head, "--fail-on", "widening") == 0
+
+
+def test_resolved_to_unresolved_sg_cidr_is_possible_widening(tmp_path: Path, capsys) -> None:
+    base = _db_for(_tree(tmp_path / "b", {"main.tf": SG_BASE % '["10.0.0.0/8"]'}), tmp_path / "b.db")
+    head = _db_for(_tree(tmp_path / "h", {"main.tf": SG_BASE % "[var.c]"}), tmp_path / "h.db")
+    payload = _delta_payload(base, head)
+    assert payload["widening"] is True
+    assert [r["source"] for r in payload["unresolved_sg_rules"]] == ["aws_security_group_rule.in"]
+    assert _delta_cli(base, head, "--fail-on", "widening") == 1
+
+
+def test_unresolved_on_both_sides_is_not_new_widening(tmp_path: Path) -> None:
+    base = _db_for(_tree(tmp_path / "b", {"main.tf": SG_BASE % "[var.c]"}), tmp_path / "b.db")
+    head = _db_for(_tree(tmp_path / "h", {"main.tf": SG_BASE % "[var.c]"}), tmp_path / "h.db")
+    assert _delta_payload(base, head)["widening"] is False

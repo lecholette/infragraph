@@ -21,6 +21,8 @@ from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 from infragraph_slicer.slicer import _Edge, _Node
 
 SUMMARY_LIMIT = 8
+# Sync records a failed parse as files.parsed_ok = 0 and/or one of these diagnostics (tf, tfvars, terragrunt, cli).
+PARSE_FAILURE_CODES = ("PARSE_ERROR", "TFVARS_PARSE_ERROR", "TG_PARSE_ERROR", "CLI_PARSE_ERROR")
 MEDIUM_RANK = SEVERITY_RANK["medium"]
 
 
@@ -132,6 +134,36 @@ class DeltaReport:
             reach_growth=trimmed["reach_growth"],
             omitted=omitted,
         )
+
+
+class DeltaIncomplete(Exception):
+    """A snapshot is incomplete (a file failed to parse), so a delta over it cannot be trusted."""
+
+    def __init__(self, files: list[str]) -> None:
+        self.files = files
+        super().__init__("snapshot incomplete, files did not parse: " + ", ".join(files))
+
+
+def _failed_files(conn: sqlite3.Connection) -> set[str]:
+    marks = ",".join("?" for _ in PARSE_FAILURE_CODES)
+    rows = conn.execute(
+        "SELECT path FROM files WHERE parsed_ok = 0 "
+        f"UNION SELECT file FROM diagnostics WHERE code IN ({marks})",
+        PARSE_FAILURE_CODES,
+    ).fetchall()
+    return {str(row[0]) for row in rows}
+
+
+def _files_with_nodes(conn: sqlite3.Connection, files: set[str]) -> set[str]:
+    return {f for f in files if conn.execute("SELECT 1 FROM nodes WHERE file = ? LIMIT 1", (f,)).fetchone()}
+
+
+def incomplete_files(base_conn: sqlite3.Connection, head_conn: sqlite3.Connection) -> list[str]:
+    """Files whose parse failure makes the diff untrustworthy: any failure at head, or a base failure
+    in a file that still has resources at head. A vanished file reads as resolved findings otherwise."""
+    head_failed = _failed_files(head_conn)
+    base_failed = _failed_files(base_conn)
+    return sorted(head_failed | _files_with_nodes(head_conn, base_failed))
 
 
 def _node_map(conn: sqlite3.Connection) -> dict[str, _Node]:
@@ -281,13 +313,24 @@ def _ingress_widening(
             continue
         if _rule_is_public(rule):
             widening = True
+    # A source that was resolved (or absent) at base and is unresolved at head is a possible widening:
+    # unresolved never reads as safe, so it is listed and trips --fail-on widening.
+    base_unresolved = {_port_key(rule) for rule in base_rules if rule.unresolved_attr}
+    newly_unresolved = tuple(
+        rule for rule in head_rules
+        if rule.unresolved_attr and _port_key(rule) not in base_unresolved
+    )
+    if newly_unresolved:
+        widening = True
     unknowns = {
         cidr
         for rule in head_rules
         for cidr in rule.cidrs
         if netcheck.classify_cidr(cidr) == "unknown"
     }
-    unresolved = tuple(rule for rule in head_rules if not rule.sg_resolved)
+    unresolved = tuple(
+        rule for rule in head_rules if not rule.sg_resolved or rule in newly_unresolved
+    )
     return widening, tuple(sorted(unknowns)), unresolved
 
 
@@ -303,6 +346,9 @@ def compute_delta(
     spec_path: str | Path | None = None,
 ) -> DeltaReport:
     """Diff two snapshots for graph changes and security posture shifts."""
+    broken = incomplete_files(base_conn, head_conn)
+    if broken:
+        raise DeltaIncomplete(broken)
     base_nodes = _node_map(base_conn)
     head_nodes = _node_map(head_conn)
     base_edges = _edge_map(base_conn)

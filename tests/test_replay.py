@@ -35,7 +35,8 @@ def _copy(tmp_path: Path, name: str) -> Path:
 def test_seed_cases_exist():
     names = {c.name for c in CASES}
     assert {"tg_dependency_link", "passrole_lambda", "secret_hop", "tg_literal_link", "tg_account",
-            "oidc_scoped_ci_role", "oidc_wildcard_sub", "oidc_ci_reaches_admin", "delta_unparseable_head"} <= names
+            "oidc_scoped_ci_role", "oidc_wildcard_sub", "oidc_ci_reaches_admin", "delta_unparseable_head",
+            "delta_sg_unresolved_cidr"} <= names
 
 
 def test_replay_passes_on_passing_cases(tmp_path, capsys):
@@ -86,10 +87,18 @@ def test_pending_case_that_starts_passing_fails_loudly(tmp_path, capsys):
     assert "now passes" in capsys.readouterr().out
 
 
-def test_pending_case_that_still_mismatches_is_not_a_failure(capsys):
-    assert main(["replay", str(INCIDENTS)]) == 0
+def test_pending_case_that_still_mismatches_is_not_a_failure(tmp_path, capsys):
+    # every shipped case passes now, so build a pending one: a real case whose expectation cannot hold yet
+    root = _copy(tmp_path, "passrole_lambda")
+    path = root / "passrole_lambda" / "expect.json"
+    data = json.loads(path.read_text())
+    data["findings"][0]["present"] = False
+    data["pending"] = "later"
+    path.write_text(json.dumps(data))
+    assert main(["replay", str(root)]) == 0
     out = capsys.readouterr().out
-    assert "PASS tg_account" in out and "PENDING" in out and "FAIL" not in out
+    assert "PENDING passrole_lambda" in out and "FAIL" not in out
+    assert main(["replay", str(INCIDENTS)]) == 0
 
 
 def test_empty_dir_is_exit_2(tmp_path):

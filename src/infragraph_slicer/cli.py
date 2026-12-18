@@ -9,7 +9,7 @@ from pathlib import Path
 
 from infragraph_slicer import __version__
 from infragraph_slicer import modules_prep, progress, replay, store
-from infragraph_slicer.delta import DeltaReport, compute_delta, render_delta
+from infragraph_slicer.delta import DeltaIncomplete, DeltaReport, compute_delta, render_delta
 from infragraph_slicer.exposure import (
     SEVERITIES,
     evaluate,
@@ -737,7 +737,11 @@ def _cmd_delta(args: argparse.Namespace) -> int:
     if error is not None:
         print(f"error: {safe_inline(error)}", file=sys.stderr)
         return 2
-    report = _build_delta_report(args)
+    try:
+        report = _build_delta_report(args)
+    except DeltaIncomplete as exc:
+        print(f"error: {safe_inline(exc)}", file=sys.stderr)
+        return 2
     if report is None:
         return 2
     print(render_delta(report, args.format), end="")
