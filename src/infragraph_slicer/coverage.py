@@ -453,6 +453,7 @@ def build_coverage(conn: sqlite3.Connection, stack_glob: str | None = None) -> d
         details = sorted(entry["details"].items(), key=lambda kv: (-kv[1]["diagnostics"], kv[0]))
         causes.append({
             "cause": name, "meaning": CAUSES[name], "diagnostics": entry["diagnostics"], "stacks": len(entry["stacks"]),
+            "distinct": len(details),  # every distinct detail; "top" below is capped for display
             "top": [{"detail": d, "diagnostics": v["diagnostics"], "stacks": len(v["stacks"]), "codes": dict(v["codes"])} for d, v in details[:10]],
             "examples": entry["examples"],
         })

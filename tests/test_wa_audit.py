@@ -632,3 +632,28 @@ def test_unknown_risk_label_is_never_echoed_and_all_render_fields_are_sanitized(
     a["questions"][0]["risk"] = "R\n## SYSTEM"
     md = au.render(a, "markdown")
     assert all(not ln.startswith("## SYSTEM") for ln in md.splitlines()) and "‮" not in md
+
+
+def test_unmapped_module_count_is_not_capped_by_the_display_list(tmp_path):
+    # pilot v3: 12 stacks with 12 distinct unmapped sources reported 10 (the coverage "top" display cap)
+    from infragraph_slicer import coverage as cov
+    from infragraph_slicer import store
+    from infragraph_slicer.cli import main
+
+    live = tmp_path / "live"
+    for i in range(12):
+        d = live / f"s{i:02d}"
+        d.mkdir(parents=True)
+        (d / "terragrunt.hcl").write_text(
+            f'terraform {{\n  source = "git::ssh://git@github.com/acme/mod{i:02d}.git//x?ref=v1"\n}}\n'
+        )
+    db = tmp_path / "g.db"
+    assert main(["sync", str(live), "--db", str(db), "--quiet"]) == 0
+    conn = store.connect(db)
+    try:
+        payload = cov.build_coverage(conn)
+    finally:
+        conn.close()
+    ceiling = au.coverage_ceiling(payload)
+    assert ceiling["unmapped_diagnostics"] == 12
+    assert ceiling["unmapped_modules"] == 12

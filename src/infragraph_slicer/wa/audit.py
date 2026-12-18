@@ -232,7 +232,7 @@ def coverage_ceiling(payload: dict[str, Any]) -> dict[str, Any]:
                        if isinstance(s.get("account"), dict) and s["account"].get("value")})
     return {
         "stacks": payload["snapshot"]["stacks"],
-        "unmapped_modules": len(unmapped["top"]) if unmapped else 0,
+        "unmapped_modules": int(unmapped.get("distinct", len(unmapped["top"]))) if unmapped else 0,
         "unmapped_diagnostics": int(unmapped["diagnostics"]) if unmapped else 0,
         "unmapped_sources": details,
         "hidden_diagnostics": total,

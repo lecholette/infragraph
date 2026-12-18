@@ -743,6 +743,16 @@ def _cmd_delta(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        return _dispatch(parser, args)
+    except sqlite3.DatabaseError as exc:  # a --db path that exists but is not a readable infragraph database
+        db = getattr(args, "db", None)
+        print(f"error: cannot read {safe_inline(str(db)) if db else 'the database'} as an infragraph database "
+              f"({safe_inline(str(exc))}); rerun sync to build it", file=sys.stderr)
+        return 2
+
+
+def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.command is None:
         parser.print_help()
         return 0
