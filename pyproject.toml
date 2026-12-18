@@ -27,6 +27,8 @@ packages = ["src/infragraph_slicer"]
 [tool.hatch.build.targets.wheel.force-include]
 "src/infragraph_slicer/rules/default.json" = "infragraph_slicer/rules/default.json"
 "src/infragraph_slicer/rules/force_new.json" = "infragraph_slicer/rules/force_new.json"
+"src/infragraph_slicer/rules/escalation.json" = "infragraph_slicer/rules/escalation.json"
+"src/infragraph_slicer/rules/aws_managed.json" = "infragraph_slicer/rules/aws_managed.json"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

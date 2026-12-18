@@ -1,0 +1,11 @@
+{
+  "entries": [
+    {"id": "ESC-PUT-POLICY", "title": "Write an inline policy onto a principal", "actions": ["iam:PutUserPolicy", "iam:PutRolePolicy", "iam:PutGroupPolicy"]},
+    {"id": "ESC-ATTACH-POLICY", "title": "Attach a managed policy to a principal", "actions": ["iam:AttachUserPolicy", "iam:AttachRolePolicy", "iam:AttachGroupPolicy"]},
+    {"id": "ESC-POLICY-VERSION", "title": "Publish or activate a new managed policy version", "actions": ["iam:CreatePolicyVersion", "iam:SetDefaultPolicyVersion"]},
+    {"id": "ESC-ASSUME-ROLE-POLICY", "title": "Rewrite a role trust policy", "actions": ["iam:UpdateAssumeRolePolicy"]},
+    {"id": "ESC-KEY-OTHERS", "title": "Mint credentials for another user", "actions": ["iam:CreateAccessKey", "iam:CreateLoginProfile", "iam:UpdateLoginProfile"]},
+    {"id": "ESC-ADD-TO-GROUP", "title": "Add a user to an existing group", "actions": ["iam:AddUserToGroup"]},
+    {"id": "ESC-PASSROLE-COMPUTE", "title": "Pass a role to compute that runs attacker-chosen code", "requires": ["iam:PassRole"], "actions": ["ec2:RunInstances", "lambda:CreateFunction", "lambda:UpdateFunctionConfiguration", "ecs:RunTask", "ecs:RegisterTaskDefinition", "glue:CreateJob", "cloudformation:CreateStack"]}
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "_comment": "Built-in table of well-known AWS managed policies. Any ARN not listed here is unresolved (POSSIBLE) with a gap. read_only_class entries carry no statement text on purpose: it is not invented here.",
+  "policies": {
+    "arn:aws:iam::aws:policy/AdministratorAccess": {
+      "statements": [{"effect": "Allow", "actions": ["*"], "resources": ["*"]}]
+    },
+    "arn:aws:iam::aws:policy/PowerUserAccess": {
+      "statements": [
+        {"effect": "Allow", "not_actions": ["iam:*", "organizations:*", "account:*"], "resources": ["*"]},
+        {"effect": "Allow", "actions": ["iam:CreateServiceLinkedRole", "iam:DeleteServiceLinkedRole", "iam:ListRoles", "organizations:DescribeOrganization", "account:ListRegions"], "resources": ["*"]}
+      ]
+    },
+    "arn:aws:iam::aws:policy/IAMFullAccess": {
+      "statements": [{"effect": "Allow", "actions": ["iam:*"], "resources": ["*"]}]
+    },
+    "arn:aws:iam::aws:policy/AmazonS3FullAccess": {
+      "statements": [{"effect": "Allow", "actions": ["s3:*"], "resources": ["*"]}]
+    },
+    "arn:aws:iam::aws:policy/AWSLambda_FullAccess": {
+      "comment": "Conservative over-approximation: lambda:* plus iam:PassRole on *; the real policy is narrower.",
+      "statements": [{"effect": "Allow", "actions": ["lambda:*", "iam:PassRole"], "resources": ["*"]}]
+    },
+    "arn:aws:iam::aws:policy/AmazonEC2FullAccess": {
+      "comment": "Conservative over-approximation: ec2:* plus iam:PassRole on *; the real policy is narrower.",
+      "statements": [{"effect": "Allow", "actions": ["ec2:*", "iam:PassRole"], "resources": ["*"]}]
+    },
+    "arn:aws:iam::aws:policy/ReadOnlyAccess": {"read_only_class": true},
+    "arn:aws:iam::aws:policy/SecurityAudit": {"read_only_class": true},
+    "arn:aws:iam::aws:policy/job-function/ViewOnlyAccess": {"read_only_class": true},
+    "arn:aws:iam::aws:policy/ViewOnlyAccess": {"read_only_class": true}
+  }
+}
