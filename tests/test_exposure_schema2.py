@@ -124,6 +124,7 @@ def _synthetic():
 
     def f(rule, sev, conf, anchor, gaps, title="T"):
         return Finding(rule, sev, title, anchor, [Hop(anchor, "a.tf", 1, "why")], "fix", confidence=conf,
+                       possible_reason="var.x has no value (no default; no caller or input passes it)" if conf == "possible" else "",
                        access={"rank_key": "0|z", "gaps": gaps, "target": "t"})
     return ExposureResult(findings=[
         f("ACC002", "low", "confirmed", "a", [gap, other]),

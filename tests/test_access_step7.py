@@ -71,18 +71,20 @@ def test_acc001_without_workloads_has_none(tmp_path):
 def test_literal_wildcard_policy_reports_the_real_reason_not_unresolved(tmp_path):
     r = _run(tmp_path, {"main.tf": _role("a") + _policy("a", '["*"]')})
     fs = [f for f in _acc(r, "ACC001") if f.confidence == "possible"]
-    assert fs and {f.possible_reason for f in fs} <= {"no bindable target in code", "resource target not proven"}
-    assert any(f.possible_reason == "no bindable target in code" for f in fs)
+    assert fs and all(f.possible_reason.startswith(("no bindable target in code", "resource target not proven")) for f in fs)
+    assert any(f.possible_reason.startswith("no bindable target in code") for f in fs)
+    assert all("(statement in the block at main.tf:" in f.possible_reason for f in fs)
     md = render_markdown(r)
-    assert "(possible: no bindable target in code)" in md
-    assert "(possible: value unresolved)" not in md  # every input of this policy is a literal
+    assert "(possible: no bindable target in code" in md
+    assert "policy value unresolved" not in md  # every input of this policy is a literal
 
 
 def test_unresolved_policy_still_says_value_unresolved(tmp_path):
     tf = 'variable "p" {}\n' + _role("a") + 'resource "aws_iam_role_policy" "a_p" {\n  role = aws_iam_role.a.id\n  policy = var.p\n}\n'
     r = _run(tmp_path, {"main.tf": tf})
     fs = [f for f in _acc(r, "ACC001") if f.confidence == "possible"]
-    assert fs and all(f.possible_reason == "value unresolved" for f in fs)
+    assert fs and all(f.possible_reason.startswith("policy value unresolved: ") for f in fs)
+    assert all("var.p has no value" in f.possible_reason for f in fs), {f.possible_reason for f in fs}
 
 
 def test_acc002_cross_account_target_sorts_before_same_account_with_a_better_tier(tmp_path):

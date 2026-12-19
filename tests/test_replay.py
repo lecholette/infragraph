@@ -198,3 +198,44 @@ def test_drift_control_expectation_mismatch_fails(tmp_path):
     expect["controls"] = [{"rule": "ACC001", "identity": "role:ghost"}]
     (case / "expect.json").write_text(json.dumps(expect))
     assert run_case(case).status == "FAIL"
+
+
+@pytest.mark.parametrize("block", [
+    {"attributes": {"address": "a", "attr": "b", "resolved": True}},
+    {"attributes": [{"address": "a", "attr": "b"}]},
+    {"attributes": [{"address": "a", "attr": "b", "resolved": "yes"}]},
+    {"attributes": [{"address": "", "attr": "b", "resolved": True}]},
+    {"attributes": [{"address": "a", "attr": "b", "resolved": True, "extra": 1}]},
+])
+def test_attribute_expectation_validation(tmp_path, block):
+    from infragraph_slicer.replay import ExpectError, load_expectation
+
+    p = tmp_path / "expect.json"
+    p.write_text(json.dumps(block))
+    with pytest.raises(ExpectError):
+        load_expectation(p)
+
+
+def test_attribute_expectation_mismatch_fails_in_show_and_coverage(tmp_path):
+    root = _copy(tmp_path, "policy_views_follow_iam_authority")
+    expect = root / "policy_views_follow_iam_authority" / "expect.json"
+    raw = json.loads(expect.read_text())
+    raw["attributes"] = [{"address": "aws_iam_policy.hole", "attr": "policy", "resolved": True},
+                         {"address": "aws_iam_policy.inline", "attr": "nope", "resolved": True}]
+    expect.write_text(json.dumps(raw))
+    result = replay.run_case(root / "policy_views_follow_iam_authority")
+    assert result.status == "FAIL"
+    assert any(d.startswith("show aws_iam_policy.hole policy: expected resolved, got unresolved") for d in result.detail)
+    assert "coverage aws_iam_policy.hole policy: expected resolved" in result.detail
+    assert "show aws_iam_policy.inline nope: no such attribute" in result.detail
+
+
+def test_attribute_expectation_on_a_drift_or_delta_case_fails(tmp_path):
+    for name in ("drift_match", "delta_sg_unresolved_cidr"):
+        root = _copy(tmp_path / name, name)
+        expect = root / name / "expect.json"
+        raw = json.loads(expect.read_text())
+        raw["attributes"] = [{"address": "a", "attr": "b", "resolved": True}]
+        expect.write_text(json.dumps(raw))
+        result = replay.run_case(root / name)
+        assert result.status == "FAIL" and "attributes apply to tree cases only" in result.detail[0], name

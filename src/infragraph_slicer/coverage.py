@@ -459,7 +459,7 @@ def _deployments(graph: _Graph, stacks: _Stacks, only: str | None) -> dict[str, 
 
 
 def _compact(fact: dict[str, Any]) -> dict[str, Any]:
-    out = {k: v for k, v in fact.items() if k in ("value", "unresolved", "file", "line", "candidates", "via")}
+    out = {k: v for k, v in fact.items() if k in ("value", "unresolved", "file", "line", "candidates", "via", "inferred", "path")}
     if fact.get("sources"):
         out["sources"] = [{k: v for k, v in src.items() if k in ("file", "line")} for src in fact["sources"][:3]]
     return out

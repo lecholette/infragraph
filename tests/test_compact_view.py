@@ -102,7 +102,7 @@ def test_possible_group_line_and_expand() -> None:
         return Finding(
             "EXP002", "high", "Public thing", f"b{n}",
             [Hop(f"b{n}", "m.tf", 3, "public")], "fix",
-            confidence="possible", possible_reason="value unresolved",
+            confidence="possible", possible_reason="var.x has no value (no default; no caller or input passes it)",
         )
     res = ExposureResult(findings=[f(i) for i in range(5)], unknown_values=[], policy_diagnostics=[])
     md = render_exposure(res, "markdown")
@@ -115,7 +115,7 @@ def test_possible_group_line_and_expand() -> None:
 
 def test_summary_counts_by_rule_confidence_status() -> None:
     fs = [Finding("EXP002", "high", "t", "a", [Hop("a", "m.tf", 1, "w")], "r"),
-          Finding("EXP002", "high", "t", "b", [Hop("b", "m.tf", 1, "w")], "r", confidence="possible"),
+          Finding("EXP002", "high", "t", "b", [Hop("b", "m.tf", 1, "w")], "r", confidence="possible", possible_reason="var.x has no value (no default; no caller or input passes it)"),
           Finding("EXP002", "high", "t", "c", [Hop("c", "m.tf", 1, "w")], "r", status="mitigated",
                   mitigation=Hop("c", "m.tf", 2, "blocked"))]
     md = render_exposure(ExposureResult(findings=fs, unknown_values=[], policy_diagnostics=[]), "markdown")

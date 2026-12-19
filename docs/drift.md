@@ -40,10 +40,32 @@ snapshot through the same code as `exposure`: the live data is rendered into the
 produces. Each row says whether the control holds live and whether that differs from source. A `possible` result
 is `unresolved`, never `holds`.
 
+## Live-only identities by class
+
+A live account holds many identities no source defines. Each `live-only` identity is classed:
+
+- `aws-reserved`: a role under `/aws-reserved/sso.amazonaws.com/` whose trust's Allow statements name only the Identity
+  Center SAML provider of the snapshot's own account (`saml-provider/AWSSSO_..._DO_NOT_DELETE`). An `AWSReservedSSO_*`
+  name alone counts for nothing.
+- `service-linked`: a role under `/aws-service-role/` whose trust's Allow statements name only service principals.
+  Only a role can take either class, and only Allow statements decide it (a Deny only narrows). A path or a name is free
+  for anyone to pick, so neither classes an identity alone: a foreign account or provider, a mixed trust, an unread trust,
+  a statement with NotPrincipal, unknown principals or an effect other than Allow/Deny, an Allow with no principal, or any
+  user, group or policy is `not-in-code`.
+- `not-in-code`: everything else.
+
+The JSON carries `live_only_classes` (counts) and a `class` key on each live-only identity item; nothing is dropped.
+Markdown leads with `## Needs a look` (drifted identities, not-in-code live-only identities that can escalate, any live
+ACC001/ACC002 control that fails, including on a reserved role), then the summary with the counts per class, and lists
+reserved and service-linked identities in their own section. They do not by themselves drive exit 1; a not-in-code live-only
+identity still does, with or without escalation. JSON `needs_a_look` is the same list. A path can be chosen by whoever
+creates the role, so a failing control on a reserved identity still exits 1.
+
 ## Exit codes and output
 
 - 0: no drift and no live-only control failure.
-- 1: an identity is `drift` or `live-only`, a control fails live but not in source, or a control differs.
+- 1: an identity is `drift` or a not-in-code `live-only`, a control fails live but not in source, or a control differs.
+  `aws-reserved` and `service-linked` live-only identities alone do not count.
 - 2: could not run (missing aws CLI, auth error, AccessDenied, account mismatch, bad or truncated snapshot, JSON nested too deeply, bad source).
 - 3: no drift seen, but something could not be compared (a live policy could not be read, or a source value is unresolved), so the account's state is unknown. Drift (1) wins over 3.
 
@@ -65,3 +87,19 @@ instead of AWS. It is an explicit opt-in: the endpoint must be `https://127.0.0.
 (no path, no other host), the emulator's CA file must exist, and the account is always `000000000000`. The aws calls get
 dummy keys, never your own credentials, and `--profile` and `--from` are refused. Without `--emulator`, `AWS_ENDPOINT_URL*`
 is still stripped from the environment.
+
+## Reading a simulate line (`settle-simulate`)
+
+A possible ACC001 finding whose reason is a condition or scope carries an `aws iam simulate-principal-policy` line with one
+`--context-entries ContextKeyName=<key>,ContextKeyValues=VALUE,ContextKeyType=<type>` placeholder per Condition key of the
+statement that grants the action (keys are validated; an odd key is left out and said so). Replace each `VALUE` (and the type, `ip` for aws:sourceip, `boolean`, `numeric` or `date` for the keys that need one) with the
+request context you want to test, run it, then:
+
+```
+infragraph-slicer settle-simulate <aws-output.json>
+```
+
+It prints one line per action: `allowed`, `denied`, or `unresolved(missing keys: ...)`. `implicitDeny` that lists
+`MissingContextValues` is unresolved (supply the key), not denied; the per-resource results are read too: `explicitDeny`
+anywhere is denied, a top-level `allowed` never hides a resource that is not allowed. Exit 0 every action allowed, 1 any denied, 3 nothing denied
+but something unresolved or the output truncated, 2 not simulate-principal-policy output. It only reads the file.

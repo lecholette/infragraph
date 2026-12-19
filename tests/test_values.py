@@ -50,7 +50,7 @@ def test_cond_unresolved_fixture_fires_exp007(tmp_path: Path) -> None:
     findings = _by_rule(result, "EXP007")
     assert findings
     why = " ".join(hop.why for hop in findings[0].path)
-    assert "(possible: value unresolved)" in why
+    assert "(possible: var.env has no value (no default; no caller or input passes it) (conditional branch unresolved))" in why
     assert findings[0].confidence == "possible"
     assert any(
         "conditional branch unresolved" in entry["why"]

@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from infragraph_slicer import store
+from infragraph_slicer import iam, store
 from infragraph_slicer.cli import main
 from infragraph_slicer.exposure import ExposureResult, evaluate
 from infragraph_slicer.iam import (
@@ -362,6 +362,11 @@ def test_restricting_conditions_rejects_non_restrictive_json_form(
     assert restricting_conditions(statement) == []
 
 
+def _doc_conditions(test: str, variable: str, values: list[str]) -> dict[str, Any]:
+    # An aws_iam_policy_document `condition` block, through the parser that stores it.
+    return dict(iam._document_conditions({"condition": [{"test": test, "variable": variable, "values": values}]}))
+
+
 def test_restricting_conditions_handles_document_form() -> None:
     restricting = Statement(
         effect="Allow",
@@ -369,9 +374,7 @@ def test_restricting_conditions_handles_document_form() -> None:
         not_actions=[],
         resources=["*"],
         principals=[("*", "*")],
-        conditions={
-            "aws:SourceVpce": {"StringEquals": ["vpce-1234"]},
-        },
+        conditions=_doc_conditions("StringEquals", "aws:SourceVpce", ["vpce-1234"]),
         file="main.tf",
         line=1,
     )
@@ -381,9 +384,7 @@ def test_restricting_conditions_handles_document_form() -> None:
         not_actions=[],
         resources=["*"],
         principals=[("*", "*")],
-        conditions={
-            "sts:ExternalId": {"Null": ["false"]},
-        },
+        conditions=_doc_conditions("Null", "sts:ExternalId", ["false"]),
         file="main.tf",
         line=1,
     )

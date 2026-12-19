@@ -234,7 +234,7 @@ def test_k_module_tls_conditional_lookup_foreach_and_unknown(
         hop.why
         for hop in by_anchor["module.unknown_listener.aws_lb_listener.https"].path
     )
-    assert "(possible: value unresolved)" in unknown
+    assert "(possible: " in unknown and "value unresolved)" not in unknown
 
 
 def test_l_eks_foreach_ingress_reports_instance_address(
@@ -345,4 +345,4 @@ def test_q_rds_cluster_local_selection_and_unknown_worst_case(
         (hrd003, "aws_rds_cluster.unknown_values"),
     ):
         why = " ".join(hop.why for hop in rule_map[anchor].path)
-        assert "(possible: value unresolved)" in why
+        assert "(possible: " in why and "(possible: value unresolved)" not in why

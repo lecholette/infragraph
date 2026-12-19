@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from infragraph_slicer import __version__
-from infragraph_slicer import drift_cmd, modules_prep, progress, replay, store
+from infragraph_slicer import drift_cmd, modules_prep, progress, replay, settle_simulate, store
 from infragraph_slicer.delta import DeltaIncomplete, DeltaReport, compute_delta, render_delta
 from infragraph_slicer.exposure import (
     apply_filters,
@@ -40,7 +40,7 @@ from infragraph_slicer.tf_extractor import sync_root
 from infragraph_slicer.wa.cli import add_wa_parser, run_wa
 
 IMPLEMENTED = (
-    "sync", "map", "slice", "route", "exposure", "impact", "delta", "query", "show", "prepare-modules", "coverage", "replay", "drift", "verify",
+    "sync", "map", "slice", "route", "exposure", "impact", "delta", "query", "show", "prepare-modules", "coverage", "replay", "drift", "verify", "settle-simulate",
 )
 
 SUBCOMMANDS = ("sync", "map", "route", "slice", "impact", "exposure", "delta", "drift", "verify", "replay")
@@ -116,6 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
     modules_prep.add_parser(subparsers)
     replay.add_parser(subparsers)
     drift_cmd.add_parser(subparsers)
+    settle_simulate.add_parser(subparsers)
     add_wa_parser(subparsers)
     for name in SUBCOMMANDS:
         if name not in IMPLEMENTED:
@@ -888,5 +889,7 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         return replay.cmd(args)
     if args.command == "drift":
         return drift_cmd.cmd(args, _load_db)
+    if args.command == "settle-simulate":
+        return settle_simulate.cmd(args)
     print("not implemented yet", file=sys.stderr)
     return 2

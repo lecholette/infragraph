@@ -1,0 +1,10 @@
+{
+ "findings": [
+  {
+   "rule": "EXP002",
+   "anchor": "aws_s3_bucket.b",
+   "confidence": "possible",
+   "present": true
+  }
+ ]
+}

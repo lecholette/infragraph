@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .safe_text import safe_inline
+
 VERIFICATION = {
     "live_verified": False,
     "note": "static answer from the files; sync never calls AWS. Whether the account and region are really in use is a separate read-only live check: run `infragraph-slicer drift <root> --account <id>` (not run here)",
@@ -244,10 +246,30 @@ def state_backend(remote: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+PATH_VIA = "path convention"
+_PATH_ACCOUNT_RE = re.compile(r"\d{12}")
+
+
+def path_account(path: str) -> tuple[str, str] | None:
+    """(account, path prefix up to and including it) from a 12-digit directory segment of a stack path
+    (aws/<env>/<acct>/<region>/<stack>, or any single <acct> segment). None: no such segment, or two different ones."""
+    segments = [s for s in path.replace("\\", "/").split("/") if s]
+    found = [i for i, s in enumerate(segments) if _PATH_ACCOUNT_RE.fullmatch(s)]
+    if not found or len({segments[i] for i in found}) != 1:
+        return None
+    return segments[found[0]], "/".join(segments[: found[0] + 1])
+
+
+def inferred_text(fact: dict[str, Any]) -> str:
+    """`account inferred from path <prefix>`: the one phrase every view and reason uses for a path-only account."""
+    return f"account inferred from path {fact.get('path', '')}"
+
+
 def deployment(meta: dict[str, Any], extra_providers: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """The stack's `deployment` view: effective provider account and region, state backend, global-service note."""
     entries = [e for e in meta.get("providers") or [] if isinstance(e, dict)] + list(extra_providers or [])
     out = effective_provider(entries)
+    _path_account_fact(out, meta)
     out["state_backend"] = state_backend(meta.get("remote_state"))
     out["provider_blocks"] = [
         {k: e[k] for k in ("name", "alias", "generate", "file", "line") if k in e} for e in entries
@@ -257,10 +279,25 @@ def deployment(meta: dict[str, Any], extra_providers: list[dict[str, Any]] | Non
     return out
 
 
+def _path_account_fact(out: dict[str, Any], meta: dict[str, Any]) -> None:
+    """No provider says which account: the path convention does, as a labelled fact that is shown and used for
+    scope and settle commands but never clears a finding (`inferred`)."""
+    account = out.get("account")
+    if not isinstance(account, dict) or account.get("via") or "value" in account:
+        return
+    found = path_account(str(meta.get("path") or ""))
+    if found is None:
+        return
+    value, prefix = found
+    out["account"] = {"value": value, "via": [PATH_VIA], "inferred": True, "path": safe_inline(prefix, 200), "file": str(meta.get("hcl") or meta.get("path") or ""), "line": 1}
+
+
 def short(fact: Any) -> str:
     """`value` or `UNRESOLVED (why)` for table cells."""
     if not isinstance(fact, dict):
         return "?"
     if "value" in fact:
+        if fact.get("inferred"):
+            return f"{fact['value']} ({PATH_VIA}: {inferred_text(fact)}; never clears a finding on its own)"
         return str(fact["value"])
     return f"UNRESOLVED ({fact.get('unresolved', '?')})"

@@ -307,6 +307,7 @@ EXPECTED_FIXTURE_RULES = {
     },
     "plan_ingest": {"EXP001", "HRD007"},
     "blind_gaps": set(),
+    "hashseed_witness": {"ACC001", "EXP004", "HRD007"},
 }
 
 

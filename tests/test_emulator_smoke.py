@@ -377,3 +377,88 @@ def test_aws_managed_documents_and_analyzer_verdicts_are_asked_once() -> None:
     emu.managed_doc("arn:aws:iam::000000000000:policy/mine")
     emu.managed_doc("arn:aws:iam::000000000000:policy/mine")
     assert fake.verbs().count("get-policy") == 3  # customer policies are re-seeded per case: never cached
+
+
+CHOICE_TF = '''
+variable "use_read" {
+  default = true
+}
+data "aws_iam_policy_document" "read" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["*"]
+  }
+}
+data "aws_iam_policy_document" "trust" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["ec2.amazonaws.com"]
+    }
+  }
+}
+resource "aws_iam_policy" "choice" {
+  name   = "choice"
+  policy = var.use_read ? data.aws_iam_policy_document.read.json : data.aws_iam_policy_document.trust.json
+}
+resource "aws_iam_role" "a" {
+  name               = "a"
+  assume_role_policy = data.aws_iam_policy_document.trust.json
+}
+resource "aws_iam_role_policy_attachment" "a" {
+  role       = aws_iam_role.a.name
+  policy_arn = aws_iam_policy.choice.arn
+}
+resource "aws_iam_role" "b" {
+  name               = "b"
+  assume_role_policy = data.aws_iam_policy_document.trust.json
+}
+resource "aws_iam_role_policy" "b" {
+  name   = "pick"
+  role   = aws_iam_role.b.id
+  policy = var.use_read ? data.aws_iam_policy_document.read.json : data.aws_iam_policy_document.trust.json
+}
+'''
+
+
+def test_a_choice_between_documents_is_never_seeded_as_their_union(tmp_path: Path) -> None:
+    plan = _plan(tmp_path, CHOICE_TF)
+    arn = f"arn:aws:iam::{es.EMULATOR_ACCOUNT}:policy/choice"
+    assert arn not in plan.policies  # seeding both branches as one document is a policy no one wrote
+    assert "chooses between" in plan.unseeded[arn][1]
+    a, b = plan.find("role", "a"), plan.find("role", "b")
+    assert a is not None and not a.complete and a.attached == []
+    assert any("choice" in n and "chooses between" in n for n in a.notes), a.notes
+    assert b is not None and not b.complete and b.inline == {}
+    assert any("chooses between" in n for n in b.notes), b.notes
+    assert a.trust is not None and b.trust is not None  # a whole document is still read
+
+
+def test_an_unseeded_policy_is_a_skip_row_and_an_identity_using_it_is_never_compared(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus"
+    (corpus / "choice").mkdir(parents=True)
+    (corpus / "choice" / "main.tf").write_text(ACCT + CHOICE_TF)
+    (corpus / "choice" / "expect.json").write_text("{}")
+    fake = Fake()
+    rows = es.run_all([corpus], None, es.Emu(fake), "https://127.0.0.1:9297", "x")
+    seeds = [r for r in rows if r.check == "seed"]
+    assert [(r.subject, r.result) for r in seeds] == [("policy choice", es.SKIP)]
+    assert "chooses between" in seeds[0].emulator
+    assert not any(c[2] == "create-policy" for c in fake.calls if len(c) > 2)
+    assert {r.subject: r.result for r in rows if r.check == "no-finding"} == {"role a": es.SKIP, "role b": es.SKIP}
+
+
+def test_a_condition_key_that_is_still_an_interpolation_is_never_seeded() -> None:
+    # Statement.holes() calls it a hole (exposure says the same of an OIDC `sub` key); seeding it would hand the
+    # emulator a key no one can evaluate (the real smoke failed create-role on exactly this)
+    cond = {"StringEquals": {"${var.issuer}:sub": ["system:serviceaccount:app:web"]}}
+    assert es.policy_json([_stmt(actions=["sts:AssumeRoleWithWebIdentity"], conditions=cond)]) is None
+    assert es.policy_json([_stmt(actions=["sts:AssumeRoleWithWebIdentity"], conditions={"StringEquals": {"aws:SourceAccount": ["1"]}})])
+
+
+def test_a_principal_that_waits_for_the_caller_account_is_never_seeded() -> None:
+    # `arn:aws:iam::${data.aws_caller_identity.current.account_id}:root` is kept as an account ARN to fill in, not a
+    # principal: writing the statement without it is a trust policy with no Principal (the emulator refused create-role)
+    held = [{"prefix": "arn:aws:iam::", "suffix": ":root", "source": "data.aws_caller_identity.current.account_id"}]
+    assert es.policy_json([_stmt(actions=["sts:AssumeRole"], account_arns=held)]) is None

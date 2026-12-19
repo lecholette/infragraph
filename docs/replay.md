@@ -33,6 +33,9 @@ the same functions the CLI calls. No network, no AWS.
   `present` is required; `confidence` (`confirmed`|`possible`) and `target_account` (ACC002) are optional.
   `present: false` fails when any finding matches rule + anchor (+ confidence, target_account when given).
 - `widening` and `exit_code` apply to delta cases (optional).
+- `attributes` (tree cases only; IAM policy attributes): `[{"address": "aws_iam_policy.p", "attr": "policy", "resolved": true}]`.
+  Both `show` and `coverage` must call the attribute resolved (or unresolved, for `false`); a policy attribute is
+  resolved only when every field of every statement the IAM reader parsed is known.
 - `pending`: names the build step that fixes the case. The file states the CORRECT behavior. While it still
   mismatches the case reports `PENDING` (not a failure); pytest marks it `xfail(strict=True)`. When the fix
   lands the case reports `FAIL: pending ... now passes` and the strict xfail fails: delete the `pending` key.

@@ -36,38 +36,6 @@ RESTRICTING_CONDITION_KEYS = frozenset(
 RESTRICTING_CONDITION_OPERATORS = frozenset(
     {"stringequals", "stringlike", "arnequals", "arnlike", "ipaddress"}
 )
-KNOWN_CONDITION_OPERATORS = frozenset(
-    {
-        "stringequals",
-        "stringnotequals",
-        "stringequalsignorecase",
-        "stringnotequalsignorecase",
-        "stringlike",
-        "stringnotlike",
-        "numericequals",
-        "numericnotequals",
-        "numericlessthan",
-        "numericlessthanequals",
-        "numericgreaterthan",
-        "numericgreaterthanequals",
-        "dateequals",
-        "datenotequals",
-        "datelessthan",
-        "datelessthanequals",
-        "dategreaterthan",
-        "dategreaterthanequals",
-        "boolequals",
-        "bool",
-        "binaryequals",
-        "null",
-        "ipaddress",
-        "notipaddress",
-        "arnequals",
-        "arnnotequals",
-        "arnlike",
-        "arnnotlike",
-    }
-)
 PUBLIC_CIDRS = frozenset({"0.0.0.0/0", "::/0"})
 WILDCARD_CHARS = frozenset({"*", "?"})
 JSONENCODE_PREFIX = "${jsonencode("
@@ -134,6 +102,37 @@ class Statement:
     ref_resources: list[str] = field(default_factory=list)
     ref_only_resources: bool = False  # resources_unknown is explained by ref_resources alone
     uncertain_beyond_refs: bool = False  # the statement is uncertain for any reason other than those references
+
+    def holes(self) -> list[str]:
+        """Fields of this resolved statement whose value is not known; empty only when every field is.
+
+        A condition key that still carries an interpolation is a hole too: the key is kept as written, so which
+        context key the condition tests is not established (exposure says the same of an OIDC `sub` key)."""
+        flags = (
+            ("effect", self.effect_unknown), ("actions", self.actions_unknown),
+            ("not_actions", self.not_actions_unknown), ("resources", self.resources_unknown),
+            ("not_resources", self.not_resources_unknown), ("principals", self.principals_unknown),
+            ("not_principals", self.not_principals_unknown), ("conditions", self.conditions_unknown),
+            ("condition keys", bool(self.interpolated_condition_keys())),
+        )
+        return [name for name, unknown in flags if unknown]
+
+    def interpolated_condition_keys(self) -> list[str]:
+        out: list[str] = []
+        stack: list[Any] = [self.conditions]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, dict):
+                out.extend(str(k) for k in item if "${" in str(k))
+                stack.extend(item.values())
+        return sorted(out)
+
+
+@dataclass(frozen=True)
+class PolicyReading:
+    """A policy attribute read in full: every field of every statement resolved (no Statement.holes())."""
+
+    statements: tuple[Statement, ...]
 
 
 @dataclass
@@ -245,22 +244,13 @@ def _condition_values(value: Any) -> list[str]:
 
 
 def normalized_conditions(statement: Statement) -> list[tuple[str, str, list[str]]]:
-    """Return (variable, operator, values) for both stored condition forms."""
+    """Return (variable, operator, values) from IAM's {operator: {variable: values}}."""
     out: list[tuple[str, str, list[str]]] = []
-    for outer, inner in statement.conditions.items():
+    for operator, inner in statement.conditions.items():
         if not isinstance(inner, dict):
             continue
-        outer_str = str(outer)
-        if _base_operator(outer_str) in KNOWN_CONDITION_OPERATORS:
-            for variable, value in inner.items():
-                out.append(
-                    (str(variable).lower(), outer_str, _condition_values(value))
-                )
-        else:
-            for operator, value in inner.items():
-                out.append(
-                    (outer_str.lower(), str(operator), _condition_values(value))
-                )
+        for variable, value in inner.items():
+            out.append((str(variable).lower(), str(operator), _condition_values(value)))
     return out
 
 
@@ -314,13 +304,15 @@ def _document_principals(
 
 
 def _document_conditions(block: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
-    conditions: dict[str, Any] = {}
+    """IAM's {test: {variable: values}}, the shape a JSON policy carries. A repeated test + variable appends its
+    values, as the provider's IAMPolicyStatementConditionSet.MarshalJSON does."""
+    conditions: dict[str, dict[str, list[Any]]] = {}
     for cond in _as_dicts(block.get("condition")):
         variable = str(cond.get("variable", ""))
         if not variable:
             continue
         test = str(cond.get("test", ""))
-        conditions.setdefault(variable, {})[test] = _as_list(cond.get("values"))
+        conditions.setdefault(test, {}).setdefault(variable, []).extend(_as_list(cond.get("values")))
     return tuple(conditions.items())
 
 
@@ -665,6 +657,86 @@ def statements_for_node(
     if node.type == "aws_lambda_permission":
         out.extend(_lambda_permission_statement(node, ctx))
     return out
+
+
+# The policy-document arguments the statement reader does not read: statements they add (or a repeat of the
+# document) are not in what statements_for_node returns, so the parse is not the whole policy.
+_DOCUMENT_PARTS_NOT_READ = (
+    "source_policy_documents", "override_policy_documents", "source_json", "override_json",
+    "dynamic", "count", "for_each",
+)
+_DOCUMENT_JSON_RE = re.compile(r"\$\{\s*(data\.aws_iam_policy_document\.[A-Za-z_][A-Za-z0-9_-]*)\.json\s*\}")
+
+
+def _whole_document(doc: Any) -> bool:
+    """Every statement of a parsed policy text is written out as an object (none comes from an expression)."""
+    items = _pick(doc, "Statement", "statement") if isinstance(doc, dict) else doc
+    if isinstance(items, dict):
+        items = [items]
+    return isinstance(items, list) and bool(items) and all(isinstance(item, dict) for item in items)
+
+
+def _policy_document_not_whole(doc: NodeRecord) -> str:
+    """'' for a policy document whose statement blocks are all there is to it, all of them literal blocks; else why."""
+    parts = [key for key in _DOCUMENT_PARTS_NOT_READ if key in doc.attrs]
+    if parts:
+        return f"{doc.id} has {', '.join(parts)}, which the statement reader does not merge"
+    blocks = doc.attrs.get("statement")
+    items = blocks if isinstance(blocks, list) else [blocks]
+    if not items or not all(isinstance(b, dict) and "dynamic" not in b for b in items):
+        return f"a statement of {doc.id} is missing or dynamic"
+    return ""
+
+
+def not_one_document(node: NodeRecord, value: Any, nodes_by_id: dict[str, NodeRecord]) -> str:
+    """'' when the statement reader sees the whole policy in `value` (an attribute or an inline_policy block of `node`);
+    else why it does not. This is the one decision of whether a policy value is a single document: show/coverage
+    (attribute_statements), drift and the emulator seeding read it. Exposure keeps reading every branch.
+
+    Not whole: the value picks between documents or wraps one in an expression (only
+    `data.aws_iam_policy_document.X.json` is taken whole); the document has parts the reader does not read
+    (_DOCUMENT_PARTS_NOT_READ, dynamic blocks); a statement is built by an expression; there is no statement; or the
+    text does not parse (a withheld, redacted text among them)."""
+    if isinstance(value, str) and value.startswith(REDACTED_MARK):
+        return "the policy text was withheld"
+    refs = _policy_doc_refs(value)
+    if refs:
+        match = _DOCUMENT_JSON_RE.fullmatch(value.strip()) if isinstance(value, str) else None
+        if match is None:
+            names = sorted(set(refs))
+            if isinstance(value, str) and "?" in value:  # a conditional: wording only, every branch is unresolved
+                return (f"the value chooses between policy documents ({', '.join(names)})" if len(names) > 1
+                        else f"the value chooses between {names[0]} and another value")
+            if len(names) > 1:
+                return f"the value combines policy documents ({', '.join(names)})"
+            return f"the value wraps {names[0]} in an expression"
+        target = nodes_by_id.get(_qualified(match.group(1), node.module_path))
+        if target is None:
+            return f"{match.group(1)} is not in the graph"
+        return _policy_document_not_whole(target)
+    try:
+        doc = value if isinstance(value, (dict, list)) else _parse_jsonencode_string(value) if isinstance(value, str) else None
+    except PARSE_ERRORS:
+        return "the policy text does not parse"
+    if not _whole_document(doc):
+        return "a statement is built by an expression, or there is none"
+    return ""
+
+
+def attribute_statements(
+    node: NodeRecord, attr: str, ctx: IamContext, nodes_by_id: dict[str, NodeRecord]
+) -> list[Statement] | None:
+    """The statements of one policy attribute, parsed as statements_for_node parses them, when they are the
+    whole value of the attribute; None otherwise (not a policy attribute, or not_one_document says why not). A
+    caller then falls back to its own reading; it never treats None as an empty policy."""
+    if node.kind != "resource" or attr not in POLICY_ATTRS.get(node.type, ()) or attr not in node.attrs:
+        return None
+    value = node.attrs[attr]
+    if not_one_document(node, value, nodes_by_id):
+        return None
+    if _policy_doc_refs(value):
+        return _referenced_doc_statements(node, value, ctx, nodes_by_id)
+    return parse_policy(value, node)
 
 
 def all_account_ids(nodes: list[NodeRecord]) -> set[str]:

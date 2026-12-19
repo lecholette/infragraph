@@ -8,6 +8,7 @@ from typing import Any, Iterable, Literal, Protocol
 
 from infragraph_slicer import values
 from infragraph_slicer.refs import extract_refs
+from infragraph_slicer.safe_text import safe_inline
 from infragraph_slicer.store import NodeRecord
 
 CidrClass = Literal["internet", "public", "private", "unknown"]
@@ -220,8 +221,9 @@ def _cidr_entries(
             continue
         result = _resolve_value(graph, node, container[attr])
         if result.unresolved:
-            unresolved = unresolved or (attr, result.reason)
-            possible_reason = possible_reason or result.reason
+            why = result.describe(container[attr])
+            unresolved = unresolved or (attr, why)
+            possible_reason = possible_reason or why
             continue
         if len(result.values) > 1:
             possible_reason = possible_reason or "multiple candidates"
@@ -311,7 +313,7 @@ def _prefix_outcome(
         for candidate in result.values:
             strings.extend(str(value) for value in _flatten_scalars(candidate))
     if not strings:
-        return [], True, "prefix list value unresolved"
+        return [], True, f"prefix list {safe_inline(item, 80)} is unresolved"
     text = strings[0]
     kind = "not resolved in" if text.startswith("pl-") else "not managed in"
     return [], True, f"prefix list {text} is {kind} this stack"

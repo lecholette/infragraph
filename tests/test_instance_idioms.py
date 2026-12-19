@@ -79,15 +79,15 @@ def test_unknown_leaf_is_still_unresolved_when_read(tmp_path: Path) -> None:
 def test_unknown_key_still_blocks_instances(tmp_path: Path) -> None:
     locals_ = 'locals {\n  m = { (aws_s3_bucket.src.id) = 1 }\n}\n'
     found = _entities(tmp_path, _main("for_each = local.m", locals_), "aws_s3_bucket_policy.this")
-    assert found == [("aws_s3_bucket_policy.this", "value unresolved")]
+    assert found == [("aws_s3_bucket_policy.this", "for_each expression ${local.m} is unresolved")]
     found = _entities(tmp_path, _main("for_each = toset([aws_s3_bucket.src.id])"), "aws_s3_bucket_policy.this")
-    assert found == [("aws_s3_bucket_policy.this", "value unresolved")]
+    assert found == [("aws_s3_bucket_policy.this", "for_each aws_s3_bucket.src.id is known after apply")]
 
 
 def test_unknown_condition_blocks_for_expression_keys(tmp_path: Path) -> None:
     attr = "for_each = { for k, v in local.m : k => v if v.x == aws_s3_bucket.src.id }"
     found = _entities(tmp_path, _main(attr, 'locals {\n  m = { a = { x = 1 } }\n}\n'), "aws_s3_bucket_policy.this")
-    assert found == [("aws_s3_bucket_policy.this", "value unresolved")]
+    assert found == [("aws_s3_bucket_policy.this", "for_each aws_s3_bucket.src.id is known after apply (for condition unresolved)")]
 
 
 # ---- count over a list with unknown elements; null checks on objects with unknown leaves
@@ -231,7 +231,7 @@ def test_template_key_in_for_expression_renders(tmp_path: Path) -> None:
 def test_template_key_with_unknown_piece_stays_unresolved(tmp_path: Path) -> None:
     attr = 'for_each = { for v in local.items : "${v.lk}/${aws_s3_bucket.src.id}" => v }'
     found = _entities(tmp_path, _main(attr, ITEMS), "aws_s3_bucket_policy.this")
-    assert found == [("aws_s3_bucket_policy.this", "value unresolved")]
+    assert found == [("aws_s3_bucket_policy.this", "for_each aws_s3_bucket.src.id is known after apply")]
 
 
 # ---- function spread, setproduct, zipmap, anytrue/alltrue ---------------------
@@ -249,7 +249,7 @@ def test_merge_of_values_spread(tmp_path: Path) -> None:
 def test_spread_of_unresolved_list_stays_unresolved(tmp_path: Path) -> None:
     attr = "for_each = merge(var.unset...)"
     found = _entities(tmp_path, _main(attr, 'variable "unset" {}\n'), "aws_s3_bucket_policy.this")
-    assert found == [("aws_s3_bucket_policy.this", "value unresolved")]
+    assert found == [("aws_s3_bucket_policy.this", "for_each var.unset has no value (no default; no caller or input passes it)")]
 
 
 def test_setproduct_keys(tmp_path: Path) -> None:

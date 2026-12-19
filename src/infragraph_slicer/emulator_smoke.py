@@ -73,6 +73,16 @@ def policy_json(statements: Sequence[iam.Statement]) -> str | None:
     return json.dumps({"Version": "2012-10-17", "Statement": [statement_json(s) for s in statements]}, sort_keys=True)
 
 
+def _seed_doc(graph: _Graph, node: Any, value: Any, *, block: bool = False) -> tuple[str | None, str]:
+    """(document, why not) for one policy value of `node` (with `block`, a role's inline_policy block). The reading is
+    drift's (drift.policy_statements), so a value that is not one whole document is never seeded as a guess."""
+    statements, why = drift.policy_statements(graph, node, value, block=block)
+    if why:
+        return None, f"not one document: {why}"
+    doc = policy_json(statements)
+    return doc, "" if doc else "no statement" if not statements else "a statement has a value infragraph could not resolve"
+
+
 # ---- seed plan ----
 
 @dataclass
@@ -100,6 +110,7 @@ class SeedIdentity:
 class SeedPlan:
     identities: list[SeedIdentity] = field(default_factory=list)
     policies: dict[str, tuple[str, str, str]] = field(default_factory=dict)  # arn -> (name, path, document)
+    unseeded: dict[str, tuple[str, str]] = field(default_factory=dict)  # arn (or node id) -> (subject, why not seeded)
 
     def find(self, kind: str, full_name: str) -> SeedIdentity | None:
         return next((i for i in self.identities if i.kind == kind and i.full_name == full_name), None)
@@ -117,9 +128,13 @@ def build_plan(graph: _Graph) -> SeedPlan:
         name, path = access._literal(graph, pol, "name"), "/"  # pyright: ignore[reportPrivateUsage]
         if "path" in pol.attrs:
             path = access._literal(graph, pol, "path") or ""  # pyright: ignore[reportPrivateUsage]
-        doc = policy_json(graph.statements(pol.id))
-        if name and _NAME_RE.fullmatch(name) and _PATH_RE.fullmatch(path) and doc:
-            plan.policies[_emu_arn(EMULATOR_ACCOUNT, path.lstrip("/") + name)] = (name, path, doc)
+        doc, why = _seed_doc(graph, pol, pol.attrs["policy"]) if "policy" in pol.attrs else (None, "no policy argument")
+        named = bool(name and _NAME_RE.fullmatch(name) and _PATH_RE.fullmatch(path))
+        key = _emu_arn(EMULATOR_ACCOUNT, path.lstrip("/") + (name or "")) if named else pol.id
+        if named and doc:
+            plan.policies[key] = (name or "", path, doc)
+        else:
+            plan.unseeded[key] = (f"policy {safe_inline(name if named else pol.id, 70)}", why or "name or path not literal")
     ag = access.cached_access_graph(graph)
     seen: dict[tuple[str, str], int] = {}
     for ident in ag.identities.values():
@@ -131,7 +146,7 @@ def build_plan(graph: _Graph) -> SeedPlan:
         node = ident.node
         seed = SeedIdentity(ident.kind, ident.name, path, node=node.id)
         if ident.kind == "role" and "assume_role_policy" in node.attrs:
-            seed.trust = policy_json(graph.statements(node.id))
+            seed.trust = _seed_doc(graph, node, node.attrs["assume_role_policy"])[0]
             # an unresolved trust policy gets a generic one at seed time: it does not change identity-policy decisions
         _seed_inline(graph, node, seed)
         _seed_attached(graph, ag, node, seed, plan)
@@ -156,18 +171,18 @@ def _seed_inline(graph: _Graph, node: Any, seed: SeedIdentity) -> None:
             continue
         # no `name` argument: Terraform generates one, and the name does not matter to what the policy grants
         name = access._literal(graph, pol, "name") if "name" in pol.attrs else f"tf-{pol.name}"  # pyright: ignore[reportPrivateUsage]
-        doc = policy_json(graph.statements(pol.id))
+        doc, why = _seed_doc(graph, pol, pol.attrs["policy"]) if "policy" in pol.attrs else (None, "no policy argument")
         if name is None or not _NAME_RE.fullmatch(name) or doc is None:
-            seed.notes.append("an inline policy is not resolved")
+            seed.notes.append(f"an inline policy is not resolved ({why})" if doc is None and why else "an inline policy is not resolved")
         else:
             seed.inline[name] = doc
     if node.type == "aws_iam_role" and "inline_policy" in node.attrs:
         raw = node.attrs["inline_policy"]
         for block in raw if isinstance(raw, list) else [raw]:
             name = block.get("name") if isinstance(block, dict) else None
-            doc = policy_json(graph.inline_policy_statements(node, block["policy"])) if isinstance(block, dict) and "policy" in block else None
+            doc, why = _seed_doc(graph, node, block["policy"], block=True) if isinstance(block, dict) and "policy" in block else (None, "")
             if not isinstance(name, str) or not _NAME_RE.fullmatch(name) or doc is None:
-                seed.notes.append("an inline_policy block is not resolved")
+                seed.notes.append(f"an inline_policy block is not resolved ({why})" if doc is None and why else "an inline_policy block is not resolved")
             else:
                 seed.inline[name] = doc
 
@@ -181,7 +196,9 @@ def _seed_attached(graph: _Graph, ag: access.AccessGraph, node: Any, seed: SeedI
     for item in sorted(src.attached):
         m = _ATTACHED_RE.fullmatch(item)
         arn = _emu_arn(m.group(1), m.group(2)) if m else ""
-        if not m or not _ARN_RE.fullmatch(arn) or (m.group(1) != "aws" and arn not in plan.policies):
+        if arn in plan.unseeded:
+            seed.notes.append(f"attached {plan.unseeded[arn][0]} is not seeded: {plan.unseeded[arn][1]}")
+        elif not m or not _ARN_RE.fullmatch(arn) or (m.group(1) != "aws" and arn not in plan.policies):
             seed.notes.append("an attached policy is not in the code")
         else:
             seed.attached.append(arn)
@@ -190,7 +207,9 @@ def _seed_attached(graph: _Graph, ag: access.AccessGraph, node: Any, seed: SeedI
     elif src.boundary:
         m = _ATTACHED_RE.fullmatch(src.boundary)
         arn = _emu_arn(m.group(1), m.group(2)) if m else ""
-        if not m or not _ARN_RE.fullmatch(arn) or (m.group(1) != "aws" and arn not in plan.policies):
+        if arn in plan.unseeded:
+            seed.notes.append(f"permissions boundary {plan.unseeded[arn][0]} is not seeded: {plan.unseeded[arn][1]}")
+        elif not m or not _ARN_RE.fullmatch(arn) or (m.group(1) != "aws" and arn not in plan.policies):
             seed.notes.append("permissions boundary not in the code")
         else:
             seed.boundary = arn
@@ -563,6 +582,7 @@ def run_all(corpora: Sequence[Path], fixture: Path | None, emu: Emu, endpoint: s
             if not findings and not plan.identities:
                 rows.append(Row(case.name, "case", "-", "-", "-", "not compared: nothing to compare (no ACC001/ACC002, no identity)", SKIP))
                 continue
+            rows.extend(Row(case.name, "seed", "-", subject, "-", f"not seeded: {why}", SKIP) for subject, why in plan.unseeded.values())
             emu.seed(plan)
             try:
                 rows.extend(check_findings(case.name, findings, plan, emu))
