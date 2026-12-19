@@ -73,7 +73,7 @@ def test_every_vocabulary_phrase_gets_a_step_not_the_fallback():
 
 def test_templates_per_kind():
     s = _settled("module.m.out is unresolved (module output not resolved)")
-    assert s[0].cmd == ("terragrunt", "output", "-json", "out")
+    assert s[0].cmd == ("terraform", "state", "list", "module.m")
     s = _settled("aws_s3_bucket.b.arn is known after apply")
     assert s[0].cmd == ("terraform", "state", "show", "aws_s3_bucket.b")
     s = _settled("data.aws_iam_role.r is a data source (read at plan time)")
@@ -227,8 +227,9 @@ def test_simulate_line_adds_a_context_entry_per_condition_key():
     assert step.cmd[:len(SIM)] == SIM
     tail = step.cmd[len(SIM):]
     assert tail[0] == "--context-entries" and len(tail) == 3
-    assert tail[1] == "ContextKeyName=aws:sourceip,ContextKeyValues=<value>,ContextKeyType=string"
-    assert tail[2].startswith("ContextKeyName=aws:PrincipalTag/team,")
+    assert tail[1] == "ContextKeyName=aws:sourceip,ContextKeyValues=VALUE,ContextKeyType=ip"
+    assert tail[2] == "ContextKeyName=aws:PrincipalTag/team,ContextKeyValues=VALUE,ContextKeyType=string"
+    assert not any(ch in " ".join(step.cmd) for ch in "<>|&;$")  # pasteable: no shell metacharacter
     assert "implicitDeny" in step.text and "MissingContextValues" in step.text and "unresolved" in step.text
     assert "settle-simulate" in step.text
 

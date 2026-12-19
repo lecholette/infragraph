@@ -44,9 +44,11 @@ is `unresolved`, never `holds`.
 
 A live account holds many identities no source defines. Each `live-only` identity is classed:
 
-- `aws-reserved`: path `/aws-reserved/` (Identity Center roles). A bare `AWSReservedSSO_*` name counts only when the role
-  also trusts the Identity Center SAML provider (`saml-provider/AWSSSO_..._DO_NOT_DELETE`), because anyone can pick a name.
-- `service-linked`: path `/aws-service-role/`.
+- `aws-reserved`: an Identity Center role (path `/aws-reserved/` or an `AWSReservedSSO_*` name) whose trust names only the
+  Identity Center SAML provider (`saml-provider/AWSSSO_..._DO_NOT_DELETE`).
+- `service-linked`: path `/aws-service-role/` and a trust that names only service principals.
+  A path or a name is free for anyone to pick, so neither classes an identity alone: a role with that path and a foreign
+  account, a mixed trust, an unread trust, or any user or policy is `not-in-code`.
 - `not-in-code`: everything else.
 
 The JSON carries `live_only_classes` (counts) and a `class` key on each live-only identity item; nothing is dropped.
@@ -86,8 +88,8 @@ is still stripped from the environment.
 ## Reading a simulate line (`settle-simulate`)
 
 A possible ACC001 finding whose reason is a condition or scope carries an `aws iam simulate-principal-policy` line with one
-`--context-entries ContextKeyName=<key>,ContextKeyValues=<value>,ContextKeyType=string` placeholder per Condition key of the
-statement that grants the action (keys are validated; an odd key is left out and said so). Replace each `<value>` with the
+`--context-entries ContextKeyName=<key>,ContextKeyValues=VALUE,ContextKeyType=<type>` placeholder per Condition key of the
+statement that grants the action (keys are validated; an odd key is left out and said so). Replace each `VALUE` (and the type, `ip` for aws:sourceip, `boolean`, `numeric` or `date` for the keys that need one) with the
 request context you want to test, run it, then:
 
 ```
@@ -95,5 +97,6 @@ infragraph-slicer settle-simulate <aws-output.json>
 ```
 
 It prints one line per action: `allowed`, `denied`, or `unresolved(missing keys: ...)`. `implicitDeny` that lists
-`MissingContextValues` is unresolved (supply the key), not denied. Exit 0 every action allowed, 1 any denied, 3 nothing denied
+`MissingContextValues` is unresolved (supply the key), not denied; the per-resource results are read too: `explicitDeny`
+anywhere is denied, a top-level `allowed` never hides a resource that is not allowed. Exit 0 every action allowed, 1 any denied, 3 nothing denied
 but something unresolved or the output truncated, 2 not simulate-principal-policy output. It only reads the file.

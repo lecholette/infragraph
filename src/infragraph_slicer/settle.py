@@ -107,15 +107,17 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("after-apply", re.compile(rf"{_REF} is known after apply")),
     ("function", re.compile(r"function (?P<ref>[\w-]+\(\.\.\.\)|call) cannot be evaluated here")),
     ("iteration", re.compile(rf"{_REF} depends on a for_each or count that does not resolve")),
-    ("malformed", re.compile(r"policy value is not an expression")),
+    ("malformed", re.compile(r"policy value has the wrong type")),
     ("expression", re.compile(r"expression (?P<ref>.{1,80}?) is unresolved")),
     ("prefix-list", re.compile(r"prefix list (?P<ref>pl-[0-9a-f]+) is not resolved")),
     ("service-principal", re.compile(r"service principal without aws:SourceArn/aws:SourceAccount scoping")),
     ("bucket-ref", re.compile(r"may apply to this bucket \(its bucket reference")),
-    ("omitted", re.compile(r"targets omitted from rendering")),
-    ("target", re.compile(r"(?:resource target not proven|no bindable target in code)(?: for (?P<ref>[\w-]+))?")),
+    ("omitted", re.compile(r"more reachable identities carry ranked capabilities but are not named here")),
+    ("target-wildcard", re.compile(r"no bindable target in code for (?P<entry>[\w-]+) \(Resource is a wildcard: it also covers every (?P<ref>[\w-]+) in the account")),
+    ("target", re.compile(r"(?:resource target not proven|no bindable target in code)(?! for [\w-]+ \(Resource is a wildcard)(?: for (?P<ref>[\w-]+))?")),
     ("scope", re.compile(r"condition or scope not proven")),
     ("credential", re.compile(r"stored credential read not proven")),
+    ("credential-use", re.compile(r"stored credential is readable but what it opens is not in this code")),
     ("repeat", re.compile(r"repeat expansion unresolved or truncated")),
     ("left-out", re.compile(r"some files were left out of the scan")),
     ("federated", re.compile(r"(?:federated principal|sub condition) in the trust statement at")),
@@ -123,9 +125,29 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+# bind kind of an escalation entry -> the fixed read-only listing of the live objects a wildcard Resource reaches
+_LIST_CMDS: dict[str, tuple[str, ...]] = {
+    "policy": ("aws", "iam", "list-policies", "--scope", "Local"),
+    "role": ("aws", "iam", "list-roles"),
+    "principal": ("aws", "iam", "list-roles"),
+    "other-user": ("aws", "iam", "list-users"),
+    "group": ("aws", "iam", "list-groups"),
+}
 _CONTEXT_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9:/._-]{0,127}", re.ASCII)
 SIMULATE_NOTE = ("simulate; implicitDeny with MissingContextValues is unresolved (supply the key), not denied; "
                  "`infragraph-slicer settle-simulate <output.json>` reads the result")
+
+
+# global condition keys whose simulate type is not `string` (keys arrive lower-cased); everything else is a string
+_CONTEXT_TYPES = {
+    "aws:sourceip": "ip", "aws:multifactorauthpresent": "boolean", "aws:securetransport": "boolean",
+    "aws:viaawsservice": "boolean", "aws:principalisawsservice": "boolean", "aws:multifactorauthage": "numeric",
+    "aws:currenttime": "date", "aws:tokenissuetime": "date", "aws:epochtime": "date",
+}
+
+
+def _context_type(key: str) -> str:
+    return _CONTEXT_TYPES.get(key.lower(), "string")
 
 
 def simulate_step(on: str, sim: tuple[str, ...], keys: Iterable[str]) -> Step:
@@ -135,13 +157,13 @@ def simulate_step(on: str, sim: tuple[str, ...], keys: Iterable[str]) -> Step:
     bad = 0
     for key in dict.fromkeys(keys):
         if _CONTEXT_KEY_RE.fullmatch(key):
-            good.append(f"ContextKeyName={key},ContextKeyValues=<value>,ContextKeyType=string")
+            good.append(f"ContextKeyName={key},ContextKeyValues=VALUE,ContextKeyType={_context_type(key)}")
         else:
             bad += 1
     cmd = (*sim, "--context-entries", *good) if good else sim
     note = SIMULATE_NOTE if good or not bad else "simulate"
     if good:
-        note += "; replace each <value> with the request context you want to test"
+        note += "; replace each VALUE with the request context you want to test"
     if bad:
         note += f"; {bad} condition key(s) are not a plain condition key name and are left out (see the statement)"
     return command(on, cmd, note)
@@ -167,18 +189,19 @@ def _step_for(label: str, ref: str, finding: Any) -> Step | None:
         return Step(INPUT, ref, text=f"{ref} reads an include or locals attribute that is not there: `show` on the stack's var prints "
                                      f"the input line and the include file:line to fix")
     if label == "tg-dependency":
-        return Step(INPUT, ref, text=f"{ref} comes from a Terragrunt dependency output: sync the dependency stack, or read it with "
-                                     f"`terragrunt output -json NAME` in that stack")
+        return Step(INPUT, ref, text=f"{ref} comes from a Terragrunt dependency output: sync the dependency stack, or read the output "
+                                     f"from its existing state with `terraform output -json NAME` in that stack's directory")
     if label == "var":
         return none(ref, f"{ref} has no default and nothing in the code passes it; its value is set outside the code (tfvars, "
                          f"workspace, CI). Supply it by syncing a plan (`terraform show -json <plan>` into sync --plan)")
     if label == "module":
-        head, _, out = ref.rpartition(".")
-        if head and _MODULE_RE.fullmatch(head) and _OUTPUT_RE.fullmatch(out):
-            return command(ref, ("terragrunt", "output", "-json", out),
-                           f"run in the stack that calls {head}; in a Terraform-only stack the same name with `terraform output -json`")
-        if _MODULE_RE.fullmatch(ref):
-            return command(ref, ("terraform", "state", "list", ref), "run in the stack that calls the module")
+        head, _, _out = ref.rpartition(".")
+        module = head if head and _MODULE_RE.fullmatch(head) else ref
+        if _MODULE_RE.fullmatch(module):
+            # a child module's output is not a root output, so no command prints it: this lists what the module applied
+            return command(ref, ("terraform", "state", "list", module),
+                           f"run in the stack that calls {module}; it lists what the module applied, the output's value is the expression "
+                           f"in the module's source")
         return none(ref, f"{ref} is not a plain module reference, so no command is built from it")
     if label == "data":
         parts = ref.split(".")
@@ -191,15 +214,16 @@ def _step_for(label: str, ref: str, finding: Any) -> Step | None:
             return command(ref, GET_CALLER, "the account of the credentials you run with; the code decides it only through allowed_account_ids")
         return command(ref, GET_CALLER, "the account of the credentials you run with")
     if label == "after-apply":
-        parts = ref.split(".")
-        return state_step(ref, ".".join(parts[:2]))
+        head = ref.rpartition(".")[0]  # the attribute (arn, id, ...) is the last segment; the rest is the resource address
+        return state_step(ref, head if _ADDR_RE.fullmatch(head) else ref)
     if label == "function":
         return none(ref, f"{ref} is evaluated when Terraform runs, not stored anywhere")
     if label == "iteration":
-        return none(ref, f"{ref} is the key of a for_each or count whose collection does not resolve; settle the collection first "
-                         f"(the other unresolved reference on this finding)")
+        return none(ref, f"{ref} is indexed by an each or count key that is not bound where this value is read, or whose collection does "
+                         f"not resolve; read the same value for one literal instance, or settle the collection (the other unresolved "
+                         f"reference on this finding)")
     if label == "malformed":
-        return none("policy value", "the policy value is not an expression, so there is nothing live to read; fix the source")
+        return none("policy value", "the policy value has the wrong type for its field, so there is nothing live to read; fix the source")
     if label == "expression":
         return none(ref, f"the expression {ref} is not a reference that can be looked up")
     if label == "prefix-list":
@@ -213,11 +237,18 @@ def _step_for(label: str, ref: str, finding: Any) -> Step | None:
         return none("bucket reference", "the bucket named by the configuration is an unresolved expression; settle that expression "
                                         "(its address is in the reason) and the configuration's bucket follows")
     if label == "omitted":
-        return Step(INPUT, "omitted targets", text="every omitted target is in `infragraph-slicer exposure --format json`")
+        return Step(INPUT, "omitted targets", text="the omitted identities are named in access.omitted_targets of `infragraph-slicer exposure --format json` "
+                                                          "(first 50; the count is exact)")
+    if label == "target-wildcard":
+        argv = _LIST_CMDS.get(ref)
+        if argv is not None:
+            return command(f"{ref}s the wildcard covers", argv, "read-only listing: the live objects the statement's wildcard Resource reaches, "
+                                                               "whether or not this code defines them")
+        return none(f"{ref}s the wildcard covers", "the wildcard Resource covers objects outside this code; list them with the service's list API")
     if label == "target":
-        return none(f"target of {ref or 'the entry'}", "the granting statement is literal but its Resource names nothing this code "
-                                                         "defines as the entry's target; the live target (if any) is outside this code, "
-                                                         "list it with the service's list API")
+        return none(f"target of {ref or 'the entry'}", "the granting statement is literal, but the code defines no target of the kind this entry "
+                                                         "needs that its Resource binds to; whatever its Resource covers live (a wildcard covers "
+                                                         "every object of that kind in the account) is outside this code, list it with the service's list API")
     if label == "scope":
         if sim:
             return simulate_step("condition or scope", sim, keys)
@@ -226,6 +257,9 @@ def _step_for(label: str, ref: str, finding: Any) -> Step | None:
         if sim:
             return simulate_step("stored credential read", sim, keys)
         return none("stored credential read", "whether the role may read the stored credential depends on a grant not proven here")
+    if label == "credential-use":
+        return none("what the stored credential opens", "the grant to read it is proven; which identity or system the secret's value "
+                                                         "unlocks is not in the code, so look up the secret's consumers and rotate it if unsure")
     if label == "repeat":
         return none("repeat expansion", "the for_each or count behind this resource does not resolve or is over the expansion budget; "
                                         "settle its collection (var or module output)")

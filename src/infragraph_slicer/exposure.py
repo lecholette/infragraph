@@ -1023,7 +1023,8 @@ class _Graph:
             for item in result.values:
                 if not self._append_text_values(out, item):
                     unknown = True
-                    reason = reason or unresolved.phrase(unresolved.Unresolved(unresolved.MALFORMED_POLICY, safe_inline(raw, 80)))
+                    reason = reason or unresolved.phrase(unresolved.Unresolved(
+                        unresolved.MALFORMED_POLICY, f"{safe_inline(field_name, 40)} is {unresolved.type_noun(item)}; a string or a list of strings is expected"))
                     if unresolved_raws is not None:  # an unreadable value is part of the unknown, not explained by refs
                         unresolved_raws.append(raw)
         if unknown:
@@ -1132,7 +1133,7 @@ class _Graph:
         if unknown:
             why = unresolved.phrase(
                 unresolved.Unresolved(unresolved.ACCOUNT_UNRESOLVED, hole.source) if hole is not None
-                else unresolved.Unresolved(unresolved.MALFORMED_POLICY, safe_inline(pid, 80)))
+                else unresolved.Unresolved(unresolved.MALFORMED_POLICY, f"a principal id is {unresolved.type_noun(pid)}; a string or a list of strings is expected"))
         return out, arns, unknown, possible, why
 
     def _principal_values(

@@ -73,7 +73,7 @@ def test_literal_wildcard_policy_reports_the_real_reason_not_unresolved(tmp_path
     fs = [f for f in _acc(r, "ACC001") if f.confidence == "possible"]
     assert fs and all(f.possible_reason.startswith(("no bindable target in code", "resource target not proven")) for f in fs)
     assert any(f.possible_reason.startswith("no bindable target in code") for f in fs)
-    assert all("(statement at main.tf:" in f.possible_reason for f in fs)
+    assert all("(statement in the block at main.tf:" in f.possible_reason for f in fs)
     md = render_markdown(r)
     assert "(possible: no bindable target in code" in md
     assert "policy value unresolved" not in md  # every input of this policy is a literal

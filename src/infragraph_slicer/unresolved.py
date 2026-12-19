@@ -47,6 +47,21 @@ class Unresolved:
             raise ValueError(f"unknown unresolved kind: {self.kind!r}")
 
 
+def type_noun(value: Any) -> str:
+    """What a value is, in words, for a reason: never the value itself (it may be a secret or a huge object)."""
+    if isinstance(value, dict):
+        return "an object"
+    if isinstance(value, (list, tuple)):
+        return "a list"
+    if isinstance(value, bool):
+        return "a bool"
+    if isinstance(value, (int, float)):
+        return "a number"
+    if value is None:
+        return "null"
+    return "a value of another type"
+
+
 def is_generic(reason: str) -> bool:
     return reason.strip().lower() in _GENERIC
 
@@ -84,7 +99,7 @@ def phrase(item: Unresolved) -> str:
     if kind == ITERATION_KEY:
         return f"{ref or 'an iteration key'} depends on a for_each or count that does not resolve"
     if kind == MALFORMED_POLICY:
-        return f"policy value is not an expression ({ref})" if ref else "policy value is not an expression"
+        return f"policy value has the wrong type ({ref})" if ref else "policy value has the wrong type"
     if kind == ACCOUNT_UNRESOLVED:
         return f"{ref or 'the account id'} is unresolved (account not decided)"
     return f"expression {ref} is unresolved" if ref else "an expression is unresolved"
@@ -93,11 +108,12 @@ def phrase(item: Unresolved) -> str:
 _TOKEN = re.compile(
     r"(?P<each>\beach\.(?:key|value)\b)|(?P<count>\bcount\.index\b)"
     r"|\bvar\.(?P<var>[A-Za-z_][\w-]*)"
-    r"|\bmodule\.(?P<mod>[A-Za-z_][\w-]*)(?:\[[^\]]*\])?(?:\.(?P<modout>[A-Za-z_][\w-]*))?"
+    r"|\bmodule\.(?P<mod>[A-Za-z_][\w-]*)(?P<modidx>\[[^\]]*\])?(?:\.(?P<modout>[A-Za-z_][\w-]*))?"
     r"|\bdata\.(?P<dtype>[A-Za-z_][\w-]*)\.(?P<dname>[A-Za-z_][\w-]*)(?:\.(?P<dattr>[A-Za-z_][\w-]*))?"
     r"|\b(?P<rtype>(?:aws|random|null|tls|time)_[A-Za-z0-9_]+)\.(?P<rname>[A-Za-z_][\w-]*)(?:\.(?P<rattr>[A-Za-z_][\w-]*))?"
     r"|\b(?P<fn>[a-z][a-z0-9_]*)\("
 )
+_ITER_INDEX = re.compile(r"\b(?:each\.(?:key|value)|count\.index)\b")
 _PURE_FUNCTIONS = frozenset({
     "format", "join", "concat", "lower", "upper", "merge", "tolist", "toset", "tomap", "tostring", "jsonencode",
     "element", "lookup", "try", "can", "coalesce", "flatten", "keys", "values", "split", "replace", "regex",
@@ -118,7 +134,10 @@ def classify_expr(raw: Any) -> Unresolved | None:
         if match.group("var"):
             return Unresolved(VAR_NO_VALUE, f"var.{match.group('var')}")
         if match.group("mod"):
-            ref = f"module.{match.group('mod')}" + (f".{match.group('modout')}" if match.group("modout") else "")
+            index = match.group("modidx") or ""
+            ref = f"module.{match.group('mod')}{index}" + (f".{match.group('modout')}" if match.group("modout") else "")
+            if _ITER_INDEX.search(index):  # the output is not what fails: the instance key is not bound where this is read
+                return Unresolved(ITERATION_KEY, ref)
             return Unresolved(MODULE_OUTPUT, ref)
         if match.group("dtype"):
             ref = f"data.{match.group('dtype')}.{match.group('dname')}" + (f".{match.group('dattr')}" if match.group("dattr") else "")
