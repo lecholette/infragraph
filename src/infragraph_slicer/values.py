@@ -456,7 +456,7 @@ class ValueResolver:
         # module path -> (account, inferred, path prefix) of the stack it lives in, when one is established; set by the
         # graph that can read provider blocks. A decided account resolves caller_identity / get_aws_account_id();
         # an inferred (path-only) one never does.
-        self.stack_account: Callable[[str], tuple[str, bool, str] | None] | None = None
+        self.stack_account: Callable[[str], tuple[str, bool, str, tuple[str, ...]] | None] | None = None
         self._binding = False
 
     def resolve(self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None) -> Resolution:
@@ -875,6 +875,9 @@ class ValueResolver:
             if isinstance(bound, str) and re.fullmatch(r"\d{12}", bound):
                 return resolved(bound)
         source = f"data.aws_caller_identity.{data_name}.account_id"
+        if target is not None and str(target.attrs.get("provider") or "").strip("${} ") not in ("", "aws"):
+            # read through a non-default provider: the stack's default-provider account says nothing about it
+            return resolved(AccountIdHole(source, ""))
         bound = self._bound_account(node.module_path)
         if bound is not None and not bound[1]:
             return resolved(bound[0])
@@ -1044,12 +1047,14 @@ class ValueResolver:
             self._note_first(*_var_failure(name, result.reason))
             if "get_aws_account_id" in result.reason:
                 bound = self._bound_account(target.module_path)
-                if bound is not None and not bound[1]:
+                # get_aws_account_id() is the runtime credentials' account: only allowed_account_ids pins it, an
+                # assume_role only moves the provider into another account
+                if bound is not None and not bound[1] and bound[3] == ("allowed_account_ids",):
                     return resolved(bound[0])
         return result
 
-    def _bound_account(self, module_path: str) -> tuple[str, bool, str] | None:
-        """(account, inferred, path prefix) of the stack `module_path` lives in; None when none or while it is being decided."""
+    def _bound_account(self, module_path: str) -> tuple[str, bool, str, tuple[str, ...]] | None:
+        """(account, inferred, path prefix, via) of the stack `module_path` lives in; None when none or while it is being decided."""
         if self.stack_account is None or self._binding:
             return None
         self._binding = True

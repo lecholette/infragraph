@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .safe_text import safe_inline
+
 VERIFICATION = {
     "live_verified": False,
     "note": "static answer from the files; sync never calls AWS. Whether the account and region are really in use is a separate read-only live check: run `infragraph-slicer drift <root> --account <id>` (not run here)",
@@ -287,7 +289,7 @@ def _path_account_fact(out: dict[str, Any], meta: dict[str, Any]) -> None:
     if found is None:
         return
     value, prefix = found
-    out["account"] = {"value": value, "via": [PATH_VIA], "inferred": True, "path": prefix, "file": str(meta.get("hcl") or meta.get("path") or ""), "line": 1}
+    out["account"] = {"value": value, "via": [PATH_VIA], "inferred": True, "path": safe_inline(prefix, 200), "file": str(meta.get("hcl") or meta.get("path") or ""), "line": 1}
 
 
 def short(fact: Any) -> str:

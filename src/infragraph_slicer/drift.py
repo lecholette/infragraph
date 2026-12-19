@@ -322,16 +322,26 @@ def source_view(graph: _Graph, account: str) -> SourceView:
 
 # ---- comparison ----
 
+def _trust_kinds(trust: LivePolicyDoc | None) -> list[tuple[str, str]] | None:
+    """Every (kind, value) principal the role's trust names; None when the trust was not read or names nothing."""
+    if trust is None or not trust.parsed or not trust.statements:
+        return None
+    found = [pair for st in trust.statements for pair in st.principals]
+    return found or None
+
+
 def live_class(path: str, name: str, trust: LivePolicyDoc | None) -> str:
-    """What a live-only identity is. The path decides (/aws-reserved/ for Identity Center roles, /aws-service-role/ for
-    service-linked roles); a bare AWSReservedSSO_ name counts only when the role also trusts the Identity Center SAML
-    provider, because a name anyone can pick must never move an identity out of the exit code."""
-    if path.startswith("/aws-service-role/"):
+    """What a live-only identity is. A path or a name is free for anyone to pick, so neither moves an identity out of
+    the exit code alone: a service-linked role must trust only service principals, an Identity Center role only the
+    Identity Center SAML provider. Anything else (a foreign account, a mix, an unread trust, a user, a policy) is
+    not-in-code."""
+    principals = _trust_kinds(trust)
+    if principals is None:
+        return NOT_IN_CODE
+    if path.startswith("/aws-service-role/") and all(kind == "Service" for kind, _ in principals):
         return SERVICE_LINKED
-    if path.startswith("/aws-reserved/"):
-        return AWS_RESERVED
-    if name.startswith("AWSReservedSSO_") and trust is not None and trust.parsed and any(
-            kind == "Federated" and _SSO_SAML.fullmatch(value) for st in trust.statements for kind, value in st.principals):
+    if (path.startswith("/aws-reserved/") or name.startswith("AWSReservedSSO_")) and all(
+            kind == "Federated" and _SSO_SAML.fullmatch(value) for kind, value in principals):
         return AWS_RESERVED
     return NOT_IN_CODE
 

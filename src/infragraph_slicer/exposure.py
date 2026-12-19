@@ -576,14 +576,15 @@ class _Graph:
         self.resolver.stack_account = self._stack_account
         self._prune_zero_instances()
 
-    def _stack_account(self, module_path: str) -> tuple[str, bool, str] | None:
+    def _stack_account(self, module_path: str) -> tuple[str, bool, str, tuple[str, ...]] | None:
         from . import coverage
 
         found = coverage.stack_account_of(self, module_path)
         value = found[1].get("value") if found else None
         if found is None or not isinstance(value, str):
             return None
-        return value, bool(found[1].get("inferred")), str(found[1].get("path", ""))
+        via = found[1].get("via")
+        return value, bool(found[1].get("inferred")), str(found[1].get("path", "")), tuple(via) if isinstance(via, list) else ()
 
     def _prune_zero_instances(self) -> None:
         kept = [n for n in self.nodes if not (

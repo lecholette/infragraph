@@ -58,3 +58,37 @@ def test_bad_input_is_exit_2(tmp_path, capsys, raw):
 def test_terminal_control_chars_never_reach_output(tmp_path, capsys):
     main(["settle-simulate", str(_out(tmp_path, [_r("iam:A\x1b[31m", "implicitDeny", ["k\x1b[2J"])]))])
     assert "\x1b" not in capsys.readouterr().out
+
+
+def _res(decision, missing=(), name="arn:aws:s3:::b/*"):
+    return {"EvalResourceName": name, "EvalResourceDecision": decision, "MissingContextValues": list(missing)}
+
+
+def test_resource_level_missing_keys_make_a_top_level_implicit_deny_unresolved(tmp_path, capsys):
+    r = _r("s3:GetObject", "implicitDeny")
+    r["ResourceSpecificResults"] = [_res("implicitDeny", ["aws:SourceVpce"])]
+    assert main(["settle-simulate", str(_out(tmp_path, [r]))]) == 3
+    assert "unresolved(missing keys: aws:SourceVpce)" in capsys.readouterr().out
+
+
+def test_a_top_level_allow_does_not_hide_a_resource_that_is_not_allowed(tmp_path, capsys):
+    r = _r("s3:GetObject", "allowed")
+    r["ResourceSpecificResults"] = [_res("allowed"), _res("implicitDeny", ["aws:SourceVpce"])]
+    assert main(["settle-simulate", str(_out(tmp_path, [r]))]) == 3  # never read as allowed
+    r["ResourceSpecificResults"] = [_res("implicitDeny")]
+    assert main(["settle-simulate", str(_out(tmp_path, [r]))]) == 1  # a resource that is plainly not allowed
+    r["ResourceSpecificResults"] = [_res("allowed")]
+    assert main(["settle-simulate", str(_out(tmp_path, [r]))]) == 0
+
+
+def test_explicit_deny_is_denied_even_with_missing_keys(tmp_path, capsys):
+    assert main(["settle-simulate", str(_out(tmp_path, [_r("s3:GetObject", "explicitDeny", ["aws:SourceIp"])]))]) == 1
+    r = _r("s3:GetObject", "allowed")
+    r["ResourceSpecificResults"] = [_res("explicitDeny")]
+    assert main(["settle-simulate", str(_out(tmp_path, [r]))]) == 1
+
+
+def test_unknown_resource_decision_is_refused(tmp_path):
+    r = _r("s3:GetObject", "allowed")
+    r["ResourceSpecificResults"] = [_res("maybe")]
+    assert main(["settle-simulate", str(_out(tmp_path, [r]))]) == 2

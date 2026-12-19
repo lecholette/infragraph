@@ -176,3 +176,49 @@ def test_inferred_account_reason_gets_a_fixed_read_only_settle_command(tmp_path)
     f = _findings(conn, "EXP003")[0]
     cmds = [s for s in f.settle if s.kind == "command"]
     assert any(s.cmd == ("aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text") and "111111111111" in s.text for s in cmds)
+
+
+PROVIDER_ASSUME_222 = 'provider "aws" {\n  region = "us-east-1"\n  assume_role {\n    role_arn = "arn:aws:iam::222222222222:role/deployer"\n  }\n}\n'
+
+ALIAS_MODULE = '''
+provider "aws" {
+  alias  = "sec"
+  region = "us-east-1"
+  assume_role { role_arn = "arn:aws:iam::222222222222:role/x" }
+}
+data "aws_caller_identity" "sec" { provider = aws.sec }
+resource "aws_iam_role" "r" {
+  name = "r"
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { AWS = "arn:aws:iam::${data.aws_caller_identity.sec.account_id}:root" }, Action = "sts:AssumeRole" }] })
+}
+'''
+
+
+def test_caller_identity_on_a_provider_alias_is_not_the_default_provider_account(tmp_path):
+    # the default provider is pinned to 111111111111, but this data source reads through aws.sec (another account)
+    conn = _repo(tmp_path, ALIAS_MODULE, PROVIDER_111)
+    found = _findings(conn, "EXP003")
+    assert found and all(f.confidence == "possible" for f in found), "an aliased caller_identity must not read as the default account"
+
+
+def test_get_aws_account_id_is_not_the_account_a_provider_assumes_into(tmp_path):
+    # get_aws_account_id() is the runtime credentials' account; assume_role only changes the provider's account
+    conn = _repo(tmp_path, CALLER_MODULE, PROVIDER_ASSUME_222, inputs="aws_account_id = get_aws_account_id()")
+    assert [f for f in _findings(conn, "EXP006") + _findings(conn, "EXP003") if f.confidence == "possible"], "finding must stay"
+    assert _resolve(conn, "aws_iam_role.v", "${var.aws_account_id}").unresolved
+
+
+def test_caller_identity_binds_to_the_account_a_provider_assumes_into(tmp_path):
+    conn = _repo(tmp_path, CALLER_MODULE, PROVIDER_ASSUME_222, inputs='aws_account_id = "222222222222"')
+    assert _resolve(conn, "aws_iam_role.r", "${data.aws_caller_identity.current.account_id}").values == ("222222222222",)
+
+
+def test_path_text_in_a_reason_is_sanitized(tmp_path):
+    import json
+
+    stack = "live/\x1b[31mRED\x1b[0m`x`[a](http:evil)/111111111111/app"
+    conn = _repo(tmp_path, TRUST_MODULE, PROVIDER_NONE, stack=stack)
+    f = _findings(conn, "EXP003")[0]
+    text = json.dumps(f.to_dict()["possible_reason"]) + f.possible_reason
+    assert "\x1b" not in f.possible_reason and "`" not in f.possible_reason
+    assert "111111111111" in f.possible_reason and "inferred from path" in f.possible_reason

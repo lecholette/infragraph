@@ -385,6 +385,19 @@ def _sso_by_name(name: str) -> dict[str, Any]:
     return r
 
 
+def _reserved(name: str, path: str = "/aws-reserved/sso.amazonaws.com/", **kw: Any) -> dict[str, Any]:
+    """An Identity Center role as AWS makes it: reserved path and the SAML trust."""
+    r = _sso_by_name(name)
+    r["RolePolicyList"] = [{"PolicyName": n, "PolicyDocument": d} for n, d in (kw.get("inline") or {}).items()]
+    return _with_path(r, path)
+
+
+def _foreign_trust(r: dict[str, Any], principal: dict[str, Any] | None = None) -> dict[str, Any]:
+    doc = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": principal or {"AWS": "arn:aws:iam::999999999999:root"}, "Action": "sts:AssumeRole"}]}
+    r["AssumeRolePolicyDocument"] = urllib.parse.quote(json.dumps(doc))
+    return r
+
+
 def classed(tmp_path, tree, capsys, *extra_roles):
     raw = snap(role(), *extra_roles)
     rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, raw)), "--json"], capsys)
@@ -393,8 +406,8 @@ def classed(tmp_path, tree, capsys, *extra_roles):
 
 def test_reserved_and_service_linked_live_only_roles_are_classed_and_do_not_drive_exit_1(tmp_path, tree, capsys):
     rc, p = classed(tmp_path, tree, capsys,
-                    _with_path(role(SSO, attached=()), "/aws-reserved/sso.amazonaws.com/"),
-                    _with_path(role("ByNameOnly", attached=()), "/aws-reserved/sso.amazonaws.com/us-west-2/"),
+                    _reserved(SSO),
+                    _reserved("ByNameOnly", "/aws-reserved/sso.amazonaws.com/us-west-2/"),
                     _with_path(role(SLR, attached=()), "/aws-service-role/support.amazonaws.com/"),
                     _sso_by_name("AWSReservedSSO_Other_1"))
     assert p["live_only_classes"] == {"aws-reserved": 3, "service-linked": 1, "not-in-code": 0}
@@ -413,7 +426,7 @@ def test_not_in_code_live_only_still_exits_1_and_escalation_leads_the_look_list(
 
 
 def test_reserved_role_that_escalates_live_still_fails_the_control(tmp_path, tree, capsys):
-    rc, p = classed(tmp_path, tree, capsys, _with_path(role(SSO, attached=(), inline={"p": ESCALATE}), "/aws-reserved/sso.amazonaws.com/"))
+    rc, p = classed(tmp_path, tree, capsys, _reserved(SSO, inline={"p": ESCALATE}))
     assert rc == 1 and any(c["rule"] == "ACC001" and c["live"] == "fails" for c in p["controls"])
     assert any(n["name"] == SSO for n in p["needs_a_look"])
 
@@ -425,7 +438,7 @@ def test_drifted_identity_is_in_the_look_list(tmp_path, tree, capsys):
 
 
 def test_markdown_leads_with_needs_a_look_and_lists_reserved_in_their_own_section(tmp_path, tree, capsys):
-    raw = snap(role(), _with_path(role(SSO, attached=()), "/aws-reserved/sso.amazonaws.com/"),
+    raw = snap(role(), _reserved(SSO),
                _with_path(role(SLR, attached=()), "/aws-service-role/support.amazonaws.com/"), role("ops", attached=(), inline={"p": ESCALATE}))
     rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, raw))], capsys)
     assert rc == 1
@@ -436,14 +449,14 @@ def test_markdown_leads_with_needs_a_look_and_lists_reserved_in_their_own_sectio
 
 
 def test_markdown_with_only_reserved_live_only_says_no_drift(tmp_path, tree, capsys):
-    raw = snap(role(), _with_path(role(SSO, attached=()), "/aws-reserved/sso.amazonaws.com/"))
+    raw = snap(role(), _reserved(SSO))
     rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, raw))], capsys)
     assert rc == 0 and "no drift found" in out and "Needs a look\n\nNothing." in out
 
 
 def test_live_run_through_the_fake_aws_classes_live_only_roles(tmp_path, tree, capsys, fake):
     configure, _calls = fake
-    configure(snap(role(), _with_path(role(SSO, attached=()), "/aws-reserved/sso.amazonaws.com/")))
+    configure(snap(role(), _reserved(SSO)))
     rc, out, _ = drift([str(tree), "--account", ACCT, "--out", str(tmp_path / "o"), "--json"], capsys)
     assert rc == 0 and json.loads(out)["live_only_classes"]["aws-reserved"] == 1
 
@@ -452,3 +465,26 @@ def test_a_role_that_only_borrows_the_reserved_name_is_not_exempt(tmp_path, tree
     """The name is free for anyone to pick: without the path or the Identity Center SAML trust it is not-in-code and drives exit 1."""
     rc, p = classed(tmp_path, tree, capsys, role("AWSReservedSSO_Admin_deadbeef", attached=()))
     assert rc == 1 and p["live_only_classes"] == {"aws-reserved": 0, "service-linked": 0, "not-in-code": 1}
+
+
+def test_reserved_or_service_role_path_with_a_foreign_trust_is_not_exempt(tmp_path, tree, capsys):
+    """A path anyone can pick moves nothing out of the exit code: the trust must be what AWS itself creates."""
+    backdoor = [
+        _foreign_trust(_with_path(role("backdoor", attached=("arn:aws:iam::aws:policy/AmazonS3FullAccess",)), "/aws-reserved/sso.amazonaws.com/")),
+        _foreign_trust(_with_path(role("backdoor2", attached=()), "/aws-service-role/evil.amazonaws.com/")),
+        _foreign_trust(_with_path(role("mixed", attached=()), "/aws-service-role/x.amazonaws.com/"), {"Service": "x.amazonaws.com", "AWS": "arn:aws:iam::999999999999:root"}),
+        _with_path(role("svc_on_reserved_path", attached=()), "/aws-reserved/sso.amazonaws.com/"),  # service trust on the SSO path
+    ]
+    for r in backdoor:
+        rc, p = classed(tmp_path, tree, capsys, r)
+        assert rc == 1 and p["live_only_classes"] == {"aws-reserved": 0, "service-linked": 0, "not-in-code": 1}, r["RoleName"]
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, snap(role(), backdoor[0])))], capsys)
+    assert rc == 1 and "no drift found" not in out
+
+
+def test_reserved_path_on_a_user_or_policy_is_not_exempt(tmp_path, tree, capsys):
+    raw = snap(role())
+    raw["UserDetailList"] = [{"UserName": "u", "Path": "/aws-reserved/sso.amazonaws.com/", "Arn": f"arn:aws:iam::{ACCT}:user/aws-reserved/sso.amazonaws.com/u", "AttachedManagedPolicies": [], "UserPolicyList": [], "GroupList": []}]
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, raw)), "--json"], capsys)
+    p = json.loads(out)
+    assert rc == 1 and p["live_only_classes"]["not-in-code"] >= 1 and p["live_only_classes"]["aws-reserved"] == 0

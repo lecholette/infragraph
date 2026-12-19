@@ -29,6 +29,13 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     p.set_defaults(command="settle-simulate")
 
 
+def _keys(item: dict[str, Any]) -> list[str]:
+    missing = item.get("MissingContextValues") or []
+    if not isinstance(missing, list):
+        raise SimulateOutputError("MissingContextValues is not a list")
+    return [str(k) for k in missing]
+
+
 def classify(raw: Any) -> tuple[list[tuple[str, str, list[str]]], bool]:
     """(action, state, missing keys) per evaluation result, and whether the output was truncated."""
     if not isinstance(raw, dict) or not isinstance(raw.get("EvaluationResults"), list) or not raw["EvaluationResults"]:
@@ -40,11 +47,15 @@ def classify(raw: Any) -> tuple[list[tuple[str, str, list[str]]], bool]:
         action, decision = item.get("EvalActionName"), item.get("EvalDecision")
         if not isinstance(action, str) or decision not in _DECISIONS:
             raise SimulateOutputError("an EvaluationResults entry lacks EvalActionName or a known EvalDecision")
-        missing = item.get("MissingContextValues") or []
-        if not isinstance(missing, list):
-            raise SimulateOutputError("MissingContextValues is not a list")
-        keys = [str(k) for k in missing]
-        if decision == "allowed":
+        decisions, keys = [decision], _keys(item)
+        for res in item.get("ResourceSpecificResults") or []:
+            if not isinstance(res, dict) or res.get("EvalResourceDecision") not in _DECISIONS:
+                raise SimulateOutputError("a ResourceSpecificResults entry lacks a known EvalResourceDecision")
+            decisions.append(res["EvalResourceDecision"])
+            keys += [k for k in _keys(res) if k not in keys]
+        if "explicitDeny" in decisions:
+            state = DENIED  # a deny that applied is definite whatever other keys were missing
+        elif all(d == "allowed" for d in decisions):
             state = ALLOWED
         elif keys:
             state = UNRESOLVED  # a condition could not be evaluated: supply the key and run again
