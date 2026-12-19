@@ -81,7 +81,7 @@ def phrase(item: Unresolved) -> str:
         who = ref or "a variable"
         return {
             "get_env": f"{who} is fed by a Terragrunt input from get_env(...), read at run time (pass --tg-env NAME=VALUE)",
-            "get_aws_account_id": f"{who} is fed by get_aws_account_id(), read at run time (pass --account or --tg-env)",
+            "get_aws_account_id": f"{who} is fed by get_aws_account_id(), read at run time (pass --account-id to exposure, or --tg-env to sync)",
             "missing-include": f"{who} is fed by a Terragrunt input that reads an include or locals attribute that is missing",
             "no-input": f"{who} has no value (no default; no Terragrunt input passes it)",
             "dependency-output": f"{who} is fed by a Terragrunt dependency output that does not resolve",
