@@ -123,15 +123,17 @@ Each command has `--help`.
 
 `exposure` reports findings with a confidence: **confirmed** (proven from the code), **possible** (depends on a value that couldn't be resolved, with the reason) or **mitigated** (a guard was found, such as a condition or a disabled endpoint). Unresolved values never read as safe.
 
-Every possible finding carries a `possible_reason` and every finding a stable `id`, so you can settle one item at a time.
+Every possible finding names what is unresolved (for example `var.aws_account_id has no value`, a `get_env` call, a module output) and carries a settle step: a read-only AWS command with validated values, an input to pass (`sync --state` / `--plan` with JSON you trust), or a plain statement that nothing read-only settles it. Settle steps never run terraform or terragrunt in the scanned repo. Every finding has an `id` that is stable across runs on the same input.
 
 The default markdown is compact: confirmed findings first with full evidence, then possible and mitigated findings collapsed by identity and granting statement, each group with its top reason and the read-only command that settles it. `--expand possible|mitigated|all` shows every member, and `--format jsonl` gives one finding per line for `grep` or `jq`. JSON always keeps every finding.
+
+A stack's account can come from its path (`aws/prod/<account>/<region>/`). It is labelled as a path convention and used for display, scope and settle steps, but never clears or confirms a finding on its own.
 
 Each finding is tagged `prod`, `nonprod` or `unknown`, inferred from paths like `aws/prod/<account>/` and from the stack that instantiates a shared module. `--prod` and `--nonprod` filter the markdown only and say how many findings they hid; `unknown` never counts as nonprod.
 
 JSON output is minified (add `--pretty` for people) and stores each rule's text and each unresolved-value gap once. `--confidence`, `--rule`, `--anchor` and `--limit` narrow the output, and every narrowed view says how many findings it left out, how many of those were unresolved, and the command that shows the rest. `--fail-on` always looks at every finding.
 
-ACC001/ACC002 settle commands include a read-only `aws iam simulate-principal-policy` line naming the role that holds the permission. Run it against your account to settle a possible finding with AWS's own evaluator, including your SCPs and permission boundaries.
+ACC001/ACC002 settle commands include a read-only `aws iam simulate-principal-policy` line naming the role that holds the permission. Condition keys appear as typed `--context-entries` placeholders. `infragraph-slicer settle-simulate <output.json>` reads AWS's answer and says allowed, denied, or unresolved with the missing keys named (exit 0/1/3). Run it against your account to settle a possible finding with AWS's own evaluator, including your SCPs and permission boundaries.
 
 Rules cover public exposure, cross-account trust, wildcard grants, hardening (IMDSv2, encryption, logging, WAF log redaction of Authorization and Cookie headers) and access paths:
 
@@ -157,6 +159,8 @@ infragraph-slicer drift graph.db --account 123456789012 --profile my-readonly-pr
 `drift` makes exactly two read-only AWS calls: `sts get-caller-identity` and `iam get-account-authorization-details`. You type the account. If your credentials point at a different one, it stops before reading IAM. It needs `iam:GetAccountAuthorizationDetails`, which is included in the AWS managed `SecurityAudit` and `ReadOnlyAccess` policies. It then compares the IAM it read with the code and reruns ACC001/ACC002 on the live data. The snapshot it saves contains full policy text and is written mode 600. Keep it out of version control. Rerun offline with `--from drift/drift-<account>.json`. Details in [docs/drift.md](docs/drift.md).
 
 If your AWS SSO session has expired, `drift` stops before reading IAM and tells you to run `aws sso login --profile <profile>`.
+
+Live-only identities are split into `aws-reserved` (Identity Center), `service-linked` and `not-in-code`. A role counts as reserved or service-linked only when its path and its trust are the ones AWS itself creates; users, groups and policies are always `not-in-code`. Reserved and service-linked roles don't make `drift` exit 1 on their own, but a live escalation on any of them still does. A policy that isn't one whole document (a choice between documents, a merge, a dynamic block) reads `unresolved`, never as a guessed union.
 
 ## Code plus real state
 
