@@ -428,19 +428,174 @@ def stack_deployments(conn: sqlite3.Connection, graph: _Graph | None = None, onl
     return _deployments(graph, _Stacks(conn, graph.by_id), only)
 
 
-def stack_account_of(graph: _Graph, module_path: str) -> tuple[str, dict[str, Any]] | None:
-    """(stack module id, account fact) of the stack `module_path` lives in; None outside any stack.
-
-    The fact is the one coverage reports: `value` when decided, else `unresolved` (possibly with `candidates`).
-    Memoised on the graph."""
+def _stack_account_cache(graph: _Graph) -> dict[str, Any]:
     cache: dict[str, Any] | None = graph.__dict__.get("_stack_account_cache")
     if cache is None:
         stacks = _Stacks(None, graph.by_id)
         cache = {"stacks": stacks, "account": {sid: dep["account"] for sid, dep in _deployments(graph, stacks, None).items()}}
         graph.__dict__["_stack_account_cache"] = cache
+    return cache
+
+
+def stack_account_of(graph: _Graph, module_path: str) -> tuple[str, dict[str, Any]] | None:
+    """(stack module id, account fact) of the stack `module_path` lives in; None outside any stack.
+
+    The fact is the one coverage reports: `value` when decided, else `unresolved` (possibly with `candidates`).
+    Memoised on the graph."""
+    cache = _stack_account_cache(graph)
     sid = cache["stacks"].of_module_path(module_path)
     fact = cache["account"].get(sid) if sid else None
     return (sid, fact) if fact is not None else None
+
+
+ACCOUNT_EVIDENCE_ALLOWED = "provider allowed_account_ids"
+ACCOUNT_EVIDENCE_ASSUME = "provider assume_role"
+ACCOUNT_EVIDENCE_INPUT = "terragrunt input"
+ACCOUNT_EVIDENCE_PATH = deploy.PATH_VIA
+_VAR_REF_RE = re.compile(r"\bvar\.([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _fact_sources(fact: dict[str, Any]) -> list[dict[str, Any]]:
+    out = [s for s in fact.get("sources") or [] if isinstance(s, dict)]
+    for rec in fact.get("from") or []:
+        if isinstance(rec, dict):
+            out.extend(s for s in rec.get("sources") or [] if isinstance(s, dict))
+    return out
+
+
+def _from_inputs(fact: dict[str, Any]) -> bool:
+    for src in _fact_sources(fact):
+        steps = src.get("via")
+        if isinstance(steps, list) and any(isinstance(step, str) and step.startswith("inputs.") for step in steps):
+            return True
+    return False
+
+
+def _strings(value: Any):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def _supplied_inputs(graph: _Graph, sid: str) -> set[str]:
+    node = graph.by_id.get(sid)
+    meta = node.attrs.get(terragrunt.STACK_KEY) if node is not None else None
+    if not isinstance(meta, dict):
+        return set()
+    out: set[str] = set()
+    for entry in meta.get("inputs_provenance") or []:
+        if isinstance(entry, dict) and entry.get("input") and not entry.get("ignored"):
+            out.add(str(entry["input"]))
+    return out
+
+
+def _provider_locations(fact: dict[str, Any]) -> set[tuple[Any, Any]]:
+    locs = {(rec.get("file"), rec.get("line")) for rec in fact.get("from") or [] if isinstance(rec, dict) and rec.get("file")}
+    return locs or {(fact.get("file"), fact.get("line"))}
+
+
+def _provider_var_names(graph: _Graph, sid: str, fact: dict[str, Any]) -> set[str]:
+    locs = _provider_locations(fact)
+    names: set[str] = set()
+    for node in graph.nodes:
+        if node.kind != "provider" or node.type != "aws" or node.module_path != sid:
+            continue
+        if (node.file, node.start_line) not in locs:
+            continue
+        raw = [node.attrs.get(k) for k in ("allowed_account_ids", "assume_role") if k in node.attrs]
+        for text in _strings(raw):
+            names.update(_VAR_REF_RE.findall(text))
+    return names
+
+
+def _from_stack_input(graph: _Graph, sid: str, fact: dict[str, Any]) -> bool:
+    supplied = _supplied_inputs(graph, sid)
+    return bool(supplied and _provider_var_names(graph, sid, fact) & supplied)
+
+
+def _account_vias(fact: dict[str, Any]) -> set[str]:
+    via = fact.get("via")
+    if isinstance(via, list) and via:
+        return {str(item) for item in via}
+    out: set[str] = set()
+    for rec in fact.get("from") or []:
+        if isinstance(rec, dict) and rec.get("via"):
+            out.add(str(rec["via"]))
+    return out
+
+
+def account_evidence(graph: _Graph, sid: str, fact: dict[str, Any]) -> str:
+    """The evidence label for a decided stack account fact: path convention, terragrunt input or provider field."""
+    if fact.get("inferred"):
+        return ACCOUNT_EVIDENCE_PATH
+    if _from_inputs(fact) or _from_stack_input(graph, sid, fact):
+        return ACCOUNT_EVIDENCE_INPUT
+    vias = _account_vias(fact)
+    if "allowed_account_ids" in vias:
+        return ACCOUNT_EVIDENCE_ALLOWED
+    if "assume_role.role_arn" in vias:
+        return ACCOUNT_EVIDENCE_ASSUME
+    return ""
+
+
+def _account_value(fact: Any) -> str:
+    value = fact.get("value") if isinstance(fact, dict) else None
+    return value if isinstance(value, str) else ""
+
+
+def _add_stack_account(known: dict[str, dict[str, Any]], graph: _Graph, sid: str, path: str, value: str, fact: dict[str, Any]) -> None:
+    row = known.setdefault(value, {"stacks": 0, "evidence": set(), "aliases": set()})
+    row["stacks"] += 1
+    row["evidence"].add(account_evidence(graph, sid, fact))
+    row["aliases"].add(deploy.path_alias(path))
+
+
+def _known_account_rows(known: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "account": account,
+            "aliases": sorted(known[account]["aliases"] - {""}),
+            "stacks": known[account]["stacks"],
+            "evidence": ", ".join(sorted(known[account]["evidence"] - {""})),
+        }
+        for account in sorted(known)
+    ]
+
+
+def _undecided_rows(count: int, reasons: set[str]) -> list[dict[str, Any]]:
+    if not count:
+        return []
+    return [{
+        "account": "undecided",
+        "aliases": [],
+        "stacks": count,
+        "evidence": "; ".join(sorted(reasons - {""})) or "no account decided",
+    }]
+
+
+def stack_account_rows(graph: _Graph) -> list[dict[str, Any]]:
+    """One row per decided stack account (with its directory alias and evidence), plus one undecided row.
+
+    Sorted by account, undecided last; stable across PYTHONHASHSEED."""
+    cache = _stack_account_cache(graph)
+    stacks: _Stacks = cache["stacks"]
+    known: dict[str, dict[str, Any]] = {}
+    undecided = 0
+    reasons: set[str] = set()
+    for sid, path in sorted(stacks.path_of.items(), key=lambda kv: (kv[1], kv[0])):
+        fact = cache["account"].get(sid)
+        value = _account_value(fact)
+        if value:
+            _add_stack_account(known, graph, sid, path, value, fact)
+            continue
+        undecided += 1
+        reasons.add(str(fact.get("unresolved", "")) if isinstance(fact, dict) else "")
+    return _known_account_rows(known) + _undecided_rows(undecided, reasons)
 
 
 def _deployments(graph: _Graph, stacks: _Stacks, only: str | None) -> dict[str, dict[str, Any]]:

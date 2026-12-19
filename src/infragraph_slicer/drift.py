@@ -9,12 +9,13 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
 from . import access, drift_overlay, exposure, iam
 from .exposure import NodeRecord, _Graph
-from .live_model import LiveIdentity, LivePolicyDoc, LiveSnapshot
+from .live_model import LiveIdentity, LivePolicyDoc, LiveSnapshot, is_aws_managed_arn
 
 MATCH, DRIFT, LIVE_ONLY, CODE_ONLY, UNRESOLVED = "match", "drift", "live-only", "code-only", "unresolved"
 KINDS = ("role", "user", "group", "policy")
@@ -177,15 +178,16 @@ class SourceView:
     unattributed: int = 0  # policy/attachment nodes whose principal could not be resolved
 
 
-def _policy_arn(graph: _Graph, pol: NodeRecord, account: str) -> tuple[str | None, str]:
+def _policy_arn(graph: _Graph, pol: NodeRecord, account: str, effective_account: str | None = None) -> tuple[str | None, str]:
     facts = access._provider_facts(graph, pol)
     name = access._literal(graph, pol, "name")
     path: str | None = "/"
     if "path" in pol.attrs:
         path = access._literal(graph, pol, "path")
-    if facts.account is None or name is None or path is None:
+    used = effective_account or facts.account
+    if used is None or name is None or path is None:
         return None, "policy name, path or account not resolved"
-    return f"{facts.account}:policy/{'' if path == '/' else path.strip('/') + '/'}{name}", ""
+    return f"{used}:policy/{'' if path == '/' else path.strip('/') + '/'}{name}", ""
 
 
 def _attached_for(graph: _Graph, ag: access.AccessGraph, node: NodeRecord, account: str, out: SrcIdentity) -> None:
@@ -287,45 +289,69 @@ def _boundary_for(graph: _Graph, node: NodeRecord, account: str, out: SrcIdentit
     out.boundary_unresolved = "permissions boundary not resolved"
 
 
-def source_view(graph: _Graph, account: str) -> SourceView:
+def _source_account(graph: _Graph, node: NodeRecord, known: str | None, account: str, include_inferred: bool) -> str | None:
+    if known is not None or not include_inferred:
+        return known
+    from . import coverage
+
+    found = coverage.stack_account_of(graph, node.module_path)
+    fact = found[1] if found else None
+    if fact and fact.get("inferred") and fact.get("value") == account:
+        return account
+    return None
+
+
+def _add_identity(graph: _Graph, ag: access.AccessGraph, view: SourceView, ident: Any, account: str, include_inferred: bool) -> None:
+    effective = _source_account(graph, ident.node, ident.account, account, include_inferred)
+    if effective is None:
+        view.unplaced.append((ident.id, "account not resolved"))
+        return
+    if effective == account and ident.name is None:
+        view.unplaced.append((ident.id, "name not resolved"))
+        return
+    if effective != account:
+        return
+    node = ident.node
+    sid = SrcIdentity(ident.kind, ident.name or "", node.id, ident.path)
+    if ident.kind == "role":
+        sid.trust = _policy_doc(graph, node, node.attrs["assume_role_policy"]) if "assume_role_policy" in node.attrs else None
+    _inline_for(graph, node, sid)
+    _attached_for(graph, ag, node, account, sid)
+    _boundary_for(graph, node, account, sid)
+    if ident.kind == "user":
+        _groups_for(graph, node, sid)
+    key = (ident.kind, sid.name)
+    if key in view.identities:  # two source resources claim one live name: not decidable
+        view.identities[key].attached_unresolved.append("several source resources name this identity")
+        return
+    view.identities[key] = sid
+    view.names[node.id] = key
+    view.removed.add(node.id)
+
+
+def _add_policy(graph: _Graph, view: SourceView, pol: NodeRecord, account: str, include_inferred: bool) -> None:
+    facts = access._provider_facts(graph, pol)
+    effective = _source_account(graph, pol, facts.account, account, include_inferred)
+    if effective is None:
+        view.unplaced.append((pol.id, "account not resolved"))
+        return
+    if effective != account:
+        return
+    arn, why = _policy_arn(graph, pol, account, effective)
+    view.removed.add(pol.id)
+    if arn is None:
+        view.unplaced.append((pol.id, why))
+        return
+    view.policies[arn] = SrcPolicy(arn, pol.id, _policy_doc(graph, pol, pol.attrs["policy"]) if "policy" in pol.attrs else _src_doc([], False))
+
+
+def source_view(graph: _Graph, account: str, include_inferred: bool = False) -> SourceView:
     ag = access.cached_access_graph(graph)
     view = SourceView()
     for ident in ag.identities.values():
-        if ident.account is None or (ident.account == account and ident.name is None):
-            why = "account not resolved" if ident.account is None else "name not resolved"
-            view.unplaced.append((ident.id, why))
-            continue
-        if ident.account != account:
-            continue
-        node = ident.node
-        sid = SrcIdentity(ident.kind, ident.name or "", node.id, ident.path)
-        if ident.kind == "role":
-            sid.trust = _policy_doc(graph, node, node.attrs["assume_role_policy"]) if "assume_role_policy" in node.attrs else None
-        _inline_for(graph, node, sid)
-        _attached_for(graph, ag, node, account, sid)
-        _boundary_for(graph, node, account, sid)
-        if ident.kind == "user":
-            _groups_for(graph, node, sid)
-        key = (ident.kind, sid.name)
-        if key in view.identities:  # two source resources claim one live name: not decidable
-            view.identities[key].attached_unresolved.append("several source resources name this identity")
-            continue
-        view.identities[key] = sid
-        view.names[node.id] = key
-        view.removed.add(node.id)
+        _add_identity(graph, ag, view, ident, account, include_inferred)
     for pol in graph.resources("aws_iam_policy"):
-        facts = access._provider_facts(graph, pol)
-        if facts.account is None:
-            view.unplaced.append((pol.id, "account not resolved"))
-            continue
-        if facts.account != account:
-            continue
-        arn, why = _policy_arn(graph, pol, account)
-        view.removed.add(pol.id)
-        if arn is None:
-            view.unplaced.append((pol.id, why))
-            continue
-        view.policies[arn] = SrcPolicy(arn, pol.id, _policy_doc(graph, pol, pol.attrs["policy"]) if "policy" in pol.attrs else _src_doc([], False))
+        _add_policy(graph, view, pol, account, include_inferred)
     for node in graph.nodes:
         if node.kind != "resource":
             continue
@@ -425,6 +451,18 @@ class DriftReport:
             if it.facet == "identity":
                 out[it.kind][it.status] += 1
         return out
+
+    def unresolved_by_reason(self) -> dict[str, int]:
+        """Unresolved identities counted by reason; facets of an unresolved identity are not counted twice."""
+        counts: Counter[str] = Counter()
+        idents = {(it.kind, it.name) for it in self.items if it.facet == "identity" and it.status == UNRESOLVED}
+        for it in self.items:
+            if it.status != UNRESOLVED:
+                continue
+            if it.facet != "identity" and (it.kind, it.name) in idents:
+                continue
+            counts[it.detail or "unspecified"] += 1
+        return dict(sorted(counts.items()))
 
     @property
     def incomplete(self) -> bool:
@@ -535,36 +573,46 @@ def _rollup(items: list[Item]) -> str:
     return MATCH
 
 
+def _rollup_detail(status: str, facets: list[Item]) -> str:
+    if status != UNRESOLVED:
+        return ""
+    reasons = sorted({i.detail for i in facets if i.status == UNRESOLVED and i.detail})
+    return "; ".join(reasons)
+
+
+def _compare_one_identity(kind: str, name: str, live: Any, src: SrcIdentity | None, view: SourceView,
+                          snapshot: LiveSnapshot) -> list[Item]:
+    if live is None:
+        return [Item(kind, name, "identity", CODE_ONLY, "in code, absent live")]
+    if src is None:
+        note = f" ({len(view.unplaced)} source identity(ies) could not be placed in an account)" if view.unplaced else ""
+        return [Item(kind, name, "identity", LIVE_ONLY, "present live, absent in code" + note,
+                     live_class=live_class(kind, live.path, live.trust, snapshot.account))]
+    facets = _compare_identity(src, live)
+    status = _rollup(facets)
+    return [Item(kind, name, "identity", status, _rollup_detail(status, facets)), *facets]
+
+
+def _compare_one_policy(arn: str, live_p: Any, src_p: SrcPolicy | None, snapshot: LiveSnapshot) -> list[Item]:
+    if live_p is None:
+        return [Item("policy", arn, "identity", CODE_ONLY, "in code, absent live")]
+    if src_p is None:
+        return [Item("policy", arn, "identity", LIVE_ONLY, "present live, absent in code",
+                     live_class=live_class("policy", live_p.path, None, snapshot.account))]
+    status, why = compare_docs(src_p.doc, _live_doc(live_p.document))
+    unknown = status == UNRESOLVED and not src_p.doc.unresolved
+    item = Item("policy", arn, "identity", status, why, live_unknown=unknown)
+    return [item] if status == MATCH else [item, Item("policy", arn, "document", status, why, live_unknown=unknown)]
+
+
 def compare(view: SourceView, snapshot: LiveSnapshot) -> list[Item]:
     out: list[Item] = []
     live_idents = {(i.kind, i.name): i for i in snapshot.roles + snapshot.users + snapshot.groups}
-    for key in sorted(set(live_idents) | set(view.identities)):
-        kind, name = key
-        live, src = live_idents.get(key), view.identities.get(key)
-        if live is None:
-            out.append(Item(kind, name, "identity", CODE_ONLY, "in code, absent live"))
-        elif src is None:
-            note = f" ({len(view.unplaced)} source identity(ies) could not be placed in an account)" if view.unplaced else ""
-            out.append(Item(kind, name, "identity", LIVE_ONLY, "present live, absent in code" + note,
-                            live_class=live_class(kind, live.path, live.trust, snapshot.account)))
-        else:
-            facets = _compare_identity(src, live)
-            out.append(Item(kind, name, "identity", _rollup(facets)))
-            out.extend(facets)
-    live_pols = {norm_arn(p.arn): p for p in snapshot.policies}
+    for kind, name in sorted(set(live_idents) | set(view.identities)):
+        out.extend(_compare_one_identity(kind, name, live_idents.get((kind, name)), view.identities.get((kind, name)), view, snapshot))
+    live_pols = {norm_arn(p.arn): p for p in snapshot.policies if not is_aws_managed_arn(p.arn)}
     for arn in sorted(set(live_pols) | set(view.policies)):
-        live_p, src_p = live_pols.get(arn), view.policies.get(arn)
-        if live_p is None:
-            out.append(Item("policy", arn, "identity", CODE_ONLY, "in code, absent live"))
-        elif src_p is None:
-            out.append(Item("policy", arn, "identity", LIVE_ONLY, "present live, absent in code",
-                            live_class=live_class("policy", live_p.path, None, snapshot.account)))
-        else:
-            status, why = compare_docs(src_p.doc, _live_doc(live_p.document))
-            unknown = status == UNRESOLVED and not src_p.doc.unresolved
-            out.append(Item("policy", arn, "identity", status, why, live_unknown=unknown))
-            if status != MATCH:
-                out.append(Item("policy", arn, "document", status, why, live_unknown=unknown))
+        out.extend(_compare_one_policy(arn, live_pols.get(arn), view.policies.get(arn), snapshot))
     return out
 
 

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from infragraph_slicer import __version__
 from infragraph_slicer import drift_cmd, modules_prep, progress, replay, settle_simulate, store
@@ -17,6 +18,7 @@ from infragraph_slicer.exposure import (
     has_finding_at_or_above,
     render_exposure,
 )
+from infragraph_slicer.live_model import SnapshotError
 from infragraph_slicer import coverage as coverage_mod
 from infragraph_slicer.impact import impact, render_impact
 from infragraph_slicer.mapper import render_map
@@ -327,22 +329,35 @@ def _positive_int(text: str) -> int:
     return value
 
 
-def _exposure_rest_cmd(args: argparse.Namespace) -> str:
-    """The same exposure command without the narrowing filters (shell-quoted values)."""
-    parts = ["infragraph-slicer", "exposure", "--db", args.db]
-    if args.spec:
-        parts += ["--spec", args.spec]
+def _exposure_scope_options(args: argparse.Namespace) -> list[str]:
+    parts = ["--spec", args.spec] if args.spec else []
     for acct in args.account_id or ():
         parts += ["--account-id", acct]
     for acct in args.prod or ():
         parts += ["--prod", acct] if acct else ["--prod"]
     if args.nonprod:
         parts.append("--nonprod")
+    return parts
+
+
+def _exposure_output_options(args: argparse.Namespace) -> list[str]:
+    parts: list[str] = []
     if args.min_severity:
         parts += ["--min-severity", args.min_severity]
     if args.expand:
         parts += ["--expand", args.expand]
+    if args.live:
+        parts += ["--live", args.live]
     parts += ["--format", args.format]
+    return parts
+
+
+def _exposure_rest_cmd(args: argparse.Namespace) -> str:
+    """The same exposure command without the narrowing filters (shell-quoted values)."""
+    parts = [
+        "infragraph-slicer", "exposure", "--db", args.db,
+        *_exposure_scope_options(args), *_exposure_output_options(args),
+    ]
     return " ".join(shlex.quote(str(p)) for p in parts)
 
 
@@ -353,6 +368,10 @@ def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
     exposure_parser.add_argument("--spec", default=None)
     exposure_parser.add_argument(
         "--account-id", dest="account_id", action="append", default=None
+    )
+    exposure_parser.add_argument(
+        "--live", default=None, metavar="SNAPSHOT.json",
+        help="attach a live verdict to ACC001/ACC002 findings from the snapshot file drift writes; never calls AWS",
     )
     exposure_parser.add_argument(
         "--prod", action="append", nargs="?", const="", default=None, metavar="ACCT",
@@ -367,7 +386,7 @@ def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
         "--min-severity", dest="min_severity", choices=SEVERITIES, default=None
     )
     exposure_parser.add_argument(
-        "--format", choices=("markdown", "json", "sarif", "jsonl"), default="markdown"
+        "--format", choices=("markdown", "json", "sarif", "jsonl", "questions"), default="markdown"
     )
     exposure_parser.add_argument(
         "--expand", choices=("possible", "mitigated", "all"), default=None,
@@ -657,6 +676,17 @@ def _cmd_route(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _apply_live_exposure(conn: sqlite3.Connection, result, args: argparse.Namespace) -> Any:
+    if not args.live:
+        return result
+    from infragraph_slicer import exposure_live
+
+    loaded = drift_cmd.load_snapshot_file(args.live)
+    return exposure_live.attach_live(
+        result, conn, loaded, spec_path=args.spec, owned_accounts=args.account_id,
+    )
+
+
 def _cmd_exposure(args: argparse.Namespace) -> int:
     if args.prod is not None and args.nonprod:
         print("error: --prod and --nonprod cannot be combined", file=sys.stderr)
@@ -673,7 +703,8 @@ def _cmd_exposure(args: argparse.Namespace) -> int:
                     conn, args.spec, args.min_severity, args.account_id,
                     prod_accounts=prod_accounts,
                 )
-        except (OSError, ValueError) as exc:
+                result = _apply_live_exposure(conn, result, args)
+        except (OSError, ValueError, RecursionError, SnapshotError) as exc:
             print(f"error: {safe_inline(exc)}", file=sys.stderr)
             return 2
         fail = has_finding_at_or_above(result, args.fail_on)  # decided on every finding, before any filter narrows the view

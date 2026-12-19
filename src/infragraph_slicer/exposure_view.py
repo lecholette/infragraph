@@ -5,14 +5,15 @@ identity headline, counted in a one-line group (members listed with --expand), o
 from __future__ import annotations
 
 import collections
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from infragraph_slicer.exposure import (
-    ExposureResult, Finding, _finding_group_key, _merge_groups, _render_group, _render_member_line,
-    _render_legends,
+    ExposureResult, Finding, _account_note, _finding_group_key, _merge_groups, _render_group,
+    _render_member_line, _render_legends,
 )
 from infragraph_slicer import settle as settle_mod
+from infragraph_slicer import unresolved
 from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 
 EXPAND_CHOICES = ("possible", "mitigated", "all")
@@ -50,6 +51,17 @@ def _counts(result: ExposureResult) -> list[str]:
     return lines
 
 
+def _entry_line(finding: Finding, possible: bool = False) -> str:
+    note = _account_note(finding)
+    suffix = f" {note}" if note else ""
+    if possible:
+        return (
+            f"- possible entry: {safe_inline(_entry_label(finding))} "
+            f"(possible: {safe_inline(_reason(finding))}; id {finding.finding_id()}){suffix}"
+        )
+    return f"- entry: {safe_inline(_entry_label(finding))} (id {finding.finding_id()}){suffix}"
+
+
 def _rollup(findings: list[Finding], possible: list[Finding]) -> list[str]:
     first = findings[0]
     lines = [
@@ -65,14 +77,27 @@ def _rollup(findings: list[Finding], possible: list[Finding]) -> list[str]:
             if key not in seen:
                 seen.add(key)
                 lines.append(f"- via: `{safe_inline(hop.node)}` {safe_inline(hop.file)}:{hop.line} — {safe_inline(hop.why)}")
-    for finding in findings:
-        lines.append(f"- entry: {safe_inline(_entry_label(finding))} (id {finding.finding_id()})")
-    for finding in possible:
-        lines.append(f"- possible entry: {safe_inline(_entry_label(finding))} (possible: {safe_inline(_reason(finding))}; id {finding.finding_id()})")
+    lines.extend(_entry_line(finding) for finding in findings)
+    lines.extend(_entry_line(finding, True) for finding in possible)
     if possible:
         lines.append(f"- to settle the possible entries — {settle_mod.group_line(possible)}")
     lines.append("")
     return lines
+
+
+def _live_lines(result: ExposureResult) -> list[str]:
+    if not result.live_meta:
+        return []
+    possible = [f for f in result.active_findings() if f.confidence == "possible"]
+    fails = sum(1 for f in possible if f.live and f.live.get("verdict") == "fails")
+    holds = sum(1 for f in possible if f.live and f.live.get("verdict") == "holds")
+    still = len(possible) - fails - holds
+    meta = result.live_meta
+    line = (
+        f"{len(possible)} possible: {fails} fail live, {holds} hold live, {still} still open "
+        f"(live snapshot {safe_inline(meta.get('account', ''))} fetched {safe_inline(meta.get('fetched_at', 'time unknown'))})"
+    )
+    return [line, ""]
 
 
 def _omitted_lines(result: ExposureResult) -> list[str]:
@@ -119,12 +144,30 @@ def _group_lines(findings: list[Finding], expand: bool, mitigated: bool) -> list
             parts.append(f"mitigated: {safe_inline(mit.why if mit else 'proof not recorded')}")
         else:
             parts.append(f"possible: {safe_inline(_top_reason(members))}")
+        accounts = sorted({_account_note(m) for m in members if m.account})
+        if accounts:
+            parts.append(", ".join(accounts))
         settle_line = settle_mod.group_line(members)
         if settle_line:
             parts.append(settle_line)
         lines.append(" | ".join(parts))
         if expand:
             lines.extend(f"  {_render_member_line(m)} (id {m.finding_id()})" for m in members)
+    return lines
+
+
+def _accounts_lines(result: ExposureResult) -> list[str]:
+    if not result.accounts:
+        return []
+    lines = ["## Accounts", "", "| account | stacks | evidence |", "|---|---|---|"]
+    for row in result.accounts:
+        account = safe_inline(str(row.get("account", "")))
+        aliases = [safe_inline(str(alias)) for alias in row.get("aliases") or []]
+        if aliases:
+            account += " (" + ", ".join(aliases) + ")"
+        evidence = safe_inline(str(row.get("evidence", "")))
+        lines.append(f"| {account} | {row.get('stacks', 0)} | {evidence} |")
+    lines.append("")
     return lines
 
 
@@ -137,6 +180,101 @@ def _scope_filter(result: ExposureResult, scope: str | None) -> tuple[ExposureRe
     return replace(result, findings=kept), len(result.findings) - len(kept)
 
 
+@dataclass(frozen=True)
+class QuestionRow:
+    qid: str
+    kind: str
+    blocks: int
+    examples: tuple[str, ...]
+    how_to_answer: str
+    state: str
+
+
+_LIVE_ANSWERED = frozenset({"fails", "holds"})
+_DRIFT_QUESTIONS = frozenset({unresolved.TRUST, unresolved.ATTACHMENTS, unresolved.POLICY_DOCUMENT})
+
+
+def _question_state(kind: str, account: str, findings: list[Finding]) -> str:
+    if findings and all(f.live and f.live.get("verdict") in _LIVE_ANSWERED for f in findings):
+        return "answered live"
+    if kind == unresolved.CODE:
+        return "unanswerable live (infragraph evaluation limit)"
+    if kind in _DRIFT_QUESTIONS and account != "unknown":
+        return "answer with drift"
+    return "open"
+
+
+def question_rows(result: ExposureResult) -> list[QuestionRow]:
+    """One row per (kind, account, subject) question asked by active possible findings; blocks = findings asking it."""
+    groups: dict[tuple[str, str, str], list[tuple[Finding, list[settle_mod.Step]]]] = {}
+    for finding in result.active_findings():
+        if finding.confidence == "confirmed":
+            continue
+        steps = list(finding.settle)
+        account = result.question_accounts.get(finding.anchor, "unknown")
+        for kind in settle_mod.questions_for_reason(finding.possible_reason or ""):
+            step = next((s for s in steps if s.question == kind), None)
+            # a step that names no specific subject ("... of the identity") would merge unrelated identities into one
+            # question; key those by the finding's anchor instead
+            named = step.on if step is not None and step.on and not step.on.endswith("the identity") else ""
+            subject = named or finding.anchor
+            groups.setdefault((kind, account, subject), []).append((finding, steps))
+    rows: list[QuestionRow] = []
+    for (kind, account, subject), entries in groups.items():
+        findings = [finding for finding, _steps in entries]
+        candidates = sorted(
+            (s.kind == settle_mod.NONE, s.render())
+            for _finding, steps in entries for s in steps if s.question == kind
+        )
+        how = candidates[0][1] if candidates else ""
+        rows.append(QuestionRow(
+            qid=f"{kind}:{account}:{subject}",
+            kind=kind,
+            blocks=len(findings),
+            examples=tuple(sorted(f.finding_id() for f in findings)[:3]),
+            how_to_answer=how,
+            state=_question_state(kind, account, findings),
+        ))
+    rows.sort(key=lambda row: (-row.blocks, row.qid))
+    return rows
+
+
+def _cell(value: str) -> str:
+    return value.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+
+
+def render_questions(result: ExposureResult, scope: str | None = None) -> str:
+    result, _hidden = _scope_filter(result, scope)
+    rows = question_rows(result)
+    lines = ["# Questions", ""]
+    if not rows:
+        lines.extend(["No questions.", ""])
+    else:
+        lines.append("| qid | kind | blocks | examples | how to answer | state |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
+        for row in rows:
+            cells = [
+                _cell(safe_inline(row.qid)),
+                _cell(safe_inline(row.kind)),
+                str(row.blocks),
+                _cell(", ".join(row.examples)),
+                _cell(safe_inline(row.how_to_answer, 400)),
+                _cell(safe_inline(row.state)),
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _question_summary_lines(result: ExposureResult) -> list[str]:
+    possible = [f for f in result.active_findings() if f.confidence != "confirmed"]
+    if not possible:
+        return []
+    rows = question_rows(result)
+    top = f"{safe_inline(rows[0].kind)} {rows[0].blocks}" if rows else "none 0"
+    return [f"{len(possible)} possible findings ask {len(rows)} distinct questions; top: {top}", ""]
+
+
 def render_compact(result: ExposureResult, expand: str | None = None, scope: str | None = None) -> str:
     result, hidden = _scope_filter(result, scope)
     show_possible = expand in ("possible", "all")
@@ -146,10 +284,13 @@ def render_compact(result: ExposureResult, expand: str | None = None, scope: str
         lines.extend(["No findings shown." if result.omitted else "No findings.", ""])
     else:
         lines.extend(_counts(result))
+    lines.extend(_question_summary_lines(result))
+    lines.extend(_live_lines(result))
     lines.extend(_omitted_lines(result))
     if hidden:
         what = "tagged nonprod" if scope == "prod" else "not tagged nonprod (prod or unknown)"
         lines.extend([f"{hidden} finding(s) {what} hidden by --{scope}; --format json keeps all", ""])
+    lines.extend(_accounts_lines(result))
     active = result.active_findings()
     confirmed = [f for f in active if f.confidence == "confirmed"]
     possible = [f for f in active if f.confidence != "confirmed"]

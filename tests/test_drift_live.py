@@ -228,7 +228,9 @@ def test_snapshot_written_mode_0600_even_over_a_wider_old_file(tmp_path):
     path = write_snapshot(raw, tmp_path / "out", "111122223333")
     assert path.name == "drift-111122223333.json"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert json.loads(path.read_text()) == raw
+    written = json.loads(path.read_text())
+    assert written.pop("fetched_at").endswith("Z")  # drift stamps the fetch time (UTC) for exposure --live
+    assert written == raw
     path.chmod(0o644)
     write_snapshot(raw, tmp_path / "out", "111122223333")
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -275,7 +277,8 @@ def test_snapshot_write_never_goes_through_a_hardlink(tmp_path):
     os.link(victim, out / "drift-111122223333.json")
     write_snapshot({"UserDetailList": []}, out, "111122223333")
     assert victim.read_text() == "precious" and stat.S_IMODE(victim.stat().st_mode) == 0o644
-    assert json.loads((out / "drift-111122223333.json").read_text()) == {"UserDetailList": []}
+    written = json.loads((out / "drift-111122223333.json").read_text())
+    assert written.pop("fetched_at") and written == {"UserDetailList": []}
     assert [p.name for p in out.iterdir()] == ["drift-111122223333.json"]  # no temp file left behind
 
 

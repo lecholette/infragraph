@@ -553,3 +553,15 @@ resource "aws_iam_role" "app" {
     no_principal = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sts:AssumeRole"}]}
     rep = run(tmp_path, tf, live([role(trust=no_principal)]))
     assert status(rep, "role", "app", "trust") == "unresolved"
+
+
+def test_unresolved_by_reason_counts_each_identity_once_and_names_its_reason(tmp_path):
+    tf = PROVIDER + TF_ROLE.replace('Action=["s3:GetObject","s3:ListBucket"]', 'Action=var.acts')
+    rep = run(tmp_path, tf, good_live())
+    counts = rep.unresolved_by_reason()
+    assert sum(counts.values()) == 1, counts  # the inline facet of an unresolved role is not counted again
+    assert all(reason and reason != "unspecified" for reason in counts), counts
+    from infragraph_slicer import drift_cmd
+    markdown = drift_cmd.render_markdown(rep, "file snapshot")
+    reason, n = next(iter(counts.items()))
+    assert f"Unresolved by reason: {reason} x{n}." in markdown

@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .live_model import SnapshotError
 from .safe_text import safe_inline
 
 STS_TIMEOUT = 30.0
@@ -203,6 +208,73 @@ def fetch_snapshot(
     return data
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+@dataclass(frozen=True)
+class LoadedSnapshot:
+    """A snapshot file read safely once: parsed JSON, SHA-256 of the exact bytes, and its fetch time."""
+    raw: Any
+    sha256: str
+    fetched_at: str
+
+
+def _open_snapshot_fd(path: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)  # a FIFO never blocks the open
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or path.is_symlink():
+            raise SnapshotError(f"{path} is a symlink; refusing to read the snapshot through it") from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SnapshotError(f"{path} is not a regular file; refusing to read the snapshot")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_snapshot_bytes(path: Path, max_bytes: int) -> bytes:
+    fd = _open_snapshot_fd(path)
+    try:
+        if os.fstat(fd).st_size > max_bytes:
+            raise SnapshotError("snapshot file is larger than 64 MiB")
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(fd, 65536):
+            total += len(chunk)
+            if total > max_bytes:
+                raise SnapshotError("snapshot file is larger than 64 MiB")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _fetched_at(raw: Any) -> str:
+    value = raw.get("fetched_at") if isinstance(raw, dict) else None
+    return value if isinstance(value, str) and value.strip() else "time unknown"
+
+
+def read_snapshot(path: Path | str, max_bytes: int = MAX_OUTPUT_BYTES) -> LoadedSnapshot:
+    """Read and parse a saved snapshot safely: size cap, regular file only, never through a symlink."""
+    p = Path(path)
+    data = _read_snapshot_bytes(p, max_bytes)
+    sha256 = hashlib.sha256(data).hexdigest()
+    try:
+        raw = json.loads(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        raise SnapshotError("snapshot is not valid JSON (not UTF-8)") from None
+    except ValueError as exc:
+        raise SnapshotError(f"snapshot is not valid JSON ({exc})") from None
+    except RecursionError:
+        raise SnapshotError("snapshot JSON is nested too deeply") from None
+    return LoadedSnapshot(raw, sha256, _fetched_at(raw))
+
+
 def write_snapshot(raw: dict[str, Any], out_dir: Path | str, account: str) -> Path:
     """Write the raw IAM JSON (policy text: sensitive) mode 0600, refusing to follow a symlink."""
     directory = Path(out_dir)
@@ -210,12 +282,15 @@ def write_snapshot(raw: dict[str, Any], out_dir: Path | str, account: str) -> Pa
     path = directory / f"drift-{account}.json"
     if path.is_symlink():
         raise DriftRunError(f"{path} is a symlink; refusing to write the snapshot through it")
+    payload = dict(raw)
+    if _fetched_at(payload) == "time unknown":
+        payload["fetched_at"] = _utc_now()
     # write a fresh private file beside the target and rename it over the path: a hardlink or symlink planted at the
     # path is replaced, never written through, and no other file's content or mode is touched
     fd, tmp = tempfile.mkstemp(prefix=".drift-", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "w") as handle:
-            json.dump(raw, handle, indent=2, sort_keys=True)
+            json.dump(payload, handle, indent=2, sort_keys=True)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:

@@ -30,6 +30,40 @@ BASE_KINDS = (
 )
 TG_FORMS = ("get_env", "get_aws_account_id", "missing-include", "no-input", "dependency-output")
 
+# The fixed set of questions a possible finding's reason can ask. Every settle step declares the one it answers.
+TRUST = "trust"  # who may assume the role (its trust policy)
+ATTACHMENTS = "attachments"  # which policies are attached to the identity and what they grant
+POLICY_DOCUMENT = "policy-document"  # the contents of an attached managed or customer policy
+ACCOUNT = "account"  # which account the stack or identity belongs to
+RESOURCE_POLICY = "resource-policy"  # the bucket or key policy that grants access
+CONTEXT = "context"  # a value or condition outside the code (tfvars, state, request context)
+CODE = "code"  # an infragraph evaluation limit: no AWS read answers it
+QUESTION_TYPES = (TRUST, ATTACHMENTS, POLICY_DOCUMENT, ACCOUNT, RESOURCE_POLICY, CONTEXT, CODE)
+
+KIND_QUESTION: dict[str, str] = {
+    VAR_NO_VALUE: CONTEXT,
+    MODULE_OUTPUT: CONTEXT,
+    DATA_SOURCE: CONTEXT,
+    KNOWN_AFTER_APPLY: CONTEXT,
+    FUNCTION: CODE,
+    ITERATION_KEY: CODE,
+    MALFORMED_POLICY: CODE,
+    ACCOUNT_UNRESOLVED: ACCOUNT,
+    EXPRESSION: CODE,
+    TG_PREFIX + "get_env": CONTEXT,
+    TG_PREFIX + "get_aws_account_id": ACCOUNT,
+    TG_PREFIX + "missing-include": CONTEXT,
+    TG_PREFIX + "no-input": CONTEXT,
+    TG_PREFIX + "dependency-output": CONTEXT,
+}
+KIND_QUESTIONS = KIND_QUESTION  # alias for readers that expect the plural name
+
+
+def question_for_kind(kind: str) -> str:
+    """The question type of an unresolved kind from the fixed vocabulary, or CODE for an unknown parser gap."""
+    return KIND_QUESTION.get(kind, CODE)
+
+
 _GENERIC = frozenset({"", "value unresolved", "unknown value", "possible", "unresolved", "unknown", "value unknown"})
 _REF_LIMIT = 80
 

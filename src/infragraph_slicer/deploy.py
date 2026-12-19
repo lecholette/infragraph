@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 from .safe_text import safe_inline
+from .scope import NONPROD_TOKENS, PROD_TOKENS
 
 VERIFICATION = {
     "live_verified": False,
@@ -248,6 +249,8 @@ def state_backend(remote: dict[str, Any] | None) -> dict[str, Any]:
 
 PATH_VIA = "path convention"
 _PATH_ACCOUNT_RE = re.compile(r"\d{12}")
+_REGION_SEGMENT_RE = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-\d+$")
+_ENV_TOKENS = PROD_TOKENS | NONPROD_TOKENS
 
 
 def path_account(path: str) -> tuple[str, str] | None:
@@ -258,6 +261,39 @@ def path_account(path: str) -> tuple[str, str] | None:
     if not found or len({segments[i] for i in found}) != 1:
         return None
     return segments[found[0]], "/".join(segments[: found[0] + 1])
+
+
+def _is_alias_slot(segment: str) -> bool:
+    low = segment.lower()
+    return not (
+        _PATH_ACCOUNT_RE.fullmatch(segment)
+        or low in _ENV_TOKENS
+        or low == "aws"
+        or _REGION_SEGMENT_RE.fullmatch(low)
+    )
+
+
+def _alias_after(segments: list[str], env_index: int) -> str:
+    for region_index in (env_index + 1, env_index + 2):
+        if region_index >= len(segments):
+            continue
+        if not _REGION_SEGMENT_RE.fullmatch(segments[region_index].lower()):
+            continue
+        slot = region_index - 1
+        if slot > env_index and _is_alias_slot(segments[slot]):
+            return segments[slot]
+    return ""
+
+
+def path_alias(path: str) -> str:
+    """Directory alias in the account slot of a stack path (aws/<env>/<alias>/<region>/<stack>); "" when none."""
+    segments = [s for s in path.replace("\\", "/").split("/") if s]
+    for index, segment in enumerate(segments):
+        if segment.lower() in _ENV_TOKENS:
+            alias = _alias_after(segments, index)
+            if alias:
+                return alias
+    return ""
 
 
 def inferred_text(fact: dict[str, Any]) -> str:

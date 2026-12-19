@@ -40,9 +40,12 @@ def test_customer_policy_uses_the_default_version():
     assert custom.document is not None and custom.document.statements[0].actions == ["sns:Publish"]
 
 
-def test_aws_managed_policies_are_not_customer_policies():
+def test_aws_managed_policies_keep_their_default_document():
     snap = parse_snapshot(raw())
-    assert all(p.arn.startswith("arn:aws:iam::111122223333:") for p in snap.policies)
+    assert snap.account == "111122223333"
+    managed = next(p for p in snap.policies if p.arn == "arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess")
+    assert managed.document is not None and managed.document.parsed
+    assert managed.document.statements[0].actions == ["s3:Get*", "s3:List*"]
 
 
 def test_no_default_version_leaves_the_document_unresolved():

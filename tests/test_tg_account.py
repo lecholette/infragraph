@@ -8,7 +8,10 @@ from typing import Any
 
 import pytest
 
+from infragraph_slicer import store
 from infragraph_slicer.cli import main
+from infragraph_slicer.exposure import evaluate, render_exposure
+from infragraph_slicer.tf_extractor import sync_root
 
 INCIDENT = Path(__file__).parent / "incidents" / "tg_account"
 
@@ -110,3 +113,77 @@ def test_conflicting_stack_account_not_filled_from_account_id(tmp_path: Path, ca
     root = _tree(tmp_path, '["111111111111", "123456789012"]')
     acc2, _ = _exposure(tmp_path, capsys, root, "--account-id", "111111111111")
     assert len(acc2) == 1 and acc2[0]["confidence"] == "possible"
+
+
+ALIAS_INCIDENT = Path(__file__).parent / "incidents" / "tg_account_alias"
+PATH_INCIDENT = Path(__file__).parent / "incidents" / "tg_path_account"
+
+
+def _accounts_section(markdown: str) -> str:
+    assert "## Accounts" in markdown
+    return markdown.split("## Accounts", 1)[1].split("\n## ", 1)[0]
+
+
+def test_alias_path_accounts_row_has_provider_evidence_and_alias(tmp_path: Path) -> None:
+    db = tmp_path / "g.db"
+    sync_root(ALIAS_INCIDENT, db)
+    conn = store.connect(db)
+    try:
+        result = evaluate(conn)
+    finally:
+        conn.close()
+    markdown = render_exposure(result, "markdown")
+    accounts = _accounts_section(markdown)
+    assert "| 111122223333 (payments) | 1 | provider allowed_account_ids |" in accounts
+    acc = [f for f in result.findings if f.rule_id == "ACC001"]
+    assert acc
+    assert all(f.account == "111122223333" and f.account_evidence == "provider allowed_account_ids" for f in acc)
+    doc = json.loads(render_exposure(result, "json"))
+    for finding in doc["findings"]:
+        if finding["rule_id"] == "ACC001":
+            assert finding["account"] == "111122223333"
+            assert finding["account_evidence"] == "provider allowed_account_ids"
+    assert "[account: 111122223333 (provider allowed_account_ids)]" in markdown
+
+
+def test_numeric_path_only_stack_is_a_path_convention_row(tmp_path: Path) -> None:
+    db = tmp_path / "g.db"
+    sync_root(PATH_INCIDENT, db)
+    conn = store.connect(db)
+    try:
+        result = evaluate(conn)
+    finally:
+        conn.close()
+    markdown = render_exposure(result, "markdown")
+    accounts = _accounts_section(markdown)
+    assert "| 111111111111 | 1 | path convention |" in accounts
+    assert "[account: 111111111111 (path convention)]" in markdown
+    doc = json.loads(render_exposure(result, "json"))
+    assert any(f.get("account") == "111111111111" and f.get("account_evidence") == "path convention" for f in doc["findings"])
+
+
+def test_undecided_stack_is_one_undecided_row(tmp_path: Path) -> None:
+    root = tmp_path / "tree"
+    (root / "live" / "dev" / "app").mkdir(parents=True)
+    (root / "modules" / "app").mkdir(parents=True)
+    (root / "live" / "dev" / "app" / "terragrunt.hcl").write_text(
+        'terraform { source = "../../../modules//app" }\n'
+        'generate "provider" {\n'
+        '  path = "provider.tf"\n'
+        '  if_exists = "overwrite"\n'
+        '  contents = <<EOF\n'
+        'provider "aws" { region = "us-east-1" }\n'
+        'EOF\n'
+        '}\n'
+        'inputs = {}\n'
+    )
+    (root / "modules" / "app" / "main.tf").write_text('resource "aws_s3_bucket" "b" { bucket = "b" }\n')
+    db = tmp_path / "g.db"
+    sync_root(root, db)
+    conn = store.connect(db)
+    try:
+        result = evaluate(conn)
+    finally:
+        conn.close()
+    accounts = _accounts_section(render_exposure(result, "markdown"))
+    assert "| undecided | 1 |" in accounts

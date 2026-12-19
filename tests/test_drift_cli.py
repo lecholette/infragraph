@@ -118,6 +118,12 @@ def test_unresolved_source_exits_3_and_says_incomplete(tmp_path, capsys):
     assert rc == 3
     assert "INCOMPLETE" in out and "unresolved role app" in out
     assert "match role app" not in out
+    why = "source policy is not one document: the value is var.trust, which does not resolve to a document here"
+    assert f"Unresolved by reason: {why} x1." in out  # identity and trust facets of one role count once
+    assert f"- unresolved role app [trust] {why}" in out
+    rc, out, _ = drift([str(root), "--from", str(write(tmp_path, snap(role()))), "--json"], capsys)
+    p = json.loads(out)
+    assert rc == 3 and p["summary"]["unresolved_by_reason"] == {why: 1}
 
 
 @pytest.mark.parametrize("argv_extra", [["--account", "222222222222"]])

@@ -11,7 +11,7 @@ import re
 import sqlite3
 from collections.abc import Iterable, Mapping
 
-from .live_model import LiveIdentity, LivePolicyDoc, LiveSnapshot
+from .live_model import LiveIdentity, LivePolicyDoc, LiveSnapshot, is_aws_managed_arn
 
 LIVE_SCOPE = "module.live_drift"
 _KINDS = ("role", "user", "group")
@@ -84,9 +84,12 @@ def build_overlay(
     policy_ids: dict[str, str] = {}
     for pol in snapshot.policies:
         pid = w.unique(f"{LIVE_SCOPE}.aws_iam_policy.{_safe(pol.name)}")
-        policy_ids[pol.arn] = pid
-        w.add(pid, "resource", "aws_iam_policy", pol.name,
-              {"name": pol.name, "path": pol.path, "policy": _policy_text(pol.document)})
+        attrs: dict[str, object] = {"name": pol.name, "path": pol.path, "policy": _policy_text(pol.document)}
+        if is_aws_managed_arn(pol.arn):
+            attrs["arn"] = pol.arn  # attachments keep the literal ARN; access matches this node by it
+        else:
+            policy_ids[pol.arn] = pid
+        w.add(pid, "resource", "aws_iam_policy", pol.name, attrs)
     for kind, idents in (("role", snapshot.roles), ("user", snapshot.users), ("group", snapshot.groups)):
         for ident in idents:
             _identity(w, kind, ident, reuse, policy_ids)

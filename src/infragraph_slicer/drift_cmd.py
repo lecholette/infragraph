@@ -48,7 +48,8 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
 
 
 def report_payload(report: DriftReport, origin: str) -> dict[str, Any]:
-    summary = {k: {s.replace("-", "_"): n for s, n in v.items()} for k, v in report.summary().items()}
+    summary: dict[str, Any] = {k: {s.replace("-", "_"): n for s, n in v.items()} for k, v in report.summary().items()}
+    summary["unresolved_by_reason"] = report.unresolved_by_reason()
     return {
         "schema": SCHEMA,
         "account": report.account,
@@ -72,6 +73,14 @@ def render_json(report: DriftReport, origin: str) -> str:
     return safe_json_dumps(report_payload(report, origin), indent=2, sort_keys=True) + "\n"
 
 
+def _unresolved_summary_lines(report: DriftReport) -> list[str]:
+    """Counts of unresolved items by reason. Each item with its reason is already listed under 'Items that are not
+    a match', so it is not repeated here."""
+    by_reason = report.unresolved_by_reason()
+    reason_text = ", ".join(f"{safe_inline(reason)} x{n}" for reason, n in by_reason.items()) if by_reason else "none"
+    return ["", f"Unresolved by reason: {reason_text}."]
+
+
 def render_markdown(report: DriftReport, origin: str) -> str:
     s = safe_inline
     lines = [f"# Drift: account {s(report.account)} ({origin} snapshot)", ""]
@@ -84,6 +93,7 @@ def render_markdown(report: DriftReport, origin: str) -> str:
     lines += ["", "## Summary", "", "| kind | match | drift | live-only | code-only | unresolved |", "|---|---|---|---|---|---|"]
     for kind, row in report.summary().items():
         lines.append(f"| {kind} | " + " | ".join(str(row[x]) for x in ("match", "drift", "live-only", "code-only", "unresolved")) + " |")
+    lines += _unresolved_summary_lines(report)
     lines += ["", "Live-only identities by class: " + ", ".join(f"{c} {classes[c]}" for c in drift.LIVE_CLASSES) + "."]
     lines += ["", "## Controls (ACC001 self-escalation, ACC002 workload credentials)", ""]
     for rule in drift.CONTROL_RULES:
@@ -115,16 +125,12 @@ def _fail(msg: str) -> int:
     return 2
 
 
+def load_snapshot_file(path: str) -> drift_live.LoadedSnapshot:
+    return drift_live.read_snapshot(path, MAX_SNAPSHOT_BYTES)
+
+
 def _read_snapshot_file(path: str) -> Any:
-    p = Path(path)
-    if p.stat().st_size > MAX_SNAPSHOT_BYTES:
-        raise SnapshotError("snapshot file is larger than 64 MiB")
-    try:
-        return json.loads(p.read_text())
-    except ValueError as exc:
-        raise SnapshotError(f"snapshot is not valid JSON ({exc})") from None
-    except RecursionError:
-        raise SnapshotError("snapshot JSON is nested too deeply") from None
+    return load_snapshot_file(path).raw
 
 
 def _open_source(source: str, load_db: LoadDb, tmp: Path) -> sqlite3.Connection | None:

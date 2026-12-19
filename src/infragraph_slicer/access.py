@@ -317,6 +317,9 @@ class Edge:
     dst: str
     possible: bool
     evidence: tuple[Evidence, ...]
+    trust_possible: bool = True
+    caller_possible: bool = False
+    caller_question: str = ""
 
 
 class GapQuestion(enum.Enum):
@@ -618,6 +621,32 @@ def _managed_grants(att: "NodeRecord", arn: str) -> list[Grant]:
     return [Grant(s, att.id, att.file, att.start_line, f"{arn}", res.approx) for s in res.statements]
 
 
+# the drift overlay writes file = "live:<account>"; the extractor only stores real .tf/.hcl/.json paths, never this form
+_LIVE_FILE_RE = re.compile(r"live:\d{12}", re.ASCII)
+
+
+def _live_managed_node(graph: "_Graph", arn: str) -> "NodeRecord | None":
+    """The policy node the live drift overlay wrote for an AWS managed ARN, if any. Only overlay nodes (module path
+    LIVE_SCOPE, file "live:<account>") count: a code resource, even in a module named live_drift, claiming an AWS managed ARN never replaces the built-in table."""
+    from .drift_overlay import LIVE_SCOPE
+    key = _aws_managed_arn(arn)
+    for pol in graph.resources("aws_iam_policy"):
+        if (pol.module_path == LIVE_SCOPE and _LIVE_FILE_RE.fullmatch(pol.file or "") is not None
+                and isinstance(pol.attrs.get("arn"), str) and _aws_managed_arn(pol.attrs["arn"]) == key):
+            return pol
+    return None
+
+
+def _managed_arn_grants(graph: "_Graph", anchor: "NodeRecord", arn: str, seen: set[str] | None = None) -> list[Grant]:
+    """A live snapshot's document for an AWS managed ARN wins over the built-in table; otherwise use the table."""
+    live = _live_managed_node(graph, arn)
+    if live is None:
+        return _managed_grants(anchor, arn)
+    if seen is not None and live.id in seen:
+        return []  # already granted through the attachment's policy reference
+    return _statement_grants(graph, live, anchor, live.id)
+
+
 def _policy_arn_target(graph: "_Graph", pol: "NodeRecord") -> arnmatch.Target:
     facts = _provider_facts(graph, pol)
     path = _literal(graph, pol, "path") if "path" in pol.attrs else "/"
@@ -655,7 +684,7 @@ def _managed_entry_grants(graph: "_Graph", role: "NodeRecord", item: Any) -> lis
     out: list[Grant] = []
     for arn in (str(v) for v in res.values):
         if _aws_managed_arn(arn) is not None:
-            out.extend(_managed_grants(role, arn))
+            out.extend(_managed_arn_grants(graph, role, arn))
             continue
         hits = _customer_policies(graph, arn)
         if not hits:
@@ -727,7 +756,7 @@ def _build_grants(graph: "_Graph", ag: AccessGraph) -> None:
         literals = graph._literal_candidates(att, ("policy_arn",))
         for arn in literals:
             if _aws_managed_arn(arn) is not None:
-                grants.extend(_managed_grants(att, arn))
+                grants.extend(_managed_arn_grants(graph, att, arn, {p.id for p in policies}))
             elif not policies:
                 grants.append(_unresolved_grant(att, "policy ARN is not an AWS managed policy; contents not resolved"))
         if not policies and not literals:
@@ -788,9 +817,22 @@ def _caller_evidence(g: Grant, sel: arnmatch.Selector) -> Evidence:
     return (g.file, g.line, f"identity policy allows sts:AssumeRole on {_selector_text(sel)}")
 
 
-def _assume_half(grants: list[Grant], target: Identity) -> tuple[Level, Evidence | None]:
-    """The caller half: does this identity's own policy allow sts:AssumeRole on the target? Best level + evidence."""
-    best, ev = Level.NONE, None
+def _caller_question(g: Grant) -> str:
+    s = g.statement
+    low = (s.unresolved_reason or "").lower()
+    if s.file.startswith("managed-policy:") or "managed policy" in low or "policy arn" in low:
+        return unresolved.POLICY_DOCUMENT
+    if s.actions_unknown or "policy" in low or _uncertain(s):
+        return unresolved.ATTACHMENTS
+    if s.conditions or g.approx:
+        return unresolved.CONTEXT
+    return unresolved.ATTACHMENTS
+
+
+def _assume_half_cause(grants: list[Grant], target: Identity) -> tuple[Level, Evidence | None, str]:
+    """The caller half: does this identity's own policy allow sts:AssumeRole on the target? Best level + evidence
+    + the question type that settles why the best grant is not certain."""
+    best, ev, question = Level.NONE, None, ""
     for g in grants:
         for sel, uncertain in _assume_operands(g):
             lvl = arnmatch.match(sel, target.target).level
@@ -799,7 +841,12 @@ def _assume_half(grants: list[Grant], target: Identity) -> tuple[Level, Evidence
             if uncertain:
                 lvl = Level.POSSIBLE
             if lvl > best:
-                best, ev = lvl, _caller_evidence(g, sel)
+                best, ev, question = lvl, _caller_evidence(g, sel), _caller_question(g)
+    return best, ev, question
+
+
+def _assume_half(grants: list[Grant], target: Identity) -> tuple[Level, Evidence | None]:
+    best, ev, _question = _assume_half_cause(grants, target)
     return best, ev
 
 
@@ -1126,23 +1173,34 @@ def _build_edges(graph: "_Graph", ag: AccessGraph) -> None:
     _hub_edges(ag, assumers, trusts)
 
 
+def _half_fields(ag: AccessGraph, A: Identity, B: Identity) -> tuple[Evidence | None, bool, str] | None:
+    half, half_ev, cause = _assume_half_cause(ag.grants.get(A.id, []), B)
+    if half is Level.NONE and A.account is not None and B.account is not None:
+        return None  # proven cross-account and A's own policy does not allow it: no edge
+    if half is Level.CERTAIN:
+        return half_ev, False, ""
+    question = unresolved.ACCOUNT if half is Level.NONE else (cause or unresolved.CONTEXT)
+    return half_ev, True, question
+
+
 def _named_edges(ag: AccessGraph, B: Identity, src: _Source, tpos: bool, trust_ev: Evidence, res: iam.Statement) -> None:
     for m in src.identities:
         A = m.identity
         named: Evidence = (res.file, res.line, f"trust names {safe_inline(src.text, 160)}")
-        poss = tpos or src.possible or m.possible
+        trust_possible = tpos or src.possible or m.possible
         evidence = (trust_ev, named)
+        caller_possible, caller_q = False, ""
         same = (A.account is not None and A.account == B.account) or (
             A.provider_instance is not None and A.provider_instance == B.provider_instance)
         if not same:
-            half, half_ev = _assume_half(ag.grants.get(A.id, []), B)
-            if half is Level.NONE and A.account is not None and B.account is not None:
-                continue  # proven cross-account and A's own policy does not allow it: no edge
-            if half is not Level.CERTAIN:
-                poss = True  # half missing only because an account is unknown, or itself uncertain
+            half = _half_fields(ag, A, B)
+            if half is None:
+                continue
+            half_ev, caller_possible, caller_q = half
             if half_ev is not None:
                 evidence = (trust_ev, half_ev, named)
-        ag.add_edge(Edge(A.id, B.id, poss, evidence))
+        ag.add_edge(Edge(A.id, B.id, trust_possible or caller_possible, evidence,
+                         trust_possible=trust_possible, caller_possible=caller_possible, caller_question=caller_q))
 
 
 def _pinpoint(ag: AccessGraph, sel: arnmatch.Selector) -> list[ArnMatch] | None:
@@ -1156,40 +1214,70 @@ def _pinpoint(ag: AccessGraph, sel: arnmatch.Selector) -> list[ArnMatch] | None:
     return None
 
 
-def _hub_edges(ag: AccessGraph, assumers: dict[str, list[Grant]], trusts: list[_Trust]) -> None:
+def _trusts_by_role(trusts: list[_Trust]) -> dict[str, list[_Trust]]:
     by_role: dict[str, list[_Trust]] = {}
     for t in trusts:
         by_role.setdefault(t.role.id, []).append(t)
+    return by_role
+
+
+def _direct_hub_edge(ag: AccessGraph, A: Identity, m: ArnMatch, t: _Trust, uncertain: bool, ev: Evidence,
+                     q: str = "") -> None:
+    ok, tposs = _trusts_account(t.src, A.account)
+    if not ok:
+        return
+    trust_possible = m.possible or t.possible or t.src.possible or tposs
+    ag.add_edge(Edge(A.id, m.identity.id, uncertain or trust_possible, (t.evidence, ev),
+                     trust_possible=trust_possible, caller_possible=uncertain,
+                     caller_question=q))
+
+
+def _hub_operand(ag: AccessGraph, A: Identity, g: Grant, sel: arnmatch.Selector, uncertain: bool,
+                 by_role: dict[str, list[_Trust]], hubs: dict[tuple[str | None, arnmatch.Selector], Hub]) -> None:
+    ev = _caller_evidence(g, sel)
+    direct = _pinpoint(ag, sel)
+    q = _caller_question(g) if uncertain else ""
+    if direct is None:
+        key = (A.account, sel)
+        hub = hubs.get(key)
+        if hub is None:
+            hub = hubs[key] = Hub(f"hub::{A.account or '?'}::{sel.text}", A.account, sel)
+            ag.hubs[hub.id] = hub
+        ag.add_edge(Edge(A.id, hub.id, uncertain, (ev,), trust_possible=False,
+                         caller_possible=uncertain, caller_question=q))
+        return
+    for m in direct:
+        for t in by_role.get(m.identity.id, ()):
+            _direct_hub_edge(ag, A, m, t, uncertain, ev, q)
+
+
+def _hub_role_edge(ag: AccessGraph, hub: Hub, t: _Trust) -> None:
+    ok, tposs = _trusts_account(t.src, hub.account)
+    if not ok:
+        return
+    lvl = arnmatch.match(hub.selector, t.role.target).level
+    if lvl is Level.NONE:
+        return
+    trust_possible = t.possible or t.src.possible or tposs or lvl is not Level.CERTAIN
+    ag.add_edge(Edge(hub.id, t.role.id, trust_possible, (t.evidence,), trust_possible=trust_possible))
+
+
+def _hub_caller(ag: AccessGraph, aid: str, g: Grant, by_role: dict[str, list[_Trust]],
+                hubs: dict[tuple[str | None, arnmatch.Selector], Hub]) -> None:
+    A = ag.identities[aid]
+    for sel, uncertain in _assume_operands(g):
+        _hub_operand(ag, A, g, sel, uncertain, by_role, hubs)
+
+
+def _hub_edges(ag: AccessGraph, assumers: dict[str, list[Grant]], trusts: list[_Trust]) -> None:
+    by_role = _trusts_by_role(trusts)
     hubs: dict[tuple[str | None, arnmatch.Selector], Hub] = {}
     for aid, grants in assumers.items():
-        A = ag.identities[aid]
         for g in grants:
-            for sel, uncertain in _assume_operands(g):
-                ev = _caller_evidence(g, sel)
-                direct = _pinpoint(ag, sel)
-                if direct is None:
-                    key = (A.account, sel)
-                    hub = hubs.get(key)
-                    if hub is None:
-                        hub = hubs[key] = Hub(f"hub::{A.account or '?'}::{sel.text}", A.account, sel)
-                        ag.hubs[hub.id] = hub
-                    ag.add_edge(Edge(A.id, hub.id, uncertain, (ev,)))
-                    continue
-                for m in direct:
-                    for t in by_role.get(m.identity.id, ()):
-                        ok, tposs = _trusts_account(t.src, A.account)
-                        if ok:
-                            ag.add_edge(Edge(A.id, m.identity.id, uncertain or m.possible or t.possible or t.src.possible or tposs,
-                                             (t.evidence, ev)))
+            _hub_caller(ag, aid, g, by_role, hubs)
     for hub in hubs.values():
         for t in trusts:
-            ok, tposs = _trusts_account(t.src, hub.account)
-            if not ok:
-                continue
-            lvl = arnmatch.match(hub.selector, t.role.target).level
-            if lvl is Level.NONE:
-                continue
-            ag.add_edge(Edge(hub.id, t.role.id, t.possible or t.src.possible or tposs or lvl is not Level.CERTAIN, (t.evidence,)))
+            _hub_role_edge(ag, hub, t)
 
 
 def _is_deny(stmt: iam.Statement) -> bool:
@@ -1534,31 +1622,105 @@ def _hit_reason(hit: tuple[Level, tuple[Grant, ...], tuple[str, ...]], binder: b
     return (REASON_NO_TARGET if binder else REASON_TARGET_UNPROVEN) + what + where
 
 
+def _identity_policy_arn(ag: "AccessGraph", ident_id: str) -> str:
+    for gap in ag.gaps:
+        if gap.identity == ident_id and gap.question is GapQuestion.MANAGED_POLICY_UNKNOWN and gap.value:
+            return gap.value
+    return ""
+
+
+def _trust_step_for(ag: "AccessGraph", e: Edge) -> settle.Step:
+    B = ag.identities.get(e.dst)
+    if B is not None and B.kind == "role":
+        return settle.trust_step(B.name, B.id)
+    if e.dst in ag.hubs:
+        return settle.none("Resource of the sts:AssumeRole grant", "the grant's Resource does not resolve, so no role is named to read "
+                                                                   "a trust document from; settle the value the reason names",
+                           question=unresolved.TRUST)
+    return settle.none(f"trust of {e.dst}", f"{safe_inline(e.dst, 120)} is not a role the code names, so no trust document is read",
+                       question=unresolved.TRUST)
+
+
 def _trust_steps(ag: "AccessGraph", edges: Sequence[Edge]) -> tuple[settle.Step, ...]:
-    """The trust policies that would settle the edges that are only possible: one read of each role's trust document."""
+    """The trust document reads for the edges whose trust half is only possible."""
     steps: list[settle.Step] = []
     for e in edges:
-        if not e.possible:
-            continue
-        B = ag.identities.get(e.dst)
-        if B is not None and B.kind == "role":
-            step = settle.trust_step(B.name, B.id)
-        elif e.dst in ag.hubs:
-            step = settle.none("Resource of the sts:AssumeRole grant", "the grant's Resource does not resolve, so no role is named to read "
-                                                                        "a trust document from; settle the value the reason names")
-        else:
-            step = settle.none(f"trust of {e.dst}", f"{safe_inline(e.dst, 120)} is not a role the code names, so no trust document is read")
-        if step not in steps:
-            steps.append(step)
+        if e.trust_possible:
+            step = _trust_step_for(ag, e)
+            if step not in steps:
+                steps.append(step)
     return tuple(steps[:3])
 
 
-def _trust_reason(edges: Sequence[Edge]) -> str:
-    """Cite the trust statement behind the first edge that is only possible, with what the trust names."""
+def _caller_steps_for(ag: "AccessGraph", e: Edge) -> tuple[settle.Step, ...]:
+    A = ag.identities.get(e.src)
+    if A is None:
+        return ()
+    q = e.caller_question or unresolved.ATTACHMENTS
+    arn = _identity_policy_arn(ag, A.id)
+    if q == unresolved.ACCOUNT:
+        return (settle.command(f"account of {A.id}", settle.GET_CALLER, "the account of the credentials you run with", question=q),)
+    if q == unresolved.POLICY_DOCUMENT:
+        return (settle.drift_step(q), settle.policy_fallback_step(arn, q)) if arn else (settle.drift_step(q),)
+    if q == unresolved.ATTACHMENTS:
+        return settle.attachments_steps(A.name, A.kind, arn, question=q)
+    return ()
+
+
+def _caller_steps(ag: "AccessGraph", edges: Sequence[Edge]) -> tuple[settle.Step, ...]:
+    steps: list[settle.Step] = []
     for e in edges:
-        if e.possible and e.evidence:
-            first, last = e.evidence[0], e.evidence[-1]
-            return f"{REASON_TRUST}: {safe_inline(last[2], 220)} ({safe_inline(first[0], 120)}:{first[1]})"
+        if e.caller_possible:
+            for step in _caller_steps_for(ag, e):
+                if step not in steps:
+                    steps.append(step)
+    return tuple(steps[:6])
+
+
+def _edge_steps(ag: "AccessGraph", edges: Sequence[Edge]) -> tuple[settle.Step, ...]:
+    steps: list[settle.Step] = []
+    for step in _trust_steps(ag, edges) + _caller_steps(ag, edges):
+        if step not in steps:
+            steps.append(step)
+    return tuple(steps[:6])
+
+
+def _trust_part(e: Edge) -> str:
+    if not e.trust_possible:
+        return ""
+    if not e.evidence:
+        return REASON_TRUST
+    first, last = e.evidence[0], e.evidence[-1]
+    return f"{REASON_TRUST}: {safe_inline(last[2], 220)} ({safe_inline(first[0], 120)}:{first[1]})"
+
+
+_CALLER_HEADS = {
+    unresolved.POLICY_DOCUMENT: "policy document not proven",
+    unresolved.ACCOUNT: "account not proven",
+    unresolved.CONTEXT: "condition or scope not proven",
+}
+
+
+def _caller_part(e: Edge) -> str:
+    if not e.caller_possible:
+        return ""
+    head = _CALLER_HEADS.get(e.caller_question, "identity policy not proven")
+    ev = next((item for item in reversed(e.evidence) if "identity policy" in item[2]), None)
+    if ev is None:
+        return head
+    return f"{head}: {safe_inline(ev[2], 220)} ({safe_inline(ev[0], 120)}:{ev[1]})"
+
+
+def _edge_parts(e: Edge) -> tuple[str, ...]:
+    return tuple(part for part in (_trust_part(e), _caller_part(e)) if part)
+
+
+def _trust_reason(edges: Sequence[Edge]) -> str:
+    """Cite the trust and caller statements behind the first edge that is only possible."""
+    for e in edges:
+        parts = _edge_parts(e) if e.possible else ()
+        if parts:
+            return "; ".join(dict.fromkeys(parts))
     return REASON_TRUST
 
 
@@ -1765,7 +1927,7 @@ def escalation_results(graph: "_Graph") -> list[EscalationResult]:
             touched = {ident.id, rid} | {h.node for h in hops}
             results.append(EscalationResult(ident, entry, hops, possible, gaps_touching(graph, touched),
                                             "; ".join(dict.fromkeys(reasons)) if possible else "", shown, omitted, ag.identities.get(rid),
-                                            _trust_steps(ag, edges) if possible else (), _condition_keys(hit[1])))
+                                            _edge_steps(ag, edges) if possible else (), _condition_keys(hit[1])))
     return results
 
 
@@ -2425,11 +2587,10 @@ def _target_result(graph: "_Graph", ag: AccessGraph, W: "NodeRecord", w_hop: Hop
     possible = path_poss or not any(not c.possible for c in caps)
     reason = "; ".join(r for r in (_trust_reason(edges) if path_poss else "",
                                    _caps_reason(caps) if not any(not c.possible for c in caps) else "") if r)
-    steps = _trust_steps(ag, edges) if path_poss else ()
+    steps = _edge_steps(ag, edges) if path_poss else ()
     if not any(not c.possible for c in caps):  # no capability is certain: read what the target is attached to
-        cmd = gap_cmd(GapQuestion.PERMISSION_UNRESOLVED, B.name or "", B.kind)
-        steps += (settle.command(f"permissions of {B.id}", cmd, "run in the account that owns the identity") if cmd
-                  else settle.none(f"permissions of {B.id}", f"the name of {safe_inline(B.id, 120)} is not a literal in the code, so no attachment list is read"),)
+        steps += settle.attachments_steps(B.name, B.kind, _identity_policy_arn(ag, B.id),
+                                          question=unresolved.ATTACHMENTS)
     return Acc002Result(W, tuple(path), possible, reason=reason if possible else "", settle=steps, payload={
         "cross_account": cross,
         "rank_key": f"{TIERS[caps[0].tier]}|{W.id}|{B.id}", "target": B.id, "target_account": B.account, "label": label,
@@ -2458,6 +2619,7 @@ _TEMPLATES: dict[GapQuestion, dict[str, tuple[tuple[str, ...], re.Pattern[str], 
     GapQuestion.PERMISSION_UNRESOLVED: {
         "role": (("aws", "iam", "list-attached-role-policies", "--role-name"), _NAME_RE, ()),
         "user": (("aws", "iam", "list-attached-user-policies", "--user-name"), _NAME_RE, ()),
+        "group": (("aws", "iam", "list-attached-group-policies", "--group-name"), _NAME_RE, ()),
     },
     GapQuestion.MANAGED_POLICY_UNKNOWN: {
         "": (("aws", "iam", "get-policy", "--policy-arn"), _ARN_VALUE_RE, ()),
@@ -2477,6 +2639,7 @@ _TEMPLATES: dict[GapQuestion, dict[str, tuple[tuple[str, ...], re.Pattern[str], 
 _INLINE: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "role": (("aws", "iam", "list-role-policies", "--role-name"), ("aws", "iam", "get-role-policy", "--role-name"), "--policy-name"),
     "user": (("aws", "iam", "list-user-policies", "--user-name"), ("aws", "iam", "get-user-policy", "--user-name"), "--policy-name"),
+    "group": (("aws", "iam", "list-group-policies", "--group-name"), ("aws", "iam", "get-group-policy", "--group-name"), "--policy-name"),
 }
 VERSION_ID_PLACEHOLDER = "<DefaultVersionId>"
 
@@ -2615,7 +2778,7 @@ def _permission_gaps(graph: "_Graph", ag: AccessGraph) -> None:
             seen.add(key)
             inline, pname = False, ""
             node = graph.by_id.get(g.node_id)
-            if q is GapQuestion.PERMISSION_UNRESOLVED and node is not None and node.type in ("aws_iam_role_policy", "aws_iam_user_policy"):
+            if q is GapQuestion.PERMISSION_UNRESOLVED and node is not None and node.type in _INLINE_TYPES:
                 inline = True
                 names = graph._literal_candidates(node, ("name",))  # pyright: ignore[reportPrivateUsage]
                 pname = names[0] if len(names) == 1 else ""

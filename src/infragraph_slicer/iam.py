@@ -688,6 +688,9 @@ def _policy_document_not_whole(doc: NodeRecord) -> str:
     return ""
 
 
+_BARE_REFERENCE_RE = re.compile(r"\$\{\s*((?:var|local|module|data)\.[A-Za-z0-9_.\[\]\"-]+)\s*\}")
+
+
 def not_one_document(node: NodeRecord, value: Any, nodes_by_id: dict[str, NodeRecord]) -> str:
     """'' when the statement reader sees the whole policy in `value` (an attribute or an inline_policy block of `node`);
     else why it does not. This is the one decision of whether a policy value is a single document: show/coverage
@@ -717,6 +720,9 @@ def not_one_document(node: NodeRecord, value: Any, nodes_by_id: dict[str, NodeRe
     try:
         doc = value if isinstance(value, (dict, list)) else _parse_jsonencode_string(value) if isinstance(value, str) else None
     except PARSE_ERRORS:
+        bare = _BARE_REFERENCE_RE.fullmatch(value.strip()) if isinstance(value, str) else None
+        if bare is not None:  # one whole reference: name it; it is unresolved here, not malformed
+            return f"the value is {bare.group(1).strip()}, which does not resolve to a document here"
         return "the policy text does not parse"
     if not _whole_document(doc):
         return "a statement is built by an expression, or there is none"

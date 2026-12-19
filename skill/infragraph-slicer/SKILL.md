@@ -105,6 +105,13 @@ connects to what. Each usually answers in one call.
   match/drift/live-only/code-only/unresolved, then reruns ACC001/ACC002 on live IAM. `--from <snapshot>` reruns
   offline. Only run it when the user asks and types the account; never pick an account for them. Exit 3 means
   "couldn't compare everything": report it as incomplete, not clean.
+- **Live verdicts and questions (v10):** `exposure --db <db> --live <drift-ACCOUNT.json>` reads a saved drift
+  snapshot (no AWS call) and adds `live: {verdict: fails|holds|unresolved|absent}` to ACC001/ACC002 findings in
+  that account. Report `holds` as "holds live at <fetched_at>", never as "safe in code": confidence is unchanged and
+  the code may still apply something else. `absent` means not applied, not safe. `exposure --format questions`
+  lists the distinct questions possible findings ask, by how many each blocks: answer the top ones first. A
+  `code` question is an infragraph limit; no AWS read answers it. `settle-simulate` exit 3 with missing keys
+  means rerun with the real request context, not a test value.
 - **PR gate exit 2:** `delta` exits 2 when a file failed to parse. Report it as "couldn't
   check", never as "no widening".
 - **PR gate:** sync base and head into separate DBs, then

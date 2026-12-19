@@ -178,8 +178,11 @@ class Finding:
     possible_reason: str = ""  # why confidence is "possible"; mandatory then (unresolved.require), never defaulted at output
     scope: str = "unknown"  # prod | nonprod | unknown, see scope.py; a tag only, never a reason to drop the finding
     scope_evidence: str = ""
+    account: str = ""  # decided stack account, when the finding's stack has one
+    account_evidence: str = ""
     settle: list[settle_mod.Step] = field(default_factory=lambda: [])  # possible only: how to settle it (settle.py); never empty then
     module_src: str = ""  # module source@ref of the statement's module; presentation key only, not in to_dict
+    live: dict[str, Any] | None = None  # ACC001/ACC002 only, with --live: verdict from a drift snapshot
 
     def __post_init__(self) -> None:
         if self.confidence == "possible":
@@ -216,12 +219,17 @@ class Finding:
             "scope": self.scope,
             "scope_evidence": self.scope_evidence,
         }
+        if self.account:
+            payload["account"] = self.account
+            payload["account_evidence"] = self.account_evidence
         if self.confidence == "possible":
             payload["settle"] = [step.to_dict() for step in self.settle]
         if self.mitigation is not None:
             payload["mitigation"] = self.mitigation.to_dict()
         if self.access is not None:
             payload["access"] = self.access
+        if self.live is not None:
+            payload["live"] = self.live
         return payload
 
 
@@ -233,6 +241,9 @@ class ExposureResult:
     omitted: dict[str, int] = field(default_factory=dict)  # findings a narrowing option left out, by reason
     omitted_possible: int = 0  # of those, how many were unresolved (possible): never to be read as safe
     omitted_cmd: str = ""  # the command that shows everything the filters left out
+    live_meta: dict[str, Any] | None = None  # account and fetch time of --live snapshot; markdown summary only
+    question_accounts: dict[str, str] = field(default_factory=dict)  # anchor -> decided stack account, for questions view
+    accounts: list[dict[str, Any]] = field(default_factory=list)  # one row per stack account, markdown summary only
 
     def active_findings(self) -> list[Finding]:
         return [finding for finding in self.findings if finding.status == "active"]
@@ -3649,6 +3660,9 @@ def evaluate(
     findings = _filter_min_severity(findings, min_severity)
     findings = _annotate_sources(graph, findings)
     _annotate_inferred_account(graph, findings)
+    from infragraph_slicer import coverage
+
+    _annotate_stack_account(graph, findings, coverage)
     for finding in findings:
         finding.module_src = _module_src(graph, finding)
         settle_mod.complete(finding)
@@ -3672,10 +3686,47 @@ def evaluate(
         unknown_values=graph.unknowns,
         policy_diagnostics=graph.policy_diagnostics,
         omitted=omitted,
+        question_accounts=_question_accounts(graph, findings),
+        accounts=coverage.stack_account_rows(graph),
     )
 
 
+def _question_accounts(graph: _Graph, findings: list[Finding]) -> dict[str, str]:
+    """The stack account of each finding anchor when the stack decides it (never a path-convention inference)."""
+    from . import coverage
+
+    out: dict[str, str] = {}
+    for finding in findings:
+        if finding.anchor in out:
+            continue
+        node = graph.by_id.get(finding.anchor)
+        if node is None:
+            continue
+        found = coverage.stack_account_of(graph, node.module_path)
+        if found is None:
+            continue
+        fact = found[1]
+        value = fact.get("value")
+        if isinstance(value, str) and value and not fact.get("inferred"):
+            out[finding.anchor] = value
+    return out
+
+
 _ACCOUNT_REASON = re.compile(r"account|get_aws_account_id|caller_identity", re.I)
+
+
+def _annotate_stack_account(graph: _Graph, findings: list[Finding], coverage_mod: Any) -> None:
+    for finding in findings:
+        node = graph.by_id.get(finding.anchor)
+        module_path = (node.module_path or node.id) if node is not None else finding.anchor
+        found = coverage_mod.stack_account_of(graph, module_path)
+        if found is None:
+            continue
+        sid, fact = found
+        value = fact.get("value")
+        if isinstance(value, str) and value:
+            finding.account = value
+            finding.account_evidence = coverage_mod.account_evidence(graph, sid, fact)
 
 
 def _annotate_inferred_account(graph: _Graph, findings: list[Finding]) -> None:
@@ -3706,9 +3757,18 @@ def _finding_group_key(finding: Finding) -> tuple[Any, ...]:
     )
 
 
+def _account_note(finding: Finding) -> str:
+    if not finding.account:
+        return ""
+    evidence = f" ({safe_inline(finding.account_evidence)})" if finding.account_evidence else ""
+    return f"[account: {safe_inline(finding.account)}{evidence}]"
+
+
 def _render_member_line(finding: Finding) -> str:
+    note = _account_note(finding)
+    suffix = f" {note}" if note else ""
     if not finding.path:
-        return f"- `{safe_inline(finding.anchor)}` (anchor: no path)"
+        return f"- `{safe_inline(finding.anchor)}` (anchor: no path){suffix}"
     sink = finding.path[-1]
     anchor = (
         f" (anchor: `{safe_inline(finding.anchor)}`)"
@@ -3718,7 +3778,7 @@ def _render_member_line(finding: Finding) -> str:
     return (
         f"- `{safe_inline(sink.node)}` "
         f"{safe_inline(sink.file)}:{sink.line} — "
-        f"{safe_inline(sink.why)}{anchor}"
+        f"{safe_inline(sink.why)}{anchor}{suffix}"
     )
 
 
@@ -3981,6 +4041,10 @@ def render_exposure(
         from infragraph_slicer.exposure_view import render_jsonl
 
         return render_jsonl(result)
+    if fmt == "questions":
+        from infragraph_slicer.exposure_view import render_questions
+
+        return render_questions(result, scope)
     if fmt == "json":
         return render_json(result)
     if fmt == "sarif":

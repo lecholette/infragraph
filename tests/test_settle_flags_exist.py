@@ -20,7 +20,7 @@ def test_flags_named_in_reason_and_settle_text_exist():
     for name in ("unresolved.py", "settle.py"):
         for lit in re.findall(r'"[^"\n]*"', (SRC / name).read_text()):
             named |= set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", lit))
-    named -= {"--query", "--role-name", "--policy-source-arn", "--action-names", "--resource-arns", "--context-entries",
+    named -= {"--query", "--role-name", "--policy-arn", "--version-id", "--policy-source-arn", "--action-names", "--resource-arns", "--context-entries",
               "--scope", "--prefix-list-id", "--all-namespaces", "--output", "--profile", "--region", "--policy-input-list"}
     missing = sorted(f for f in named if f not in known)
     assert not missing, f"text names flags no command has: {missing}"

@@ -27,6 +27,14 @@ class LivePolicyDoc:
     raw: Any = field(default=None, compare=False, hash=False, repr=False)  # the decoded document, for the overlay
 
 
+_AWS_MANAGED_RE = re.compile(r"arn:aws[a-z-]*:iam::aws:policy/[\w+=,.@/-]+", re.ASCII)
+
+
+def is_aws_managed_arn(arn: str) -> bool:
+    """Strict: the ARN's account field is exactly `aws` and its resource is a policy. Nothing else is AWS-managed."""
+    return _AWS_MANAGED_RE.fullmatch(arn) is not None
+
+
 @dataclass(frozen=True)
 class Attached:
     arn: str
@@ -34,7 +42,7 @@ class Attached:
 
     @property
     def aws_managed(self) -> bool:
-        return self.arn.startswith("arn:aws:iam::aws:") or ":iam::aws:policy/" in self.arn
+        return is_aws_managed_arn(self.arn)
 
 
 @dataclass(frozen=True)
@@ -64,7 +72,7 @@ class LiveSnapshot:
     roles: tuple[LiveIdentity, ...]
     users: tuple[LiveIdentity, ...]
     groups: tuple[LiveIdentity, ...]
-    policies: tuple[LiveManagedPolicy, ...]  # customer-managed only
+    policies: tuple[LiveManagedPolicy, ...]  # customer-managed and AWS-managed documents
 
 
 def _require_str(entry: dict[str, Any], key: str, where: str) -> str:
@@ -180,9 +188,8 @@ def _identity(kind: str, entry: dict[str, Any], accounts: set[str]) -> LiveIdent
 def _policy(entry: dict[str, Any], accounts: set[str]) -> LiveManagedPolicy | None:
     arn = _require_str(entry, "Arn", "policy")
     owner = _arn_account(arn, "policy")
-    if owner == "aws":
-        return None  # AWS-managed: attachments are compared by ARN only
-    accounts.add(owner)
+    if owner != "aws":
+        accounts.add(owner)
     name = _require_str(entry, "PolicyName", "policy")
     versions = _sub_list(entry, "PolicyVersionList", f"policy {name!r}")
     defaults = [v for v in versions if v.get("IsDefaultVersion") is True]

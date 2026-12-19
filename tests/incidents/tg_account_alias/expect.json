@@ -1,0 +1,10 @@
+{
+  "findings": [
+    {
+      "rule": "ACC001",
+      "anchor": "module.stack_live__aws__prod__payments__us_east_1__app.aws_iam_role.app",
+      "confidence": "confirmed",
+      "present": true
+    }
+  ]
+}
