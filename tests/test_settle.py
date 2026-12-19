@@ -12,7 +12,7 @@ from infragraph_slicer.exposure_view import render_compact
 from infragraph_slicer.tf_extractor import sync_root
 
 FIX = Path(__file__).parent / "incidents"
-CORPUS = Path(os.environ.get("INFRAGRAPH_CORPUS_DB", "/nonexistent/infragraph-corpus.sqlite"))
+CORPUS = Path(os.environ.get("INFRAGRAPH_CORPUS_DB") or "/nonexistent/infragraph-corpus.sqlite")  # set INFRAGRAPH_CORPUS_DB to run the corpus check
 
 TRUST_TF = '''
 variable "partner" {}
