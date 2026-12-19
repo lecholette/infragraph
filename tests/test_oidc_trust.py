@@ -211,7 +211,7 @@ def _irsa(sub: str = "system:serviceaccount:default:app") -> str:
             + EKS + '"}, Action="sts:AssumeRoleWithWebIdentity", Condition={StringEquals={"' + EKS + ':sub"="' + sub + '"}}}]})')
 
 
-def test_irsa_role_is_a_typed_source_with_a_service_account_gap_and_no_command(tmp_path):
+def test_irsa_role_is_a_typed_source_with_a_service_account_gap_and_a_kubectl_read(tmp_path):
     db = _sync(tmp_path, _role("irsa", _irsa()))
     conn = store.connect(db)
     try:
@@ -220,7 +220,7 @@ def test_irsa_role_is_a_typed_source_with_a_service_account_gap_and_no_command(t
         conn.close()
     assert (t.kind, t.provider, t.sub_state) == ("eks_irsa", EKS, "scoped")
     [g] = [g for g in _gaps(db) if g.question is Q.SERVICE_ACCOUNT_UNRESOLVED]
-    assert g.resource == "aws_iam_role.irsa" and g.settle_cmd is None and "service account" in g.evidence_needed
+    assert g.resource == "aws_iam_role.irsa" and g.settle_cmd is not None and g.settle_cmd[:2] == ("kubectl", "get") and "service account" in g.evidence_needed
     assert "EXP008" not in _rules(db, "aws_iam_role.irsa")
 
 

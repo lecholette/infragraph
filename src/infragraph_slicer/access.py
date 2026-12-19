@@ -18,7 +18,7 @@ from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from . import arnmatch, iam, reachindex, unresolved, values
+from . import arnmatch, iam, reachindex, settle, unresolved, values
 from .refs import extract_refs
 from .arnmatch import Level
 from .safe_text import safe_inline
@@ -1484,6 +1484,7 @@ class EscalationResult:
     workloads: tuple[str, ...] = ()  # workloads that run as the escalating identity (bounded)
     workloads_omitted: int = 0
     holder: Identity | None = None  # the identity whose own policy grants the entry; differs from `identity` across an assume chain
+    settle: tuple[settle.Step, ...] = ()  # how to settle the trust that is only possible (settle.py); empty when the trust is proven
 
 
 MAX_WORKLOADS_NAMED = 5  # rendering only: workloads named on one ACC001 finding; the rest is a count
@@ -1522,6 +1523,20 @@ def _hit_reason(hit: tuple[Level, tuple[Grant, ...], tuple[str, ...]], binder: b
         return REASON_SCOPE + where
     what = f" for {safe_inline(entry_id, 60)}" if entry_id else ""
     return (REASON_NO_TARGET if binder else REASON_TARGET_UNPROVEN) + what + where
+
+
+def _trust_steps(ag: "AccessGraph", edges: Sequence[Edge]) -> tuple[settle.Step, ...]:
+    """The trust policies that would settle the edges that are only possible: one read of each role's trust document."""
+    steps: list[settle.Step] = []
+    for e in edges:
+        if not e.possible:
+            continue
+        B = ag.identities.get(e.dst)
+        step = (settle.trust_step(B.name, B.id) if B is not None and B.kind == "role"
+                else settle.none(f"trust of {e.dst}", f"{safe_inline(e.dst, 120)} is not a role the code names, so no trust document is read"))
+        if step not in steps:
+            steps.append(step)
+    return tuple(steps[:3])
 
 
 def _trust_reason(edges: Sequence[Edge]) -> str:
@@ -1735,7 +1750,8 @@ def escalation_results(graph: "_Graph") -> list[EscalationResult]:
                         *hops[1:])
             touched = {ident.id, rid} | {h.node for h in hops}
             results.append(EscalationResult(ident, entry, hops, possible, gaps_touching(graph, touched),
-                                            "; ".join(dict.fromkeys(reasons)) if possible else "", shown, omitted, ag.identities.get(rid)))
+                                            "; ".join(dict.fromkeys(reasons)) if possible else "", shown, omitted, ag.identities.get(rid),
+                                            _trust_steps(ag, edges) if possible else ()))
     return results
 
 
@@ -2228,6 +2244,7 @@ class Acc002Result:
     possible: bool
     payload: dict[str, Any]
     reason: str = ""  # why it is only possible; "" when certain
+    settle: tuple[settle.Step, ...] = ()  # how to settle the trust or workload link that is only possible (settle.py)
 
 
 REASON_LINK = "workload-to-role link not proven"
@@ -2235,8 +2252,9 @@ REASON_CREDENTIAL = "stored credential read not proven"
 REASON_OMITTED = "targets omitted from rendering"
 
 
-def _with_link_possible(res: "Acc002Result", detail: str) -> "Acc002Result":
-    return replace(res, possible=True, reason="; ".join(dict.fromkeys([r for r in (res.reason, f"{REASON_LINK}: {detail}") if r])))
+def _with_link_possible(res: "Acc002Result", detail: str, steps: tuple[settle.Step, ...]) -> "Acc002Result":
+    return replace(res, possible=True, reason="; ".join(dict.fromkeys([r for r in (res.reason, f"{REASON_LINK}: {detail}") if r])),
+                   settle=res.settle + tuple(s for s in steps if s not in res.settle))
 
 
 def _cap_hop(cap: Capability, who: str, fallback: "NodeRecord") -> HopSpec:
@@ -2310,7 +2328,8 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
                     "gaps": list(gaps_touching(graph, {aid, W.id} | {h.node.id for h in hops}))}))
             for key, bid, B, cross in cands[:MAX_TARGETS_PER_WORKLOAD]:
                 res = _target_result(graph, ag, W, w_hop, A, rA, a_resolved, B, cross, rc.paths[bid], caps_of(bid))
-                out.append(_with_link_possible(res, link_detail) if link_possible else res)
+                link_steps = (settle.link_step(W.id),) if ci is None else (settle.trust_step(A.name, aid),)
+                out.append(_with_link_possible(res, link_detail, link_steps) if link_possible else res)
             rest = cands[MAX_TARGETS_PER_WORKLOAD:]
             if rest:
                 note = (f"{len(rest)} more identities reachable from {safe_inline(W.id, 120)} carry ranked capabilities "
@@ -2368,7 +2387,12 @@ def _target_result(graph: "_Graph", ag: AccessGraph, W: "NodeRecord", w_hop: Hop
     possible = path_poss or not any(not c.possible for c in caps)
     reason = "; ".join(r for r in (_trust_reason(edges) if path_poss else "",
                                    _caps_reason(caps) if not any(not c.possible for c in caps) else "") if r)
-    return Acc002Result(W, tuple(path), possible, reason=reason if possible else "", payload={
+    steps = _trust_steps(ag, edges) if path_poss else ()
+    if not any(not c.possible for c in caps):  # no capability is certain: read what the target is attached to
+        cmd = gap_cmd(GapQuestion.PERMISSION_UNRESOLVED, B.name or "", B.kind)
+        steps += (settle.command(f"permissions of {B.id}", cmd, "run in the account that owns the identity") if cmd
+                  else settle.none(f"permissions of {B.id}", f"the name of {safe_inline(B.id, 120)} is not a literal in the code, so no attachment list is read"),)
+    return Acc002Result(W, tuple(path), possible, reason=reason if possible else "", settle=steps, payload={
         "cross_account": cross,
         "rank_key": f"{TIERS[caps[0].tier]}|{W.id}|{B.id}", "target": B.id, "target_account": B.account, "label": label,
         "capabilities": [{"tier": c.tier, "what": c.what, "resource": c.resource, "possible": c.possible, "lacking": c.lacking}
@@ -2405,6 +2429,9 @@ _TEMPLATES: dict[GapQuestion, dict[str, tuple[tuple[str, ...], re.Pattern[str], 
         "instance_profile": (("aws", "iam", "get-instance-profile", "--instance-profile-name"), _NAME_RE, ()),
         "ecs_task": (("aws", "ecs", "describe-task-definition", "--task-definition"), _FUNCTION_RE, ("--query", "taskDefinition.taskRoleArn")),
     },
+    GapQuestion.ARN_UNRESOLVED: {  # the value is the address of the resource whose principal or reference did not resolve
+        "": (("terraform", "state", "show"), settle._ADDR_RE, ()),  # pyright: ignore[reportPrivateUsage]
+    },
     GapQuestion.RESOURCE_POLICY_UNRESOLVED: {
         "bucket": (("aws", "s3api", "get-bucket-policy", "--bucket"), _BUCKET_RE, ()),
         "key": (("aws", "kms", "get-key-policy", "--key-id"), _KEY_ID_RE, ("--policy-name", "default")),
@@ -2418,10 +2445,14 @@ _INLINE: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
 }
 VERSION_ID_PLACEHOLDER = "<DefaultVersionId>"
 
+# questions whose command takes no value: fixed argv, read-only
+_FIXED_COMMAND: dict[GapQuestion, tuple[str, ...]] = {
+    GapQuestion.ACCOUNT_UNRESOLVED: settle.GET_CALLER,  # the account of the credentials in use; the code decides it only through allowed_account_ids
+    GapQuestion.SERVICE_ACCOUNT_UNRESOLVED: settle.KUBECTL_SA,  # the cluster's service accounts with their eks.amazonaws.com/role-arn annotation
+}
+
 _NO_COMMAND = {
-    GapQuestion.ARN_UNRESOLVED: "no single AWS call settles this; what is needed is the literal ARN (or the identity name) the code's principal or reference resolves to at apply time. Read it from `terraform plan`/state or the referenced module's outputs, or pin it in the code",
-    GapQuestion.SERVICE_ACCOUNT_UNRESOLVED: "no AWS call names the service account; read the cluster's annotated service accounts (eks.amazonaws.com/role-arn) or the Kubernetes manifests",
-    GapQuestion.ACCOUNT_UNRESOLVED: "set allowed_account_ids (or assume_role.role_arn) on the stack's generated aws provider to one literal account",
+    GapQuestion.ARN_UNRESOLVED: "no AWS call settles this; read the address's applied state (terraform state show <address>) or the referenced module's outputs, or pin the literal ARN in the code",
 }
 
 
@@ -2430,6 +2461,8 @@ def gap_cmd(question: GapQuestion, value: str, kind: str = "", account: str = ""
     anchored pattern. Anything else (empty, leading '-', URL, space, shell syntax, endpoint override) is None.
     A bucket is named by the code's author, who may own it: the command is only built when the account that should
     own it is known, and it pins that owner so a bucket owned by someone else is refused, not queried."""
+    if question in _FIXED_COMMAND:
+        return _FIXED_COMMAND[question]
     template = _TEMPLATES.get(question, {}).get(kind if kind in _TEMPLATES.get(question, {}) else "")
     if template is None:
         return None
@@ -2608,7 +2641,8 @@ def _on_path_ids(graph: "_Graph", ag: AccessGraph) -> set[str]:
 
 def _record(graph: "_Graph", gap: Gap, on_path: bool) -> GapRecord:
     q = gap.question or GapQuestion.ARN_UNRESOLVED
-    cmds = gap_cmds(q, gap.value, gap.kind, gap.account, gap.inline, gap.policy_name)
+    value = gap.value or (gap.identity if q is GapQuestion.ARN_UNRESOLVED else "")  # an ARN gap names the resource whose reference did not resolve
+    cmds = gap_cmds(q, value, gap.kind, gap.account, gap.inline, gap.policy_name)
     cmd = cmds[0] if cmds else None
     needed = _NEEDED[q]
     if gap.inline and cmds:
@@ -2621,7 +2655,7 @@ def _record(graph: "_Graph", gap: Gap, on_path: bool) -> GapRecord:
     elif cmd is not None:
         evidence = f"{needed}: run {' '.join(cmd)} and compare it with the code"
     else:
-        evidence = f"{needed}: {_no_cmd_reason(q, gap.value, gap.kind, gap.account)}"
+        evidence = f"{needed}: {_no_cmd_reason(q, value, gap.kind, gap.account)}"
     return GapRecord(
         gap.identity, q, gap.why, evidence, cmd, gap.file, gap.line, on_path,
         f"{0 if on_path else 1}|{QUESTION_ORDER[q]:02d}|{gap.identity}|{gap.line}", cmds,

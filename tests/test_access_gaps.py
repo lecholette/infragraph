@@ -173,9 +173,19 @@ def test_gap_cmds_refuses_hostile_inline_values():
         assert all(bad not in c for c in got)
 
 
-def test_arn_unresolved_says_what_evidence_is_needed():
+def test_arn_unresolved_settles_with_state_show_of_the_resource_address():
     rec = access._record(None, access.Gap("aws_iam_role.x", "attachment principal not resolved", "m.tf", 3, Q.ARN_UNRESOLVED), True)  # pyright: ignore[reportArgumentType,reportPrivateUsage]
-    assert rec.settle_cmd is None and "literal ARN" in rec.evidence_needed and "plan" in rec.evidence_needed
+    assert rec.settle_cmd == ("terraform", "state", "show", "aws_iam_role.x")
+
+
+def test_arn_unresolved_refuses_an_address_that_is_not_plain():
+    for bad in ("--help", "aws_iam_role.x; id", "$(id)", "a b.c", ""):
+        rec = access._record(None, access.Gap(bad, "principal not resolved", "m.tf", 3, Q.ARN_UNRESOLVED), True)  # pyright: ignore[reportArgumentType,reportPrivateUsage]
+        assert rec.settle_cmd is None and "no AWS call settles this" in rec.evidence_needed
+
+
+def test_account_unresolved_settles_with_the_callers_account():
+    assert access.gap_cmd(Q.ACCOUNT_UNRESOLVED, "") == ("aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text")
 
 
 def test_customer_managed_policy_arn_is_managed_gap(tmp_path):

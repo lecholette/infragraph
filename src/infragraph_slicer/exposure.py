@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from infragraph_slicer import confine, iam, netcheck, plan_ingest, progress, store, unresolved, values, verdict
+from infragraph_slicer import settle as settle_mod
 from infragraph_slicer.netcheck import IngressRule
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.scope import infer_scope
@@ -177,6 +178,7 @@ class Finding:
     possible_reason: str = ""  # why confidence is "possible"; mandatory then (unresolved.require), never defaulted at output
     scope: str = "unknown"  # prod | nonprod | unknown, see scope.py; a tag only, never a reason to drop the finding
     scope_evidence: str = ""
+    settle: list[settle_mod.Step] = field(default_factory=lambda: [])  # possible only: how to settle it (settle.py); never empty then
     module_src: str = ""  # module source@ref of the statement's module; presentation key only, not in to_dict
 
     def __post_init__(self) -> None:
@@ -214,6 +216,8 @@ class Finding:
             "scope": self.scope,
             "scope_evidence": self.scope_evidence,
         }
+        if self.confidence == "possible":
+            payload["settle"] = [step.to_dict() for step in self.settle]
         if self.mitigation is not None:
             payload["mitigation"] = self.mitigation.to_dict()
         if self.access is not None:
@@ -3432,6 +3436,7 @@ def _rule_acc001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for res in access.escalation_results(graph):
         path = [Hop(h.node, h.file, h.line, h.why) for h in res.path]
         finding = _finding(meta, res.identity.id, path, possible=res.possible, reason=res.reason)
+        finding.settle = list(res.settle)
         sim = access.identity_simulate_cmd(res.holder or res.identity, [*res.entry.requires, *res.entry.actions])
         if res.gaps or res.workloads or sim:
             finding.access = {"gaps": list(res.gaps), "workloads": list(res.workloads), "workloads_omitted": res.workloads_omitted}
@@ -3446,6 +3451,7 @@ def _rule_acc002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for res in access.acc002_results(graph):
         path = [Hop(h.node, h.file, h.line, h.why) for h in res.path]
         finding = _finding(meta, res.workload.id, path, possible=res.possible, reason=res.reason)
+        finding.settle = list(res.settle)
         finding.access = res.payload
         out.append(finding)
 
@@ -3624,6 +3630,7 @@ def evaluate(
     findings = _annotate_sources(graph, findings)
     for finding in findings:
         finding.module_src = _module_src(graph, finding)
+        settle_mod.complete(finding)
     named = {str(a).strip() for a in prod_accounts or () if str(a).strip()}
     for finding in findings:
         site = _scope_site(graph, finding)
@@ -3773,6 +3780,8 @@ def _render_group(causes: list[Hop], members: list[Finding]) -> list[str]:
             f"{safe_inline(hop.file)}:{hop.line} — {safe_inline(hop.why)}"
         )
     lines.extend(_render_member_line(finding) for finding in members)
+    if first.confidence == "possible":
+        lines.append(f"- {settle_mod.group_line(members)}")
     lines.append("")
     return lines
 

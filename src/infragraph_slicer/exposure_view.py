@@ -12,6 +12,7 @@ from infragraph_slicer.exposure import (
     ExposureResult, Finding, _finding_group_key, _merge_groups, _render_group, _render_member_line,
     _render_legends,
 )
+from infragraph_slicer import settle as settle_mod
 from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
 
 EXPAND_CHOICES = ("possible", "mitigated", "all")
@@ -29,16 +30,6 @@ def _grant(finding: Finding) -> str:
         return "no path"
     hop = finding.path[-1]
     return f"{hop.file}:{hop.line}"
-
-
-def _gap_command(findings: list[Finding]) -> str:
-    """The first read-only settle command any member carries (built by access.gap_cmds from fixed templates)."""
-    for finding in findings:
-        for gap in (finding.access or {}).get("gaps", ()):
-            cmd = gap.get("settle_cmd")
-            if cmd:
-                return " ".join(str(a) for a in cmd)
-    return ""
 
 
 def _reason(finding: Finding) -> str:
@@ -78,9 +69,8 @@ def _rollup(findings: list[Finding], possible: list[Finding]) -> list[str]:
         lines.append(f"- entry: {safe_inline(_entry_label(finding))} (id {finding.finding_id()})")
     for finding in possible:
         lines.append(f"- possible entry: {safe_inline(_entry_label(finding))} (possible: {safe_inline(_reason(finding))}; id {finding.finding_id()})")
-    cmd = _gap_command(possible)
-    if cmd:
-        lines.append(f"- to settle the possible entries: `{safe_inline(cmd, 400)}`")
+    if possible:
+        lines.append(f"- to settle the possible entries — {settle_mod.group_line(possible)}")
     lines.append("")
     return lines
 
@@ -129,9 +119,9 @@ def _group_lines(findings: list[Finding], expand: bool, mitigated: bool) -> list
             parts.append(f"mitigated: {safe_inline(mit.why if mit else 'proof not recorded')}")
         else:
             parts.append(f"possible: {safe_inline(_top_reason(members))}")
-        cmd = _gap_command(members)
-        if cmd:
-            parts.append(f"settle with `{safe_inline(cmd, 400)}`")
+        settle_line = settle_mod.group_line(members)
+        if settle_line:
+            parts.append(settle_line)
         lines.append(" | ".join(parts))
         if expand:
             lines.extend(f"  {_render_member_line(m)} (id {m.finding_id()})" for m in members)
