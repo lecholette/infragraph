@@ -4,8 +4,8 @@
 
 Big infra repos are too much to read, for you or an LLM agent. infragraph parses Terraform, OpenTofu and Terragrunt into a local SQLite graph, so questions get short answers with file and line.
 
-- **Run on a real repo.** 2,408 Terragrunt stacks (7,375 files, ~142k nodes) synced in full in about 2.5 minutes.
-- **Small answers.** A module-pin question returned 2 lines (359 bytes) instead of 14.7 KB of raw output.
+- **Built for big repos.** Thousands of Terragrunt stacks sync in full in a few minutes.
+- **Small answers.** A module-pin question comes back in a couple of lines instead of kilobytes of raw output.
 - **Honest findings.** Confirmed, possible or mitigated, each with a reason. Unresolved never reads as safe.
 - **Local.** Nothing leaves your machine except two optional read-only AWS calls in `drift`. Ships a Claude Code skill.
 
