@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from infragraph_slicer import unresolved as unresolved_vocab
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.store import NodeRecord
 
@@ -131,6 +132,12 @@ class ManagedRef:
 class Resolution:
     values: tuple[Any, ...] = ()
     reason: str = ""
+    kind: str = ""  # unresolved.py vocabulary: what failed; "" when the resolver could not tell
+    ref: str = ""  # source text of the reference that failed (var.x, module.m.out, ...)
+
+    def describe(self, raw: Any = None) -> str:
+        """Specific reason text naming the unresolved expression, for a possible finding."""
+        return unresolved_vocab.describe(self.kind, self.ref, raw, self.reason)
 
     @property
     def unresolved(self) -> bool:
@@ -140,6 +147,18 @@ class Resolution:
         if self.unresolved:
             return f"UNRESOLVED({self.reason})"
         return f"RESOLVED{self.values!r}"
+
+
+def _var_failure(name: str, reason: str) -> tuple[str, str]:
+    """(kind, ref) for a variable that did not resolve, from the reason the Terragrunt/Terraform layers gave."""
+    ref = f"var.{name}"
+    if "get_env(" in reason:
+        return unresolved_vocab.TG_PREFIX + "get_env", ref
+    if "get_aws_account_id" in reason:
+        return unresolved_vocab.TG_PREFIX + "get_aws_account_id", ref
+    if reason == "dependency output":
+        return unresolved_vocab.TG_PREFIX + "dependency-output", ref
+    return unresolved_vocab.VAR_NO_VALUE, ref
 
 
 def _same_value(left: Any, right: Any) -> bool:
@@ -172,8 +191,8 @@ def resolved(*items: Any) -> Resolution:
     return Resolution(tuple(unique))
 
 
-def failed(reason: str) -> Resolution:
-    return Resolution((), reason or "unknown value")
+def failed(reason: str, kind: str = "", ref: str = "") -> Resolution:
+    return Resolution((), reason or "unknown value", kind, ref)
 
 
 def _product(items: list[list[Any]]) -> list[list[Any]] | None:
@@ -424,6 +443,7 @@ class ValueResolver:
         self.base_env: dict[str, Any] = {}  # roots visible everywhere, e.g. Terragrunt's `include`
         self._steps = 0
         self._limit_reason = ""
+        self._note: tuple[str, str] | None = None  # first (kind, ref) that failed in the current top-level resolve
         self._local_cache: dict[tuple[str, str], Resolution] = {}
         self._var_cache: dict[tuple[str, str], Resolution] = {}
         self._output_cache: dict[tuple[str, str], Resolution] = {}
@@ -441,19 +461,28 @@ class ValueResolver:
         for item in result.values:
             found = _first_unknown(item)
             if found is not None:
-                return failed(found.reason)
+                return self._with_note(failed(found.reason))
+        return result
+
+    def _note_first(self, kind: str, ref: str) -> None:
+        if self._note is None:
+            self._note = (kind, ref)
+
+    def _with_note(self, result: Resolution) -> Resolution:
+        if result.unresolved and not result.kind and self._note is not None:
+            return Resolution(result.values, result.reason, self._note[0], self._note[1])
         return result
 
     def resolve_partial(self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None) -> Resolution:
         """Like `resolve`, but lists and maps may carry `Unknown` leaves (keys and lengths stay known)."""
-        self._steps, self._limit_reason = 0, ""
+        self._steps, self._limit_reason, self._note = 0, "", None
         try:
             result = self._resolve_value(node, value, env or {}, 0)
         except _LimitExceeded as exc:
             return failed(exc.reason)
         except RecursionError:
             return failed("depth limit")
-        return failed(self._limit_reason) if self._limit_reason else result
+        return failed(self._limit_reason) if self._limit_reason else self._with_note(result)
 
     def _consume_step(self) -> bool:
         self._steps += 1
@@ -826,9 +855,12 @@ class ValueResolver:
 
     def _eval_data(self, node: NodeRecord, steps: list[tuple[str, str]]) -> Resolution:
         if len(steps) != 3 or any(kind != "attr" for kind, _ in steps):
+            names = ".".join(raw for _, raw in steps[:3])
+            self._note_first(unresolved_vocab.DATA_SOURCE, f"data.{names}")
             return failed("unknown value")
         data_type, data_name, attr = (raw for _, raw in steps)
         if data_type != "aws_caller_identity" or attr != "account_id":
+            self._note_first(unresolved_vocab.DATA_SOURCE, f"data.{data_type}.{data_name}.{attr}")
             return failed("unknown value")
         ident = join_id(node.module_path, f"data.aws_caller_identity.{data_name}")
         target = self.by_id.get(ident)
@@ -845,6 +877,8 @@ class ValueResolver:
         extra_env, index = plan
         if index >= len(steps) or steps[index][0] != "attr": return failed("unknown value")
         value = self._module_output_value(node, steps[0][1], steps[index][1], extra_env, depth + 1)
+        if value.unresolved:
+            self._note_first(unresolved_vocab.MODULE_OUTPUT, f"module.{steps[0][1]}.{steps[index][1]}")
         return self._apply_chain(value, steps[index + 1:], node, env, depth)
 
     def _module_index_plan(self, node: NodeRecord, steps: list[tuple[str, str]], env: dict[str, Any], depth: int) -> tuple[dict[str, Any] | None, int] | Resolution:
@@ -995,7 +1029,10 @@ class ValueResolver:
         if target is None or target.kind != "variable": return failed("unknown value")
         if self._root_reads is not None and not target.module_path: self._root_reads.add(name)
         raw = self._without_null(target, self._lookup_var_raw(target, name, depth), depth)
-        return self._with_type_defaults(target, raw, depth)
+        result = self._with_type_defaults(target, raw, depth)
+        if result.unresolved:
+            self._note_first(*_var_failure(name, result.reason))
+        return result
 
     def _without_null(self, target: NodeRecord, result: Resolution, depth: int) -> Resolution:
         """A `nullable = false` variable takes its default when the caller passes null."""
@@ -1320,7 +1357,7 @@ def expand_instances(
         env = unknown_iter_env(kind, result.reason)
         return InstanceExpansion(
             kind=kind, envs=(("", env),), unresolved=True,
-            possible="value unresolved",
+            possible=f"{kind} {result.describe(raw)}",
         )
     zero = _zero_expansion(node, raw, result, kind, resolver)
     if zero is not None:

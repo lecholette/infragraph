@@ -12,7 +12,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Mapping
 
-from infragraph_slicer import confine, iam, netcheck, plan_ingest, progress, store, values, verdict
+from infragraph_slicer import confine, iam, netcheck, plan_ingest, progress, store, unresolved, values, verdict
 from infragraph_slicer.netcheck import IngressRule
 from infragraph_slicer.refs import extract_refs
 from infragraph_slicer.scope import infer_scope
@@ -174,10 +174,20 @@ class Finding:
     status: str = "active"
     mitigation: Hop | None = None
     access: dict[str, Any] | None = None  # ACC002: rank key, target identity and account, label, capabilities
-    possible_reason: str = ""  # why confidence is "possible", set where it is decided; "" falls back to "value unresolved"
+    possible_reason: str = ""  # why confidence is "possible"; mandatory then (unresolved.require), never defaulted at output
     scope: str = "unknown"  # prod | nonprod | unknown, see scope.py; a tag only, never a reason to drop the finding
     scope_evidence: str = ""
     module_src: str = ""  # module source@ref of the statement's module; presentation key only, not in to_dict
+
+    def __post_init__(self) -> None:
+        if self.confidence == "possible":
+            unresolved.require(self.possible_reason)
+
+    def set_possible(self, reason: str) -> None:
+        """Downgrade to possible; the reason is required, an earlier more specific one is kept."""
+        unresolved.require(self.possible_reason or reason)
+        self.confidence = "possible"
+        self.possible_reason = self.possible_reason or reason
 
     def finding_id(self) -> str:
         """Short stable id: rule, anchor, title and the evidence path (node, file, line, why). Confidence is not in it."""
@@ -198,7 +208,7 @@ class Finding:
             "remediation": self.remediation,
             "contributing_rules": list(self.contributing_rules),
             "confidence": self.confidence,
-            "possible_reason": (self.possible_reason or "value unresolved") if self.confidence == "possible" else "",
+            "possible_reason": unresolved.require(self.possible_reason) if self.confidence == "possible" else "",
             "id": self.finding_id(),
             "status": self.status,
             "scope": self.scope,
@@ -700,13 +710,13 @@ class _Graph:
         return expanded, possible
 
     def _dynamic_envs(
-        self, iter_name: str, result: values.Resolution
+        self, iter_name: str, result: values.Resolution, raw: Any = None
     ) -> tuple[list[dict[str, Any]], str]:
         if result.unresolved:
             env = {
                 iter_name: values.unknown_iter_env("for_each", result.reason)["each"]
             }
-            return [env], "value unresolved"
+            return [env], f"dynamic block for_each {result.describe(raw)}"
         possible = "multiple candidates" if len(result.values) > 1 else ""
         envs: list[dict[str, Any]] = []
         for candidate in result.values:
@@ -727,7 +737,7 @@ class _Graph:
         contents = _as_dicts(spec.get("content"))
         raw_each = spec.get("for_each")
         result = self.resolve_value(node, raw_each, env)
-        iter_envs, possible = self._dynamic_envs(iter_name, result)
+        iter_envs, possible = self._dynamic_envs(iter_name, result, raw_each)
         blocks: list[Any] = []
         for iter_env in iter_envs:
             scoped = dict(env)
@@ -992,13 +1002,13 @@ class _Graph:
                 unknown = True
                 if unresolved_raws is not None:
                     unresolved_raws.append(raw)
-                reason = reason or result.reason
+                reason = reason or result.describe(raw)
                 continue
             possible = possible or len(result.values) > 1
             for item in result.values:
                 if not self._append_text_values(out, item):
                     unknown = True
-                    reason = reason or "malformed policy value"
+                    reason = reason or unresolved.phrase(unresolved.Unresolved(unresolved.MALFORMED_POLICY, safe_inline(raw, 80)))
                     if unresolved_raws is not None:  # an unreadable value is part of the unknown, not explained by refs
                         unresolved_raws.append(raw)
         if unknown:
@@ -1098,12 +1108,17 @@ class _Graph:
         type_result = self.resolve_value(source, ptype, env)
         id_result = self.resolve_value(source, pid, env)
         if type_result.unresolved or id_result.unresolved:
-            return [], [], True, False, id_result.reason or type_result.reason
+            return [], [], True, False, (
+                id_result.describe(pid) if id_result.unresolved else type_result.describe(ptype))
         possible = len(type_result.values) > 1 or len(id_result.values) > 1
         out, arns, unknown = self._principal_values(type_result, id_result)
-        return out, arns, unknown, possible, (
-            "unknown principal" if unknown else ""
-        )
+        hole = next((v for v in id_result.values if isinstance(v, values.AccountIdHole)), None)
+        why = ""
+        if unknown:
+            why = unresolved.phrase(
+                unresolved.Unresolved(unresolved.ACCOUNT_UNRESOLVED, hole.source) if hole is not None
+                else unresolved.Unresolved(unresolved.MALFORMED_POLICY, safe_inline(pid, 80)))
+        return out, arns, unknown, possible, why
 
     def _principal_values(
         self, type_result: values.Resolution, id_result: values.Resolution
@@ -1156,7 +1171,7 @@ class _Graph:
                 return unique[0], False, len(result.values) > 1, ""
             reason = "ambiguous effect"
         else:
-            reason = result.reason
+            reason = result.describe(statement.effect)
         self.note_unknown(
             source,
             f"policy effect value unresolved ({reason}); possible exposure",
@@ -1204,11 +1219,12 @@ class _Graph:
                 (item for item in result.values
                  if isinstance(item, values.ManagedRef)), None
             )
+            why = result.describe(node)
             if ref is not None:
-                return ref, True, False, result.reason
+                return ref, True, False, why
             if _is_partial_template(node):
-                return node.strip(), True, False, result.reason
-            return None, True, False, result.reason
+                return node.strip(), True, False, why
+            return None, True, False, why
         if len(result.values) == 1:
             return result.values[0], False, False, ""
         return list(result.values), False, True, ""
@@ -1457,6 +1473,7 @@ def _finding(
     reason: str = "",
     title: str = "",
 ) -> Finding:
+    """`reason` is required when `possible`: what is unresolved or unproven, in words (unresolved.require)."""
     return Finding(
         rule_id=meta.id,
         severity=severity if severity is not None else meta.severity,
@@ -1803,18 +1820,32 @@ def _note_instance_disagreements(
         )
 
 
+SEVERAL_VALUES = "a policy value has several possible values"
+
+
 def _worst_case_suffix(reason: str) -> str:
-    if not reason:
-        return ""
-    return " (possible: value unresolved)"
+    return f" (possible: {safe_inline(reason, 200)})" if reason else ""
 
 
-def _statement_why(statement: iam.Statement, base: str) -> str:
-    if statement.unresolved_reason:
-        return base + _worst_case_suffix(statement.unresolved_reason)
-    if statement.possible:
-        return base + _worst_case_suffix("possible")
+def _stmt_reason(statement: iam.Statement, fallback: str = SEVERAL_VALUES) -> str:
+    """Why the statement is only possible: the specific unresolved element the resolver named, else `fallback`."""
+    why = statement.unresolved_reason
+    return why if why and not unresolved.is_generic(why) else fallback
+
+
+def _statement_why(statement: iam.Statement, base: str, reason: str = "") -> str:
+    if statement.unresolved_reason or statement.possible or statement.effect_unknown:
+        return base + _worst_case_suffix(reason or _stmt_reason(statement))
     return base
+
+
+def _first_reason(statement: iam.Statement, *extras: str) -> str:
+    """The statement's own specific reason, else the first non-empty extra, else the several-values note."""
+    return _stmt_reason(statement, "") or next((e for e in extras if e), SEVERAL_VALUES)
+
+
+def _rule_reason(rule: IngressRule) -> str:
+    return rule.possible_reason or rule.unresolved_reason or "ingress source has several candidate values"
 
 
 def _ingress_summary(rule: IngressRule) -> str:
@@ -1826,13 +1857,11 @@ def _ingress_summary(rule: IngressRule) -> str:
 def _exp001_why(rule: IngressRule) -> str:
     why = f"security group ingress allows {_ingress_summary(rule)}"
     if not rule.instance:
-        return why + _worst_case_suffix(
-            rule.possible_reason or rule.unresolved_reason
-        )
+        return why + _worst_case_suffix(_rule_reason(rule) if _rule_possible(rule) else "")
     source = f", resolved from {rule.value_source}" if rule.value_source else ""
     return (
         f"{why} (instance [{rule.instance}]{source})"
-        + _worst_case_suffix(rule.possible_reason or rule.unresolved_reason)
+        + _worst_case_suffix(_rule_reason(rule) if _rule_possible(rule) else "")
     )
 
 
@@ -1859,7 +1888,6 @@ def _emit_exp001_sg(
     sink: NodeRecord,
     sg: NodeRecord,
     rules: list[IngressRule],
-    sink_possible: bool = False,
 ) -> None:
     groups = _ingress_groups(rules)
     ordered = sorted(
@@ -1878,7 +1906,7 @@ def _emit_exp001_sg(
         if not kind:
             continue
         _emit_exp001_group(
-            graph, meta, out, sink, sg, kind, group, sink_possible
+            graph, meta, out, sink, sg, kind, group
         )
 
 
@@ -1898,7 +1926,6 @@ def _emit_exp001_group(
     sg: NodeRecord,
     kind: str,
     group: list[IngressRule],
-    sink_possible: bool = False,
 ) -> None:
     severity = _exp001_severity(graph, sink, kind, meta)
     ordered_rules = sorted(
@@ -1917,7 +1944,7 @@ def _emit_exp001_group(
     sink_why = f"{sink.type} attaches security group {sg.id}"
     path.append(_hop(sink, sink_why))
     unique_addresses = list(dict.fromkeys(addresses))
-    possible = sink_possible or any(_rule_possible(rule) for rule in ordered_rules)
+    reason = next((_rule_reason(rule) for rule in ordered_rules if _rule_possible(rule)), "")
     out.append(
         _finding(
             meta,
@@ -1925,7 +1952,8 @@ def _emit_exp001_group(
             path,
             severity,
             unique_addresses,
-            possible=possible,
+            possible=bool(reason),
+            reason=reason,
         )
     )
 
@@ -2028,7 +2056,7 @@ def _rule_exp002_lambda(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> No
             why = "Lambda permission allows public invocation" + _condition_evidence(statement)
             path = [Hop(node.id, statement.file, statement.line, _statement_why(statement, why))]
             possible = bool(statement.possible or statement.effect_unknown)
-            out.append(_finding(meta, node.id, path, possible=possible))
+            out.append(_finding(meta, node.id, path, possible=possible, reason=_stmt_reason(statement) if possible else ""))
 
 
 def _allow_actions(statement: iam.Statement) -> list[str]:
@@ -2067,17 +2095,22 @@ def _emit_exp002(
         return
     _, possible_public = _principal_public_state(statement)
     targets = _rule_targets(graph, statement)
+    lead = ""
     if _principal_allows_public(statement.principals):
         why = "Allow with public Principal"
     elif _account_principal_only(statement):
         why = "Allow to " + _account_principal_text(statement)
     else:
         why = "Allow to Service principal without concrete aws:SourceArn/aws:SourceAccount scoping"
+        lead = "service principal without aws:SourceArn/aws:SourceAccount scoping"
     why += _condition_evidence(statement)
+    stmt_reason = _stmt_reason(statement, "") or (
+        "the principal is not resolved" if possible_public else SEVERAL_VALUES)
+    reason = f"{lead}; {stmt_reason}" if lead else stmt_reason
     path = [
         Hop(
             node.id, statement.file, statement.line,
-            _statement_why(statement, why),
+            _statement_why(statement, why, reason),
         )
     ]
     path.extend(
@@ -2095,7 +2128,7 @@ def _emit_exp002(
     title = ""
     if _account_principal_only(statement) and not _principal_allows_public(statement.principals):
         title = "Resource policy grants access to an account principal whose account id is unresolved"
-    out.append(_finding(meta, anchor, path, possible=possible, title=title))
+    out.append(_finding(meta, anchor, path, possible=possible, reason=reason if possible else "", title=title))
 
 
 def _has_concrete_trust_condition(statement: iam.Statement) -> bool:
@@ -2235,12 +2268,15 @@ def _emit_exp003(
     ]
     path.extend(_role_permission_hops(graph, role))
     anchor = _instance_address(role.id, label) if label else role.id
+    possible = bool(allows_possible or foreign_possible or statement.possible)
     out.append(
         _finding(
-            meta, anchor, path,
-            possible=bool(
-                allows_possible or foreign_possible or statement.possible
-            ),
+            meta, anchor, path, possible=possible,
+            reason=_first_reason(
+                statement,
+                "the trusted principal's account id is unresolved" if foreign_possible else "",
+                "sts:AssumeRole is matched only through an unresolved or wildcard action" if allows_possible else "",
+            ) if possible else "",
         )
     )
 
@@ -2267,16 +2303,18 @@ def _rule_exp006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                 ),
                 _hop(role, f"role {role.name} is assumable by any AWS principal"),
             ]
+            possible = bool(allows_possible or possible_public or statement.possible)
             out.append(
                 _finding(
                     meta,
                     role.id,
                     path,
-                    possible=bool(
-                        allows_possible
-                        or possible_public
-                        or statement.possible
-                    ),
+                    possible=possible,
+                    reason=_first_reason(
+                        statement,
+                        "the trusted principal is not resolved" if possible_public else "",
+                        "sts:AssumeRole is matched only through an unresolved or wildcard action" if allows_possible else "",
+                    ) if possible else "",
                 )
             )
 
@@ -2284,17 +2322,15 @@ def _rule_exp006(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
 def _rule_exp007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     rules = netcheck.ingress_rules(graph)
     _note_unresolved_cidrs(graph, rules)
-    unresolved = [rule for rule in rules if not rule.sg_resolved]
-    ranked = _ranked_ingress_groups(unresolved)
+    unresolved_rules = [rule for rule in rules if not rule.sg_resolved]
+    ranked = _ranked_ingress_groups(unresolved_rules)
     for key in sorted(ranked, key=lambda item: (item[0], item[2], item[3])):
         rule, kind, cidrs, _rule_count = ranked[key]
         joined = ", ".join(cidrs) if cidrs else "possible internet"
         why = (
             f"security group {rule.sg} allows {kind} ingress "
             f"from {joined}"
-            + _worst_case_suffix(
-                rule.possible_reason or rule.unresolved_reason
-            )
+            + _worst_case_suffix(_rule_reason(rule) if _rule_possible(rule) else "")
         )
         if kind == "internet":
             severity = max(
@@ -2310,6 +2346,7 @@ def _rule_exp007(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                 [hop],
                 severity,
                 possible=_rule_possible(rule),
+                reason=_rule_reason(rule) if _rule_possible(rule) else "",
             )
         )
 
@@ -2473,7 +2510,7 @@ def _emit_exp004_statement(
     possible = bool(statement.possible or statement.effect_unknown)
     if not principals:
         anchor = _instance_address(node.id, label) if label else node.id
-        out.append(_finding(meta, anchor, [first], possible=possible))
+        out.append(_finding(meta, anchor, [first], possible=possible, reason=_first_reason(statement) if possible else ""))
         return
     boundary_hops = _boundary_limit_hops(graph, principals)
     for principal in principals:
@@ -2487,7 +2524,7 @@ def _emit_exp004_statement(
         anchor = _exp004_anchor(node, principal)
         if label:
             anchor = _instance_address(anchor, label)
-        out.append(_finding(meta, anchor, path, possible=possible))
+        out.append(_finding(meta, anchor, path, possible=possible, reason=_first_reason(statement) if possible else ""))
 
 
 def _rule_exp005(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -2523,7 +2560,8 @@ def _emit_exp005(
     path = [hop]
     path.extend(_boundary_limit_hops(graph, principals))
     anchor = _instance_address(node.id, label) if label else node.id
-    out.append(_finding(meta, anchor, path, possible=possible))
+    out.append(_finding(meta, anchor, path, possible=possible, reason=_first_reason(
+        statement, "the action list is matched only through an unresolved or wildcard action" if action_possible else "") if possible else ""))
 
 
 # --- hardening rules ------------------------------------------------------
@@ -2685,8 +2723,8 @@ def _bucket_rule(graph: _Graph, meta: RuleMeta, out: list[Finding], config_type:
         protects, protect_possible = protection(graph, config)
         if not protects and not protect_possible: continue
         definite, maybe = _bucket_config_bindings(graph, config, buckets)
-        if protects: confirmed |= definite; possible |= maybe; reasons.update({k: f"{config_type} may apply to this bucket (bucket reference unresolved)" for k in maybe})
-        else: possible |= definite | maybe; reasons.update({k: f"{config_type} has a value that did not resolve" for k in definite | maybe})
+        if protects: confirmed |= definite; possible |= maybe; reasons.update({k: f"{config.id} may apply to this bucket (its bucket reference {safe_inline(config.attrs.get('bucket'), 80)} is unresolved)" for k in maybe})
+        else: possible |= definite | maybe; reasons.update({k: f"{config.id} has a value that did not resolve" for k in definite | maybe})
     for bid, (bucket, labels) in buckets.items():
         for label, variant in graph.instance_nodes(bucket):
             key = (bid, label)
@@ -2710,7 +2748,6 @@ def _rule_hrd001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     )
 
 
-WORST_CASE_NOTE = " (possible: value unresolved)"
 
 
 def _choice_true(value: Any) -> bool:
@@ -2723,10 +2760,17 @@ def _uncertain_result(result: values.Resolution) -> bool:
     return result.unresolved or len(result.values) != 1
 
 
-def _uncertain_suffix(result: values.Resolution) -> str:
+def _attr_reason(attr: str, result: values.Resolution, raw: Any) -> str:
+    """Why an attribute is only possible: the unresolved expression it names, or that it has several values."""
+    if result.unresolved:
+        return f"{attr}: {result.describe(raw)}"
+    return f"{attr} has several possible values"
+
+
+def _uncertain_suffix(result: values.Resolution, reason: str) -> str:
     if not _uncertain_result(result):
         return ""
-    return _worst_case_suffix(result.reason or "possible")
+    return _worst_case_suffix(reason)
 
 
 def _rule_hrd002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -2751,7 +2795,8 @@ def _rule_hrd002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             continue
         if uncertain:
             graph.note_unknown(rds, "storage_encrypted unresolved")
-        why = "storage_encrypted is false or missing" + _uncertain_suffix(result)
+        reason = _attr_reason("storage_encrypted", result, rds.attrs["storage_encrypted"])
+        why = "storage_encrypted is false or missing" + _uncertain_suffix(result, reason)
         out.append(
             _finding(
                 meta,
@@ -2764,6 +2809,7 @@ def _rule_hrd002(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                     )
                 ],
                 possible=uncertain,
+                reason=reason if uncertain else "",
             )
         )
 
@@ -2783,9 +2829,10 @@ def _rule_hrd003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             continue
         if uncertain:
             graph.note_unknown(node, "publicly_accessible unresolved")
+        reason = _attr_reason("publicly_accessible", result, node.attrs["publicly_accessible"])
         why = "publicly_accessible = true"
         if uncertain:
-            why = "publicly_accessible may be true" + _uncertain_suffix(result)
+            why = "publicly_accessible may be true" + _uncertain_suffix(result, reason)
         out.append(
             _finding(
                 meta,
@@ -2798,6 +2845,7 @@ def _rule_hrd003(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                     )
                 ],
                 possible=uncertain,
+                reason=reason if uncertain else "",
             )
         )
 
@@ -2853,14 +2901,27 @@ def _hrd004_node_state(graph: _Graph, node: NodeRecord) -> tuple[bool, bool]:
         if not safe: confirmed = confirmed or not uncertain; possible = possible or uncertain
     return confirmed, possible
 
+def _hrd004_reason(graph: _Graph, node: NodeRecord) -> str:
+    """The first metadata_options attribute that did not resolve, else the launch template that is not resolved."""
+    for _label, variant in graph.instance_nodes(node):
+        for option in _as_dicts(variant.attrs.get("metadata_options")):
+            for attr in ("http_endpoint", "http_tokens"):
+                raw = option.get(attr)
+                result = graph.resolve_value(variant, raw) if raw is not None else None
+                if result is not None and _uncertain_result(result):
+                    return _attr_reason(f"metadata_options.{attr}", result, raw)
+    return "the launch_template this instance uses does not resolve to a launch template in this code"
+
+
 def _rule_hrd004(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for node in graph.resources("aws_instance") + graph.resources("aws_launch_template"):
         confirmed, possible = _hrd004_node_state(graph, node)
         if not confirmed and not possible: continue
         possible = possible and not confirmed
         if possible: graph.note_unknown(node, "metadata_options unresolved")
-        why = "metadata_options.http_tokens is not required" + (WORST_CASE_NOTE if possible else "")
-        out.append(_finding(meta, node.id, [_hop(node, why, graph.line_for_attr(node, "metadata_options"))], possible=possible))
+        reason = _hrd004_reason(graph, node) if possible else ""
+        why = "metadata_options.http_tokens is not required" + (_worst_case_suffix(reason) if possible else "")
+        out.append(_finding(meta, node.id, [_hop(node, why, graph.line_for_attr(node, "metadata_options"))], possible=possible, reason=reason))
 
 
 def _tls_policy_allowed(
@@ -2893,15 +2954,16 @@ def _check_lb_listener(
         and not _tls_policy_allowed(choice, TLS_POLICY_PATTERNS)
     ]
     uncertain = _uncertain_result(result)
+    reason = _attr_reason("ssl_policy", result, raw_policy) if uncertain else ""
     if unsafe:
         policy = unsafe[0]
         why = f"ssl_policy {policy} is outside the TLS 1.2+ allowlist"
         if uncertain:
-            why += _uncertain_suffix(result)
+            why += _uncertain_suffix(result, reason)
     elif uncertain:
         why = (
             "ssl_policy could not be verified as TLS 1.2+"
-            + _uncertain_suffix(result)
+            + _uncertain_suffix(result, reason)
         )
     else:
         return
@@ -2919,6 +2981,7 @@ def _check_lb_listener(
                 )
             ],
             possible=uncertain,
+            reason=reason,
         )
     )
 
@@ -2931,8 +2994,9 @@ def _check_missing_lb_policy(
         return
     uncertain = _uncertain_result(result)
     why = "HTTPS/TLS listener has no ssl_policy"
+    reason = _attr_reason("protocol", result, node.attrs.get("protocol")) if uncertain else ""
     if uncertain:
-        why += _uncertain_suffix(result)
+        why += _uncertain_suffix(result, reason)
         graph.note_unknown(node, "protocol unresolved")
     out.append(
         _finding(
@@ -2940,6 +3004,7 @@ def _check_missing_lb_policy(
             node.id,
             [_hop(node, why, graph.line_for_attr(node, "ssl_policy"))],
             possible=uncertain,
+            reason=reason,
         )
     )
 
@@ -2978,15 +3043,16 @@ def _check_cloudfront(
         return
     if uncertain:
         graph.note_unknown(node, "ssl policy unresolved")
+    reason = _attr_reason("minimum_protocol_version", result, raw_policy) if uncertain else ""
     if unsafe:
         why = (
             f"CloudFront minimum_protocol_version {unsafe[0]} is below TLS 1.2"
-            + _uncertain_suffix(result)
+            + _uncertain_suffix(result, reason)
         )
     else:
         why = (
             "CloudFront minimum_protocol_version unresolved"
-            + _uncertain_suffix(result)
+            + _uncertain_suffix(result, reason)
         )
     out.append(
         _finding(
@@ -3000,6 +3066,7 @@ def _check_cloudfront(
                 )
             ],
             possible=uncertain,
+            reason=reason,
         )
     )
 
@@ -3070,8 +3137,9 @@ def _rule_hrd009(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             dests = variant.attrs.get("log_destination_configs")
             dest = _waf_destination_text(graph, variant, dests)
             why = f"WAF logging to {dest} does not redact header(s): missing {', '.join(missing)}"
-            if uncertain: why += WORST_CASE_NOTE; graph.note_unknown(variant, "redacted_fields unresolved")
-            out.append(_finding(meta, node.id, [_hop(variant, why)], possible=uncertain, reason="redacted_fields unresolved" if uncertain else ""))
+            reason = "redacted_fields has a value that did not resolve (the redaction list is unknown)"
+            if uncertain: why += _worst_case_suffix(reason); graph.note_unknown(variant, "redacted_fields unresolved")
+            out.append(_finding(meta, node.id, [_hop(variant, why)], possible=uncertain, reason=reason if uncertain else ""))
 
 
 def _root_node(graph: _Graph) -> NodeRecord | None:
@@ -3149,6 +3217,7 @@ def _rule_hrd008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
                         )
                     ],
                     possible=possible,
+                    reason=_first_reason(statement, "the principal is not resolved" if public_possible else "") if possible else "",
                     title=(
                         "KMS key policy grants a kms action to an account principal whose account id is unresolved"
                         if _account_principal_only(statement) else ""
@@ -3350,7 +3419,11 @@ def _rule_exp008(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             Hop(role.id, t.file, t.line, f"trust policy of {safe_inline(role.id, 120)} for OIDC provider {safe_inline(t.provider, 120)} {what}"),
             _hop(role, f"role {safe_inline(role.name or role.id, 120)} is assumable through {safe_inline(t.provider, 120)} without a pinned subject"),
         ]
-        out.append(_finding(meta, role.id, path, possible=t.possible or t.sub_state == access.SUB_UNRESOLVED))
+        reasons = [r for r in (
+            f"the federated principal in the trust statement at {safe_inline(t.file, 120)}:{t.line} does not resolve" if t.possible else "",
+            f"the sub condition in the trust statement at {safe_inline(t.file, 120)}:{t.line} does not resolve" if t.sub_state == access.SUB_UNRESOLVED else "",
+        ) if r]
+        out.append(_finding(meta, role.id, path, possible=bool(reasons), reason="; ".join(reasons)))
 
 
 def _rule_acc001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
@@ -3465,7 +3538,7 @@ def _note_unknown_stacks(graph: _Graph) -> None:
 
 def _mark_uncertain_repeats(graph: _Graph, findings: list[Finding]) -> set[int]:
     """Mark findings touching uncertain/truncated repeats 'possible'; return ids of those built on truncated sets."""
-    uncertain: set[str] = set()
+    uncertain: dict[str, str] = {}
     truncated: set[str] = set()
     for node in graph.nodes:
         cut = graph.resolver.module_truncation(node.module_path) or graph.resolver.stack_possible(node)
@@ -3473,14 +3546,16 @@ def _mark_uncertain_repeats(graph: _Graph, findings: list[Finding]) -> set[int]:
             truncated.add(node.id)  # substitute checkout / generate-able file: possible, and no mitigation proof
         if node.kind == "resource" and values.has_static_repeat(node):
             expansion = values.expand_instances(node, graph.resolver)
-            if expansion.unresolved or expansion.possible: uncertain.add(node.id)
+            if expansion.unresolved or expansion.possible:
+                uncertain[node.id] = expansion.possible or "repeat expansion unresolved or truncated"
             if expansion.truncated: truncated.add(node.id)
-    uncertain |= truncated
+    for node_id in truncated:
+        uncertain.setdefault(node_id, "repeat expansion unresolved or truncated")
     unproven: set[int] = set()
     for finding in findings:
-        if finding.anchor in uncertain or any(h.node in uncertain for h in finding.path):
-            finding.confidence = "possible"
-            finding.possible_reason = finding.possible_reason or "repeat expansion unresolved or truncated"
+        hit = finding.anchor if finding.anchor in uncertain else next((h.node for h in finding.path if h.node in uncertain), "")
+        if hit:
+            finding.set_possible(uncertain[hit])
         if finding.anchor in truncated or any(h.node in truncated for h in finding.path):
             unproven.add(id(finding))
     return unproven
@@ -3541,8 +3616,7 @@ def evaluate(
     unproven = _mark_uncertain_repeats(graph, findings)
     if store.incomplete_codes(conn):  # files were left out: no finding is certain, no proof is complete
         for finding in findings:
-            finding.confidence = "possible"
-            finding.possible_reason = finding.possible_reason or "some files were left out of the scan"
+            finding.set_possible("some files were left out of the scan")
             unproven.add(id(finding))
     _apply_verdicts(graph, findings, unproven)
     omitted: dict[str, int] = {}
@@ -3672,7 +3746,7 @@ def _render_group(causes: list[Hop], members: list[Finding]) -> list[str]:
     first = members[0]
     merged = len(causes) > 1
     confidence = (
-        f" (possible: {safe_inline(first.possible_reason or 'value unresolved')})"
+        f" (possible: {safe_inline(first.possible_reason)})"
         if first.confidence == "possible"
         else ""
     )

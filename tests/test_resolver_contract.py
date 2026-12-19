@@ -394,7 +394,7 @@ def test_possible_finding_renderers_and_gate(tmp_path: Path) -> None:
     finding = _by_rule(result, "EXP007")[0]
     assert finding.confidence == "possible"
     assert finding.severity == "high"
-    assert "(possible: value unresolved)" in exposure.render_markdown(result)
+    assert "(possible: var.x has no value (no default; no caller or input passes it))" in exposure.render_markdown(result)
     payload = json.loads(exposure.render_json(result))
     assert any(
         item["confidence"] == "possible"

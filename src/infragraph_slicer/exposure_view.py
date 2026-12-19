@@ -42,7 +42,7 @@ def _gap_command(findings: list[Finding]) -> str:
 
 
 def _reason(finding: Finding) -> str:
-    return finding.possible_reason or "value unresolved"
+    return finding.possible_reason
 
 
 def _top_reason(findings: list[Finding]) -> str:

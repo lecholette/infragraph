@@ -301,4 +301,4 @@ def test_repeat_expansion_possible_has_a_specific_reason(tmp_path: Path) -> None
         conn.close()
     possible = [f.to_dict() for f in result.findings if f.confidence == "possible"]
     assert possible
-    assert {d["possible_reason"] for d in possible} == {"repeat expansion unresolved or truncated"}
+    assert {d["possible_reason"] for d in possible} == {"count var.n has no value (no default; no caller or input passes it)"}

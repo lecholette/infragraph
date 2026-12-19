@@ -390,7 +390,7 @@ def test_policy_attributes_count_as_exposure_reads_them(tmp_path: Path) -> None:
                          ("aws_iam_policy.merged", "policy"), ("aws_iam_policy.built", "policy"),
                          ("aws_iam_role.dyn", "assume_role_policy"), ("aws_iam_policy.choice", "policy")}
     hole = pols[("aws_iam_policy.hole", "policy")]
-    assert hole["cause"] == "missing_ref" and hole["reason"] == "unknown value (statement 2: resources)"
+    assert hole["cause"] == "missing_ref" and hole["reason"] == "var.unset has no value (no default; no caller or input passes it) (statement 2: resources)"
     assert hole["text"] == "data.aws_iam_policy_document.hole.json"
     assert pols[("aws_iam_role.irsa", "assume_role_policy")]["cause"] == "unsupported_function"
     # the documents behind read policies are no longer reported as data sources to read; what is left is what the

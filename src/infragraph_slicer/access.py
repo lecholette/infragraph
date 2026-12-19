@@ -18,7 +18,7 @@ from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from . import arnmatch, iam, reachindex, values
+from . import arnmatch, iam, reachindex, unresolved, values
 from .refs import extract_refs
 from .arnmatch import Level
 from .safe_text import safe_inline
@@ -596,10 +596,16 @@ def _unresolved_grant(node: "NodeRecord", why: str) -> Grant:
     return Grant(stmt, node.id, node.file, node.start_line, why)
 
 
+def _doc_why(graph: "_Graph", node: "NodeRecord", raw: Any, label: str) -> str:
+    """Why a policy document produced no statements: name the unresolved expression behind it."""
+    res = graph.resolve_value(node, raw)
+    return f"{label} not resolved: {res.describe(raw)}" if res.unresolved else f"{label} not resolved: it has no readable statements"
+
+
 def _statement_grants(graph: "_Graph", policy: "NodeRecord", anchor: "NodeRecord | None" = None, via: str = "") -> list[Grant]:
     stmts = graph.statements(policy.id)
     if not stmts and "policy" in policy.attrs:
-        return [_unresolved_grant(policy, "policy document not resolved")]
+        return [_unresolved_grant(policy, _doc_why(graph, policy, policy.attrs["policy"], "policy document"))]
     return [Grant(s, s.source_node or policy.id, s.file, s.line, via or policy.id) for s in stmts]
 
 
@@ -670,7 +676,8 @@ def _role_embedded_grants(graph: "_Graph", role: "NodeRecord") -> list[Grant]:
         for block in raw if isinstance(raw, list) else [raw]:
             stmts = graph.inline_policy_statements(role, block["policy"]) if isinstance(block, dict) and "policy" in block else []
             if not stmts:
-                out.append(_unresolved_grant(role, "inline policy document not resolved"))
+                raw_doc = block.get("policy") if isinstance(block, dict) else None
+                out.append(_unresolved_grant(role, _doc_why(graph, role, raw_doc, "inline policy document")))
             out.extend(Grant(st, st.source_node or role.id, st.file, st.line, role.id) for st in stmts)
     return out
 
@@ -1480,24 +1487,50 @@ class EscalationResult:
 
 
 MAX_WORKLOADS_NAMED = 5  # rendering only: workloads named on one ACC001 finding; the rest is a count
-REASON_UNRESOLVED = "value unresolved"
+REASON_UNRESOLVED = "policy value unresolved"  # prefix only: the reason always continues with the named element and statement
 REASON_TRUST = "trust not proven"
 REASON_SCOPE = "condition or scope not proven"
 REASON_NO_TARGET = "no bindable target in code"
 REASON_TARGET_UNPROVEN = "resource target not proven"
 
 
-def _hit_reason(hit: tuple[Level, tuple[Grant, ...], tuple[str, ...]], binder: bool) -> str:
+def _where(g: Grant) -> str:
+    return f"{safe_inline(g.file, 120)}:{g.line}"
+
+
+def _unresolved_reason(stmts: Sequence[Grant]) -> str:
+    """Name the unresolved element of the first uncertain statement (the resolver's own text) and cite the statement."""
+    for g in stmts:
+        if _uncertain(g.statement):
+            why = g.statement.unresolved_reason
+            if not why or unresolved.is_generic(why):
+                why = "a policy value has several possible values"
+            return f"{REASON_UNRESOLVED}: {safe_inline(why, 160)} (statement at {_where(g)})"
+    return REASON_UNRESOLVED + ": an element of the granting statement"
+
+
+def _hit_reason(hit: tuple[Level, tuple[Grant, ...], tuple[str, ...]], binder: bool, entry_id: str = "") -> str:
     """Why a holder's catalog hit is not CERTAIN: an unresolved statement, a condition/approximation/scope, or (the
     statement is fully literal) no Resource operand that binds to a target the recipe needs."""
     if hit[0] is Level.CERTAIN:
         return ""
     stmts = [g for g in hit[1]]
     if any(_uncertain(g.statement) for g in stmts):
-        return REASON_UNRESOLVED
+        return _unresolved_reason(stmts)
+    where = f" (statement at {_where(stmts[0])})" if stmts else ""
     if any(g.approx or g.statement.conditions or g.scope for g in stmts):
-        return REASON_SCOPE
-    return REASON_NO_TARGET if binder else REASON_TARGET_UNPROVEN
+        return REASON_SCOPE + where
+    what = f" for {safe_inline(entry_id, 60)}" if entry_id else ""
+    return (REASON_NO_TARGET if binder else REASON_TARGET_UNPROVEN) + what + where
+
+
+def _trust_reason(edges: Sequence[Edge]) -> str:
+    """Cite the trust statement behind the first edge that is only possible, with what the trust names."""
+    for e in edges:
+        if e.possible and e.evidence:
+            first, last = e.evidence[0], e.evidence[-1]
+            return f"{REASON_TRUST}: {safe_inline(last[2], 120)} ({safe_inline(first[0], 120)}:{first[1]})"
+    return REASON_TRUST
 
 
 # catalog entry id -> what its resource operand must bind to for the hit to be CERTAIN rather than possible
@@ -1688,10 +1721,10 @@ def escalation_results(graph: "_Graph") -> list[EscalationResult]:
             hit = _identity_matches(ag, rid, catalog)[entry.id]
             edges = _walk_edges(ag, walked)
             hops = _hops(ag, ident, entry, rid, edges, hit)
-            reasons = [r for r in (REASON_TRUST if any(e.possible for e in edges) else "",
-                                   _hit_reason(hit, entry.id in _BIND_KINDS)) if r]
+            reasons = [r for r in (_trust_reason(edges) if any(e.possible for e in edges) else "",
+                                   _hit_reason(hit, entry.id in _BIND_KINDS, entry.id)) if r]
             if possible and not reasons:
-                reasons = [REASON_TRUST]
+                reasons = [_trust_reason(edges)]
             names = sorted({w.id for w, _p in cached_access_graph(graph).workloads.get(ident.id, ())})
             shown = tuple(names[:MAX_WORKLOADS_NAMED])
             omitted = len(names) - len(shown)
@@ -2202,8 +2235,8 @@ REASON_CREDENTIAL = "stored credential read not proven"
 REASON_OMITTED = "targets omitted from rendering"
 
 
-def _with_link_possible(res: "Acc002Result") -> "Acc002Result":
-    return replace(res, possible=True, reason="; ".join(dict.fromkeys([r for r in (res.reason, REASON_LINK) if r])))
+def _with_link_possible(res: "Acc002Result", detail: str) -> "Acc002Result":
+    return replace(res, possible=True, reason="; ".join(dict.fromkeys([r for r in (res.reason, f"{REASON_LINK}: {detail}") if r])))
 
 
 def _cap_hop(cap: Capability, who: str, fallback: "NodeRecord") -> HopSpec:
@@ -2256,9 +2289,13 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
         for W, link_possible, ci in sources:
             first = len(out)
             if ci is None:
+                link_detail = (f"role {safe_inline(aid, 120)} is named by a literal that may match several identities or an unknown "
+                               f"account (workload {safe_inline(W.id, 120)})")
                 w_hop = HopSpec(W.id, W.file, W.start_line, f"{safe_inline(W.type, 60)} {safe_inline(W.id, 120)} runs as {safe_inline(aid, 120)}"
                                 + (" (possible: the role is named by a literal that may match several identities or an unknown account)" if link_possible else ""))
             else:
+                link_detail = (f"the trust statement, sub condition or provider of {safe_inline(aid, 120)} at "
+                               f"{safe_inline(ci.file, 120)}:{ci.line} is not resolved")
                 w_hop = HopSpec(W.id, ci.file, ci.line, f"CI job of GitHub Actions ({ci_subject(ci)}) assumes {safe_inline(aid, 120)} through OIDC provider {safe_inline(ci.provider, 120)}"
                                 + (" (possible: the trust statement, its sub condition or the provider is not resolved)" if link_possible else ""))
             if rA.credential_hops:
@@ -2273,7 +2310,7 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
                     "gaps": list(gaps_touching(graph, {aid, W.id} | {h.node.id for h in hops}))}))
             for key, bid, B, cross in cands[:MAX_TARGETS_PER_WORKLOAD]:
                 res = _target_result(graph, ag, W, w_hop, A, rA, a_resolved, B, cross, rc.paths[bid], caps_of(bid))
-                out.append(_with_link_possible(res) if link_possible else res)
+                out.append(_with_link_possible(res, link_detail) if link_possible else res)
             rest = cands[MAX_TARGETS_PER_WORKLOAD:]
             if rest:
                 note = (f"{len(rest)} more identities reachable from {safe_inline(W.id, 120)} carry ranked capabilities "
@@ -2303,6 +2340,16 @@ def _sim_payload(ident: Identity, actions: Sequence[str]) -> dict[str, Any]:
     return {"simulate_cmd": [safe_inline(a, 300) for a in cmd]} if cmd else {}
 
 
+def _caps_reason(caps: Sequence[Capability]) -> str:
+    """No capability of the target is certain: name the first possible one and the statement that makes it possible."""
+    for c in caps:
+        if c.grant is not None:
+            detail = (_unresolved_reason([c.grant]) if _uncertain(c.grant.statement)
+                      else f"{REASON_SCOPE} (statement at {_where(c.grant)})")
+            return f"no capability of the target is certain ({safe_inline(c.what, 120)}): {detail}"
+    return "no capability of the target is certain: its account or permissions are not resolved"
+
+
 def _target_result(graph: "_Graph", ag: AccessGraph, W: "NodeRecord", w_hop: HopSpec, A: Identity, rA: IdentityReach,
                    a_resolved: bool, B: Identity, cross: bool, edges: tuple[Edge, ...], base: list[Capability]) -> Acc002Result:
     rB = identity_reach(graph, ag, B.id)
@@ -2319,8 +2366,8 @@ def _target_result(graph: "_Graph", ag: AccessGraph, W: "NodeRecord", w_hop: Hop
     if len(caps) > MAX_CAPS_RENDERED:
         path.append(HopSpec(B.id, B.node.file, B.node.start_line, f"{len(caps) - MAX_CAPS_RENDERED} further capabilities of {safe_inline(B.id, 120)} are not rendered (omitted)"))
     possible = path_poss or not any(not c.possible for c in caps)
-    reason = "; ".join(r for r in (REASON_TRUST if path_poss else "",
-                                   REASON_UNRESOLVED if not any(not c.possible for c in caps) else "") if r)
+    reason = "; ".join(r for r in (_trust_reason(edges) if path_poss else "",
+                                   _caps_reason(caps) if not any(not c.possible for c in caps) else "") if r)
     return Acc002Result(W, tuple(path), possible, reason=reason if possible else "", payload={
         "cross_account": cross,
         "rank_key": f"{TIERS[caps[0].tier]}|{W.id}|{B.id}", "target": B.id, "target_account": B.account, "label": label,

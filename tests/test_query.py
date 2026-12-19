@@ -419,7 +419,7 @@ def test_a_hole_in_any_statement_field_keeps_the_policy_unresolved(policy_db: Pa
     hole = _attr(policy_db, "aws_iam_policy.hole", "policy")
     assert "statements" not in hole
     # the hole is var.unset in the second statement, not the document the policy points at
-    assert hole["unresolved"] == "unknown value (statement 2: resources)"
+    assert hole["unresolved"] == "var.unset has no value (no default; no caller or input passes it) (statement 2: resources)"
     irsa = _attr(policy_db, "aws_iam_role.irsa", "assume_role_policy")
     assert irsa["unresolved"].startswith("condition key not evaluated: ${var.issuer}:sub")
     assert "statement 1" in irsa["unresolved"]
@@ -522,4 +522,4 @@ def test_policy_hole_names_the_resource_that_computes_it(tmp_path: Path) -> None
         'resource "aws_iam_policy" "p" {\n  name = "p"\n  policy = data.aws_iam_policy_document.d.json\n}\n'
     )})
     # the document only carries the hole; the bucket computes it
-    assert _attr(db, "aws_iam_policy.p", "policy")["unresolved"] == "known after apply, from aws_s3_bucket.b (statement 1: resources)"
+    assert _attr(db, "aws_iam_policy.p", "policy")["unresolved"] == "aws_s3_bucket.b.arn is known after apply (statement 1: resources)"

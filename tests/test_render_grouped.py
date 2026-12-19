@@ -58,7 +58,7 @@ def _parse(markdown: str) -> list[tuple[str, str, str, str, list[tuple[str, str,
     header = re.compile(
         r"^### (\S+) \[(\S+)\] x\d+"
         r"(?: \((\d+) causes\))?"
-        r"( \(possible: value unresolved\))?$"
+        r"( \(possible: .+\))?$"
     )
     hop = re.compile(r"^`([^`]+)` (\S+):(\d+) — (.*?)(?: \(anchor: `([^`]+)`\))?$")
     current: tuple[str, str, str] | None = None
@@ -211,8 +211,9 @@ def test_possible_group_marked_and_rules_legend_deduped() -> None:
         path=[Hop(node="aws_security_group.db", file="main.tf", line=3, why="ingress")],
         remediation="Restrict CIDR.",
         confidence="possible",
+        possible_reason="var.cidr has no value (no default; no caller or input passes it)",
     )
     markdown = render_markdown(ExposureResult(findings=[finding]))
-    assert "### EXP007 [high] x1 (possible: value unresolved)" in markdown
+    assert "### EXP007 [high] x1 (possible: var.cidr has no value (no default; no caller or input passes it))" in markdown
     assert markdown.count("## Rules") == 1
     assert markdown.count("- EXP007 [high] Public ingress — Restrict CIDR.") == 1

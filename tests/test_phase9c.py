@@ -43,9 +43,9 @@ def test_format_width_is_bounded_and_reports_worst_case(
     findings = _by_rule(result, "EXP007")
     assert findings
     why = " ".join(hop.why for hop in findings[0].path)
-    assert "(possible: value unresolved)" in why
+    assert "(possible: expression ${format(" in why and "value unresolved" not in why
     assert any(
-        "ingress cidr_ipv4 value unresolved (unknown value); possible exposure"
+        "ingress cidr_ipv4 value unresolved (expression ${format("
         in entry["why"]
         for entry in result.unknown_values
     )
@@ -60,9 +60,9 @@ def test_deep_locals_reports_unresolved_worst_case(tmp_path: Path) -> None:
     assert findings[0].severity == "high"
     why = " ".join(hop.why for hop in findings[0].path)
     assert "0.0.0.0/0" not in why
-    assert "(possible: value unresolved)" in why
+    assert "(possible: expression ${local.l22} is unresolved (depth limit))" in why
     assert any(
-        "ingress cidr_ipv4 value unresolved (depth limit); possible exposure"
+        "ingress cidr_ipv4 value unresolved (expression ${local.l22} is unresolved (depth limit)); possible exposure"
         in entry["why"]
         for entry in result.unknown_values
     )
@@ -151,9 +151,9 @@ def test_iam_policy_unresolved_actions_use_worst_case(tmp_path: Path) -> None:
     ]
     assert findings
     why = " ".join(hop.why for hop in findings[0].path)
-    assert "(possible: value unresolved)" in why
+    assert "(possible: var.raw_actions has no value (no default; no caller or input passes it))" in why
     assert any(
-        "policy action value unresolved (unknown value); possible exposure"
+        "policy action value unresolved (var.raw_actions has no value (no default; no caller or input passes it)); possible exposure"
         in entry["why"]
         for entry in result.unknown_values
     )
