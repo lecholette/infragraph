@@ -30,6 +30,8 @@ def _exposure(tmp_path: Path, capsys: pytest.CaptureFixture[str], root: Path, *e
     assert main(["exposure", "--db", str(db), "--quiet", "--format", "json", *extra]) in (0, 1)
     data = json.loads(capsys.readouterr().out)
     acc2 = [f for f in data["findings"] if f["rule_id"] == "ACC002"]
+    for f in acc2:  # schema 2 interns gaps: resolve the ids back to gap objects
+        f["access"]["gaps"] = [data["gaps"][i] for i in f["access"]["gaps"]]
     assert main(["exposure", "--db", str(db), "--quiet", *extra]) in (0, 1)
     return acc2, capsys.readouterr().out
 

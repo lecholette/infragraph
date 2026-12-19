@@ -11,6 +11,7 @@ from infragraph_slicer import __version__
 from infragraph_slicer import drift_cmd, modules_prep, progress, replay, store
 from infragraph_slicer.delta import DeltaIncomplete, DeltaReport, compute_delta, render_delta
 from infragraph_slicer.exposure import (
+    apply_filters,
     SEVERITIES,
     evaluate,
     has_finding_at_or_above,
@@ -26,7 +27,7 @@ from infragraph_slicer.router import (
     render_route_markdown,
     route,
 )
-from infragraph_slicer.safe_text import safe_inline, safe_json_dumps
+from infragraph_slicer.safe_text import safe_inline, safe_json_dumps, set_pretty
 from infragraph_slicer.slicer import (
     AnchorError,
     BudgetOverflow,
@@ -58,6 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="infragraph-slicer",
         description="Static infrastructure graph for Terraform, AWS and aws CLI scripts",
     )
+    parser.add_argument("--pretty", action="store_true", help="indent JSON output (default: minified)")
     parser.add_argument(
         "--version",
         action="version",
@@ -173,6 +175,7 @@ def _add_query_parser(subparsers: argparse._SubParsersAction) -> None:
     q.add_argument("--refs-to", dest="refs_to", default=None, metavar="ID")
     q.add_argument("--refs-from", dest="refs_from", default=None, metavar="ID")
     q.add_argument("--depth", type=int, default=1)
+    _add_quiet_argument(q)  # accepted like on sync/exposure; query prints no progress
     q.add_argument("--count", action="store_true")
     q.add_argument("--format", choices=("markdown", "ids", "json"), default="markdown")
     s = subparsers.add_parser(
@@ -306,6 +309,42 @@ def _add_delta_parser(subparsers: argparse._SubParsersAction) -> None:
     )
 
 
+def _rule_id(text: str) -> str:
+    from infragraph_slicer.exposure import _RULES  # pyright: ignore[reportPrivateUsage]
+    if text.upper() not in _RULES:
+        raise argparse.ArgumentTypeError(f"unknown rule id {safe_inline(text)} (known: {', '.join(_RULES)})")
+    return text.upper()
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {safe_inline(text)}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _exposure_rest_cmd(args: argparse.Namespace) -> str:
+    """The same exposure command without the narrowing filters (shell-quoted values)."""
+    parts = ["infragraph-slicer", "exposure", "--db", args.db]
+    if args.spec:
+        parts += ["--spec", args.spec]
+    for acct in args.account_id or ():
+        parts += ["--account-id", acct]
+    for acct in args.prod or ():
+        parts += ["--prod", acct] if acct else ["--prod"]
+    if args.nonprod:
+        parts.append("--nonprod")
+    if args.min_severity:
+        parts += ["--min-severity", args.min_severity]
+    if args.expand:
+        parts += ["--expand", args.expand]
+    parts += ["--format", args.format]
+    return " ".join(shlex.quote(str(p)) for p in parts)
+
+
 def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
     exposure_parser = subparsers.add_parser("exposure")
     exposure_parser.add_argument("--db", required=True)
@@ -334,6 +373,20 @@ def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
         help="markdown only: list the members of possible and/or mitigated groups instead of one line per group",
     )
     exposure_parser.add_argument(
+        "--confidence", choices=("confirmed", "possible"), default=None,
+        help="show only this confidence; the output states how many were left out (possible ones are unresolved, not safe)",
+    )
+    exposure_parser.add_argument(
+        "--rule", action="append", type=_rule_id, default=None, metavar="RULE", help="show only this rule id (repeatable)",
+    )
+    exposure_parser.add_argument(
+        "--anchor", action="append", default=None, metavar="ANCHOR", help="show only this anchor (repeatable)",
+    )
+    exposure_parser.add_argument(
+        "--limit", type=_positive_int, default=None, metavar="N",
+        help="show only the N worst findings (severity, then confirmed first); the rest are counted and a command shows them",
+    )
+    exposure_parser.add_argument(
         "--fail-on",
         dest="fail_on",
         choices=("high", "medium", "low", "none"),
@@ -352,7 +405,7 @@ def _add_slice_parser(subparsers: argparse._SubParsersAction) -> None:
         help="fail with exit 2 when the targets alone exceed --max-tokens (default: degrade to stubs)",
     )
     slice_parser.add_argument(
-        "--format", choices=("xml", "markdown", "json"), default="xml"
+        "--format", choices=("xml", "markdown", "json"), default="markdown"
     )
     slice_parser.add_argument(
         "--no-coverage", dest="no_coverage", action="store_true"
@@ -622,8 +675,10 @@ def _cmd_exposure(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             print(f"error: {safe_inline(exc)}", file=sys.stderr)
             return 2
+        fail = has_finding_at_or_above(result, args.fail_on)  # decided on every finding, before any filter narrows the view
+        result = apply_filters(result, args.confidence, args.rule, args.anchor, args.limit, _exposure_rest_cmd(args))
         print(render_exposure(result, args.format, args.expand, scope), end="")
-        return 1 if has_finding_at_or_above(result, args.fail_on) else 0
+        return 1 if fail else 0
     finally:
         conn.close()
 
@@ -789,6 +844,7 @@ def _cmd_delta(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    set_pretty(bool(args.pretty))
     try:
         return _dispatch(parser, args)
     except sqlite3.DatabaseError as exc:  # a --db path that exists but is not a readable infragraph database

@@ -147,6 +147,9 @@ class RuleMeta:
         )
 
 
+SCHEMA_VERSION = 2  # exposure JSON: 1 = findings carried title, remediation and full gap objects; 2 = rules table + interned gaps
+
+
 @dataclass(frozen=True)
 class Hop:
     node: str
@@ -214,6 +217,8 @@ class ExposureResult:
     unknown_values: list[dict[str, Any]] = field(default_factory=list)
     policy_diagnostics: list[DiagnosticRecord] = field(default_factory=list)
     omitted: dict[str, int] = field(default_factory=dict)  # findings a narrowing option left out, by reason
+    omitted_possible: int = 0  # of those, how many were unresolved (possible): never to be read as safe
+    omitted_cmd: str = ""  # the command that shows everything the filters left out
 
     def active_findings(self) -> list[Finding]:
         return [finding for finding in self.findings if finding.status == "active"]
@@ -233,6 +238,8 @@ class ExposureResult:
             coverage["unknown_values"] = self.unknown_values
         if self.omitted:
             coverage["omitted"] = dict(self.omitted)
+            coverage["omitted_possible"] = self.omitted_possible
+            coverage["omitted_cmd"] = self.omitted_cmd
         if self.policy_diagnostics:
             coverage["policy_unparsed"] = [
                 {
@@ -243,10 +250,88 @@ class ExposureResult:
                 }
                 for d in self.policy_diagnostics
             ]
-        return {
-            "findings": [finding.to_dict() for finding in self.findings],
-            "coverage": coverage,
-        }
+        rules, gaps, findings = self.interned()
+        return {"schema_version": SCHEMA_VERSION, "rules": rules, "gaps": gaps, "findings": findings, "coverage": coverage}
+
+    def interned(self) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        """Schema 2 body: rule title/remediation once, each distinct gap once (G1.. in first-seen order), findings by reference.
+
+        Lossless except two internal duplicates: `rank_key` (a sort key) and `settle_cmd` when it equals `settle_cmds[0]`.
+        A finding whose title or remediation differs from its rule's table entry keeps its own."""
+        rules: dict[str, dict[str, str]] = {}
+        gaps: dict[str, dict[str, Any]] = {}
+        gap_ids: dict[str, str] = {}
+        findings: list[dict[str, Any]] = []
+        for finding in self.findings:
+            payload = finding.to_dict()
+            rule = rules.setdefault(finding.rule_id, {"title": finding.title, "remediation": finding.remediation})
+            if payload["title"] == rule["title"]:
+                del payload["title"]
+            if payload["remediation"] == rule["remediation"]:
+                del payload["remediation"]
+            access = payload.get("access")
+            if access is not None:
+                access = {k: v for k, v in access.items() if k != "rank_key"}
+                if "gaps" in access:
+                    ids: list[str] = []
+                    for gap in access["gaps"]:
+                        slim = {k: v for k, v in gap.items() if k != "rank_key"}
+                        cmds = slim.get("settle_cmds") or []
+                        if slim.get("settle_cmd") == (cmds[0] if cmds else None):
+                            slim.pop("settle_cmd", None)
+                        key = json.dumps(slim, sort_keys=True, separators=(",", ":"))
+                        if key not in gap_ids:
+                            gap_ids[key] = f"G{len(gap_ids) + 1}"
+                            gaps[gap_ids[key]] = slim
+                        ids.append(gap_ids[key])
+                    access["gaps"] = ids
+                payload["access"] = access
+            findings.append(payload)
+        return rules, gaps, findings
+
+
+def apply_filters(
+    result: ExposureResult, confidence: str | None = None, rules: list[str] | None = None,
+    anchors: list[str] | None = None, limit: int | None = None, rest_cmd: str = "",
+) -> ExposureResult:
+    """Opt-in narrowing. Every finding left out is counted by rule and reason ("ACC001:limit"); unresolved ones are
+    counted again in omitted_possible; omitted_cmd is the command without the filters. --limit keeps the worst first."""
+    want_rules = {r.upper() for r in rules or ()}
+    want_anchors = set(anchors or ())
+    if confidence is None and not want_rules and not want_anchors and limit is None:
+        return result
+    omitted: dict[str, int] = {}
+    kept: list[Finding] = []
+    possible = 0
+
+    def drop(finding: Finding, reason: str) -> None:
+        nonlocal possible
+        key = f"{finding.rule_id}:{reason}"
+        omitted[key] = omitted.get(key, 0) + 1
+        possible += finding.confidence != "confirmed"
+
+    for finding in result.findings:
+        if confidence is not None and finding.confidence != confidence:
+            drop(finding, "confidence")
+        elif want_rules and finding.rule_id.upper() not in want_rules:
+            drop(finding, "rule")
+        elif want_anchors and finding.anchor not in want_anchors:
+            drop(finding, "anchor")
+        else:
+            kept.append(finding)
+    if limit is not None and len(kept) > limit:
+        rank = {"high": 0, "medium": 1, "low": 2}
+        ordered = sorted(kept, key=lambda f: (rank.get(f.severity, 9), f.confidence != "confirmed", f.status != "active"))
+        keep_ids = {id(f) for f in ordered[:limit]}
+        for finding in ordered[limit:]:
+            drop(finding, "limit")
+        kept = [f for f in kept if id(f) in keep_ids]
+    if not omitted:
+        return result
+    return replace(
+        result, findings=kept, omitted={**result.omitted, **omitted},
+        omitted_possible=result.omitted_possible + possible, omitted_cmd=rest_cmd,
+    )
 
 
 def _merge_entries(rules: dict[str, RuleMeta], data: Any) -> None:
@@ -3257,8 +3342,11 @@ def _rule_acc001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
     for res in access.escalation_results(graph):
         path = [Hop(h.node, h.file, h.line, h.why) for h in res.path]
         finding = _finding(meta, res.identity.id, path, possible=res.possible, reason=res.reason)
-        if res.gaps or res.workloads:
+        sim = access.identity_simulate_cmd(res.holder or res.identity, [*res.entry.requires, *res.entry.actions])
+        if res.gaps or res.workloads or sim:
             finding.access = {"gaps": list(res.gaps), "workloads": list(res.workloads), "workloads_omitted": res.workloads_omitted}
+            if sim:
+                finding.access["simulate_cmd"] = [safe_inline(a, 300) for a in sim]
         out.append(finding)
 
 
@@ -3737,6 +3825,11 @@ def render_sarif(result: ExposureResult) -> str:
             }
         ],
     }
+    if result.omitted:
+        payload["runs"][0]["properties"] = {
+            "omitted": dict(result.omitted), "omitted_possible": result.omitted_possible,
+            "omitted_cmd": result.omitted_cmd,
+        }
     return safe_json_dumps(payload, indent=2, sort_keys=True) + "\n"
 
 

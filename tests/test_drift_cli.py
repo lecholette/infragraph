@@ -91,7 +91,7 @@ def test_json_schema_keys_are_stable(tmp_path, tree, capsys):
     assert p["summary"]["role"]["match"] == 1
     assert all(sorted(i) == ["detail", "facet", "kind", "name", "status"] for i in p["items"])
     assert all(sorted(c) == ["identity", "live", "relation", "rule", "source"] for c in p["controls"])
-    assert out == json.dumps(p, indent=2, sort_keys=True) + "\n"
+    assert out == json.dumps(p, separators=(",", ":"), sort_keys=True) + "\n"
 
 
 def test_database_source_works_like_a_root(tmp_path, tree, capsys):
@@ -283,3 +283,83 @@ def test_live_expired_sso_exits_2_with_the_login_hint(tmp_path, tree, capsys, fa
     rc, _, err = drift([str(tree), "--account", ACCT, "--profile", "prod-ro", "--out", str(tmp_path / "o")], capsys)
     assert rc == 2 and "Run: aws sso login --profile prod-ro" in err
     assert [c[:2] for c in calls()] == [["sts", "get-caller-identity"]]
+
+
+# ---- --emulator: explicit opt-in, loopback https only, emulator CA, account 000000000000 ----
+
+EMU = "000000000000"
+
+
+@pytest.fixture
+def emu(tmp_path, fake):
+    configure, calls = fake
+    ca = tmp_path / "ca.pem"
+    ca.write_text("-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n")
+    configure(json.loads(json.dumps(snap(role())).replace(ACCT, EMU)), caller=EMU)
+    last = lambda: json.loads((tmp_path / "calls.log").read_text().splitlines()[-1])  # noqa: E731
+    return ca, calls, last
+
+
+def test_emulator_reads_only_through_the_allowlisted_endpoint(tmp_path, tree, capsys, emu, monkeypatch):
+    ca, calls, last = emu
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://evil.example")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAREALREAL")
+    monkeypatch.setenv("AWS_PROFILE", "prod")
+    rc, out, err = drift([str(tree), "--emulator", "--emulator-endpoint", "https://127.0.0.1:4566",
+                          "--emulator-ca", str(ca), "--out", str(tmp_path / "o"), "--json"], capsys)
+    assert rc in (0, 1), err
+    assert json.loads(out)["snapshot"] == {"origin": "emulator"} and json.loads(out)["account"] == EMU
+    assert [c[:2] for c in calls()] == [["sts", "get-caller-identity"], ["iam", "get-account-authorization-details"]]
+    vals = last()["vals"]
+    assert vals == {"AWS_ENDPOINT_URL": "https://127.0.0.1:4566", "AWS_CA_BUNDLE": str(ca.resolve()), "AWS_ACCESS_KEY_ID": "test"}
+
+
+@pytest.mark.parametrize("endpoint", [
+    "http://127.0.0.1:4566", "https://example.com:4566", "https://127.0.0.1", "https://127.0.0.1:4566/", "https://127.0.0.1:4566/x",
+    "https://127.0.0.1:99999", "https://127.0.0.1:0", "https://user@127.0.0.1:4566", "https://127.0.0.1.evil.com:4566",
+    "https://127.0.0.1:4566\n", "https://[::1]:4566", "https://localhost.evil.com:4566", "https://127.0.0.2:4566", "",
+])
+def test_emulator_endpoint_allowlist_refuses_before_any_call(tmp_path, tree, capsys, emu, endpoint):
+    ca, calls, _ = emu
+    rc, _, err = drift([str(tree), "--emulator", "--emulator-endpoint", endpoint, "--emulator-ca", str(ca)], capsys)
+    assert rc == 2 and "--emulator-endpoint" in err and calls() == []
+
+
+def test_localhost_endpoint_is_allowed(tmp_path, tree, capsys, emu):
+    ca, calls, last = emu
+    rc, _, err = drift([str(tree), "--emulator", "--emulator-endpoint", "https://localhost:4566", "--emulator-ca", str(ca),
+                        "--out", str(tmp_path / "o")], capsys)
+    assert rc in (0, 1), err
+    assert last()["vals"]["AWS_ENDPOINT_URL"] == "https://localhost:4566"
+
+
+def test_emulator_needs_ca_and_the_emulator_account_and_no_profile_or_from(tmp_path, tree, capsys, emu):
+    ca, calls, _ = emu
+    ep = ["--emulator-endpoint", "https://127.0.0.1:4566"]
+    rc, _, err = drift([str(tree), "--emulator", *ep], capsys)
+    assert rc == 2 and "--emulator-ca" in err
+    rc, _, err = drift([str(tree), "--emulator", *ep, "--emulator-ca", str(tmp_path / "missing.pem")], capsys)
+    assert rc == 2 and "--emulator-ca" in err
+    rc, _, err = drift([str(tree), "--emulator", *ep, "--emulator-ca", str(ca), "--account", ACCT], capsys)
+    assert rc == 2 and EMU in err
+    rc, _, err = drift([str(tree), "--emulator", *ep, "--emulator-ca", str(ca), "--profile", "prod"], capsys)
+    assert rc == 2 and "--profile" in err
+    rc, _, err = drift([str(tree), "--emulator", *ep, "--emulator-ca", str(ca), "--from", str(tmp_path / "s.json")], capsys)
+    assert rc == 2 and "--from" in err
+    assert calls() == []
+
+
+def test_endpoint_flags_without_emulator_are_refused(tmp_path, tree, capsys, emu):
+    ca, calls, _ = emu
+    rc, _, err = drift([str(tree), "--account", ACCT, "--emulator-endpoint", "https://127.0.0.1:4566"], capsys)
+    assert rc == 2 and "--emulator" in err and calls() == []
+
+
+def test_default_drift_still_strips_endpoint_and_keeps_real_env(tmp_path, tree, capsys, fake, monkeypatch):
+    configure, calls = fake
+    configure(snap(role()))
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "https://127.0.0.1:4566")
+    monkeypatch.setenv("AWS_PROFILE", "audit")
+    rc, _, _ = drift([str(tree), "--account", ACCT, "--out", str(tmp_path / "o")], capsys)
+    last = json.loads((tmp_path / "calls.log").read_text().splitlines()[-1])
+    assert rc in (0, 1) and "AWS_ENDPOINT_URL" not in last["env"] and last["vals"] == {"AWS_PROFILE": "audit"}

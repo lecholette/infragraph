@@ -93,5 +93,17 @@ def _clean_json(value: Any) -> Any:
     return value
 
 
+_PRETTY = False  # set once by the CLI's global --pretty flag
+
+
+def set_pretty(value: bool) -> None:
+    global _PRETTY
+    _PRETTY = value
+
+
 def safe_json_dumps(payload: Any, **kwargs: Any) -> str:
+    """JSON text: minified unless --pretty; call sites keep writing indent=2 for the pretty form."""
+    if not _PRETTY:
+        kwargs.pop("indent", None)
+        kwargs.setdefault("separators", (",", ":"))
     return json.dumps(_clean_json(payload), **kwargs)

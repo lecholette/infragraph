@@ -11,6 +11,7 @@ import enum
 import heapq
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
 from importlib import resources
@@ -1475,6 +1476,7 @@ class EscalationResult:
     reason: str = ""  # why the result is only possible, decided where the level is decided; "" when certain
     workloads: tuple[str, ...] = ()  # workloads that run as the escalating identity (bounded)
     workloads_omitted: int = 0
+    holder: Identity | None = None  # the identity whose own policy grants the entry; differs from `identity` across an assume chain
 
 
 MAX_WORKLOADS_NAMED = 5  # rendering only: workloads named on one ACC001 finding; the rest is a count
@@ -1700,7 +1702,7 @@ def escalation_results(graph: "_Graph") -> list[EscalationResult]:
                         *hops[1:])
             touched = {ident.id, rid} | {h.node for h in hops}
             results.append(EscalationResult(ident, entry, hops, possible, gaps_touching(graph, touched),
-                                            "; ".join(dict.fromkeys(reasons)) if possible else "", shown, omitted))
+                                            "; ".join(dict.fromkeys(reasons)) if possible else "", shown, omitted, ag.identities.get(rid)))
     return results
 
 
@@ -2207,7 +2209,7 @@ def _with_link_possible(res: "Acc002Result") -> "Acc002Result":
 def _cap_hop(cap: Capability, who: str, fallback: "NodeRecord") -> HopSpec:
     g = cap.grant
     node, file, line = (g.node_id, g.file, g.line) if g else (fallback.id, fallback.file, fallback.start_line)
-    return HopSpec(node, file, line, f"{safe_inline(who, 120)} can [{cap.tier}] {cap.what}" + (" (possible)" if cap.possible else ""))
+    return HopSpec(node, file, line, f"{safe_inline(who, 120)} can [{cap.tier}] {cap.what}" + (" (possible)" if cap.possible else "") + (" (the workload's own identity lacks this)" if cap.lacking else ""))
 
 
 def acc002_results(graph: "_Graph") -> list[Acc002Result]:
@@ -2287,6 +2289,20 @@ def acc002_results(graph: "_Graph") -> list[Acc002Result]:
     return out
 
 
+def _cap_actions(caps: Sequence[Capability]) -> list[str]:
+    """Action names behind the capabilities: the entry's own action, or the escalation catalog's actions for an id."""
+    by_id = {e.id: [*e.requires, *e.actions] for e in load_escalation()}
+    out: list[str] = []
+    for c in caps:
+        out.extend([c.entry.action] if c.entry is not None else by_id.get(c.what, []) if c.tier == "escalation" else [])
+    return out
+
+
+def _sim_payload(ident: Identity, actions: Sequence[str]) -> dict[str, Any]:
+    cmd = identity_simulate_cmd(ident, [a for a in actions if _SIM_ACTION_RE.fullmatch(a)][:_SIM_MAX_ACTIONS])
+    return {"simulate_cmd": [safe_inline(a, 300) for a in cmd]} if cmd else {}
+
+
 def _target_result(graph: "_Graph", ag: AccessGraph, W: "NodeRecord", w_hop: HopSpec, A: Identity, rA: IdentityReach,
                    a_resolved: bool, B: Identity, cross: bool, edges: tuple[Edge, ...], base: list[Capability]) -> Acc002Result:
     rB = identity_reach(graph, ag, B.id)
@@ -2312,7 +2328,8 @@ def _target_result(graph: "_Graph", ag: AccessGraph, W: "NodeRecord", w_hop: Hop
                          for c in caps[:MAX_CAPS_RENDERED * 4]],
         "capabilities_omitted": max(0, len(caps) - MAX_CAPS_RENDERED * 4),
         "credential_hops": sorted(rB.credential_hops),
-        "gaps": list(gaps_touching(graph, {A.id, B.id, W.id} | {h.node for h in path}))})
+        "gaps": list(gaps_touching(graph, {A.id, B.id, W.id} | {h.node for h in path})),
+        **_sim_payload(B, _cap_actions(caps))})
 
 
 # ---- gap records: what could not be resolved, the one read-only command that would settle it, and how much it matters ----
@@ -2397,6 +2414,31 @@ def gap_cmds(question: GapQuestion, value: str, kind: str = "", account: str = "
     if question is GapQuestion.MANAGED_POLICY_UNKNOWN:
         return (first, ("aws", "iam", "get-policy-version", "--policy-arn", value, "--version-id", VERSION_ID_PLACEHOLDER))
     return (first,)
+
+
+_SIM_ARN_RE = re.compile(r"arn:aws[a-z-]*:iam::\d{12}:(?:role|user)/[\w+=,./@-]{1,512}", re.ASCII)
+_SIM_ACTION_RE = re.compile(r"[a-z0-9-]{1,40}:[A-Za-z0-9*?]{1,128}", re.ASCII)
+_SIM_MAX_ACTIONS = 20
+
+
+def simulate_cmd(principal_arn: str | None, actions: Sequence[str]) -> tuple[str, ...] | None:
+    """The one place the simulate-principal-policy settle line is built: fixed argv, the principal ARN and every action
+    name must full-match an anchored pattern, the resource is the fixed wildcard. None when any value is missing or odd,
+    so the finding simply carries no line (and keeps whatever confidence it had)."""
+    if not isinstance(principal_arn, str) or _SIM_ARN_RE.fullmatch(principal_arn) is None:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return None
+    names = list(dict.fromkeys(actions))
+    if not names or len(names) > _SIM_MAX_ACTIONS or any(_SIM_ACTION_RE.fullmatch(a) is None for a in names):
+        return None
+    return ("aws", "iam", "simulate-principal-policy", "--policy-source-arn", principal_arn,
+            "--action-names", *names, "--resource-arns", "*")
+
+
+def identity_simulate_cmd(ident: Identity, actions: Sequence[str]) -> tuple[str, ...] | None:
+    """simulate_cmd for a role or user whose account, partition and full name are all literal in the code."""
+    if ident.kind not in ("role", "user") or ident.account is None or ident.partition is None or ident.full_name is None:
+        return None
+    return simulate_cmd(f"arn:{ident.partition}:iam::{ident.account}:{ident.kind}/{ident.full_name}", actions)
 
 
 def _no_cmd_reason(question: GapQuestion, value: str, kind: str, account: str = "") -> str:

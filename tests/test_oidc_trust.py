@@ -502,3 +502,37 @@ def test_irsa_provider_ternary_written_in_the_principal_stays_unresolved(tmp_pat
     [t] = _trusts(db)
     assert t.sub_state == "unresolved" and t.possible
     assert "EXP008" in _rules(db, "aws_iam_role.irsa")
+
+
+# ---- a var with a literal default is not one certain provider ----
+
+def _irsa_var_default(tmp_path: Path, module_arg: str) -> Path:
+    root = tmp_path / "tf"
+    (root / "mods" / "iam").mkdir(parents=True)
+    (root / "main.tf").write_text(HEAD + _OIDC_PROV.format(n="a", i="AAA") + f'module "iam" {{\n  source = "./mods/iam"\n{module_arg}}}\n')
+    trust = ('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Federated=var.oidc_provider_arn},'
+             ' Action="sts:AssumeRoleWithWebIdentity", Condition={StringEquals={"oidc.eks.us-east-1.amazonaws.com/id/AAA:sub"="system:serviceaccount:app:app"}}}]})')
+    (root / "mods" / "iam" / "main.tf").write_text(
+        'variable "oidc_provider_arn" {\n  default = "arn:aws:iam::111122223333:oidc-provider/other"\n}\n' + _role("irsa", trust))
+    db = tmp_path / "g.db"
+    sync_root(root, db)
+    return db
+
+
+def test_irsa_var_literal_default_not_passed_stays_unresolved(tmp_path):
+    db = _irsa_var_default(tmp_path, "")
+    [t] = _trusts(db)
+    assert t.sub_state == "unresolved" and t.possible
+    assert "EXP008" in {f.rule_id for f in _findings(db)}
+
+
+def test_irsa_var_literal_default_overridden_by_ref_follows_the_override(tmp_path):
+    db = _irsa_var_default(tmp_path, "  oidc_provider_arn = aws_iam_openid_connect_provider.a.arn\n")
+    [t] = _trusts(db)
+    assert (t.provider, t.sub_state, t.possible) == ("oidc.eks.us-east-1.amazonaws.com/id/AAA", "scoped", False)
+
+
+def test_irsa_var_literal_default_overridden_by_conditional_stays_unresolved(tmp_path):
+    db = _irsa_var_default(tmp_path, "  oidc_provider_arn = var.c ? aws_iam_openid_connect_provider.a.arn : \"arn:aws:iam::111122223333:oidc-provider/other\"\n")
+    [t] = _trusts(db)
+    assert t.sub_state == "unresolved" and t.possible

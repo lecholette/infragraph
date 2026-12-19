@@ -928,9 +928,9 @@ def _md_ref_lines(refs: list[SliceRef], title: str) -> list[str]:
         return [*lines, "- none"]
     for ref in refs:
         lines.append(
-            f"- `{safe_inline(ref.id)}` "
+            f"- `{safe_inline(ref.id)}` {safe_inline(ref.node_file)}:{ref.node_start}-{ref.node_end} "
             f"({safe_inline(ref.edge_kind)} {safe_inline(ref.attr)}) "
-            f"{safe_inline(ref.file)}:{ref.line} "
+            f"via {safe_inline(ref.file)}:{ref.line} "
             f"included={str(ref.included).lower()}"
             f"{_md_instances_suffix(ref.instances)}"
         )
@@ -1020,7 +1020,7 @@ def render_json(result: SliceResult) -> str:
     return safe_json_dumps(slice_payload(result), indent=2, sort_keys=True) + "\n"
 
 
-def render_slice(result: SliceResult, fmt: str = "xml") -> str:
+def render_slice(result: SliceResult, fmt: str = "markdown") -> str:
     if fmt == "xml":
         return render_xml(result)
     if fmt == "markdown":
