@@ -9,7 +9,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from infragraph_slicer import deploy, terragrunt
+from infragraph_slicer import deploy, iam, terragrunt
 from infragraph_slicer import store, values
 from infragraph_slicer.exposure import _Graph
 from infragraph_slicer.refs import extract_refs
@@ -796,7 +796,43 @@ def _flatten(graph: _Graph, e: Entity, raw: Any, prefix: str, out: list[tuple[st
         for i, item in enumerate(raw):
             _flatten(graph, e, item, prefix if len(raw) == 1 else f"{prefix}[{i}]", out)
     else:
-        out.append((prefix, raw, _resolve(graph, e, raw)))
+        out.append((prefix, raw, _attr_resolution(graph, e, prefix, raw)))
+
+
+def _attr_resolution(graph: _Graph, e: Entity, path: str, raw: Any) -> values.Resolution:
+    """How show and coverage read one attribute. A policy attribute is read by the IAM authority exposure uses
+    (its statements, each field resolved as the rules resolve it) and is resolved only when no field of any
+    statement is a hole; when that reader does not see the whole value, the value resolver answers as before."""
+    if e.base.kind == "resource" and path in iam.POLICY_ATTRS.get(e.base.type, ()):
+        with graph.resolver.module_envs(e.stack):
+            pairs = graph.attribute_statements(e.node, path, e.env)
+        if pairs is not None:
+            for index, (written, read) in enumerate(pairs, 1):
+                holes = read.holes()
+                if holes:
+                    return values.failed(_hole_reason(graph, e, index, written, read, holes))
+            return values.Resolution((iam.PolicyReading(tuple(read for _, read in pairs)),))
+    return _resolve(graph, e, raw)
+
+
+def _hole_reason(graph: _Graph, e: Entity, index: int, written: iam.Statement, read: iam.Statement, holes: list[str]) -> str:
+    """Why a policy attribute is unresolved: the first hole's own reason, attributed to what computes it."""
+    where = f"(statement {index}: {', '.join(holes)})"
+    if not read.unresolved_reason and "condition keys" in holes:
+        return f"condition key not evaluated: {read.interpolated_condition_keys()[0]} {where}"
+    reason = read.unresolved_reason or "unknown value"
+    if reason == "unknown value":
+        fields: dict[str, list[Any]] = {
+            "effect": [written.effect], "actions": list(written.actions), "not_actions": list(written.not_actions),
+            "resources": list(written.resources), "not_resources": list(written.not_resources),
+            "principals": [x for pair in written.principals for x in pair],
+            "not_principals": [x for pair in written.not_principals for x in pair],
+            "conditions": [written.conditions],
+        }
+        by = _computed_by(graph, e, [v for hole in holes for v in fields.get(hole, [])])
+        if by:
+            reason = f"known after apply, from {by}"
+    return f"{reason} {where}"
 
 
 def _computed_by(graph: _Graph, e: Entity, raw: Any) -> str:
@@ -890,9 +926,33 @@ def _attr_base(graph: _Graph, e: Entity, path: str, raw: Any, res: values.Resolu
         reason = f"known after apply, from {by}" if by else res.reason
         text, cut = _raw_text(raw, full_raw, TRUST_RAW_LIMIT if path in TRUST_ATTRS else RAW_LIMIT)
         return {"path": path, "unresolved": reason, "refs": extract_refs(raw), "raw": text, **({"raw_truncated": True} if cut else {})}
+    if len(res.values) == 1 and isinstance(res.values[0], iam.PolicyReading):
+        return {"path": path, "statements": [_statement_view(s, e.base.id) for s in res.values[0].statements]}
     if len(res.values) == 1:
         return {"path": path, "value": _present(res.values[0])}
     return {"path": path, "possible_values": [_present(v) for v in res.values]}
+
+
+def _statement_view(s: iam.Statement, owner: str) -> dict[str, Any]:
+    """One resolved statement as show prints it: only the fields it has; `source` names the policy document it
+    came from; `possible` marks a field that holds one of several values."""
+    view: dict[str, Any] = {"effect": s.effect}
+    for key, items in (("actions", s.actions), ("not_actions", s.not_actions), ("resources", s.resources), ("not_resources", s.not_resources)):
+        if items:
+            view[key] = list(items)
+    for key, pairs, arns in (("principals", s.principals, s.account_arns), ("not_principals", s.not_principals, s.not_principal_arns)):
+        grouped: dict[str, list[str]] = {}
+        for ptype, pid in [*pairs, *(("AWS", _present(a)) for a in arns)]:
+            grouped.setdefault(str(ptype), []).append(str(pid))
+        if grouped:
+            view[key] = grouped
+    if s.conditions:
+        view["conditions"] = _present(s.conditions)
+    if s.possible:
+        view["possible"] = True
+    if s.source_node and s.source_node != owner:
+        view["source"] = s.source_node
+    return view
 
 
 def _entity_attrs(graph: _Graph, e: Entity, full_raw: bool = False) -> list[dict[str, Any]]:
@@ -1036,6 +1096,11 @@ def _fmt_attr(a: dict[str, Any]) -> str:
         text = f"{path} = UNRESOLVED ({safe_inline(a['unresolved'])})" + (f" at {safe_inline(a['file'])}:{a['line']}" if "file" in a else "") + (f": {safe_inline(a['raw'], limit=1 << 30)}" if "raw" in a else "")  # already bounded when it was cut
         if refs:
             text += f"  [via {', '.join(safe_inline(r) for r in refs)}]"
+    elif "statements" in a:
+        n = len(a["statements"])
+        text = f"{path} = {n} statement{'' if n == 1 else 's'} (as exposure reads them)" + ("  (varies by instance)" if a.get("varies") else "")
+        for st in a["statements"]:
+            text += "\n      - " + safe_inline(json.dumps(st, ensure_ascii=False, separators=(",", ":"), default=str))
     elif "possible_values" in a:
         vals = " | ".join(safe_inline(_fmt_value(v)) for v in a["possible_values"])
         text = f"{path} = one of: {vals}"

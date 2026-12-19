@@ -1,0 +1,16 @@
+{
+ "attributes": [
+  {"address": "aws_iam_role_policy.read", "attr": "policy", "resolved": true},
+  {"address": "aws_iam_role.app", "attr": "assume_role_policy", "resolved": true},
+  {"address": "aws_iam_policy.inline", "attr": "policy", "resolved": true},
+  {"address": "aws_iam_policy.hole", "attr": "policy", "resolved": false},
+  {"address": "aws_iam_role.irsa", "attr": "assume_role_policy", "resolved": false},
+  {"address": "aws_iam_policy.merged", "attr": "policy", "resolved": false},
+  {"address": "aws_iam_policy.built", "attr": "policy", "resolved": false},
+  {"address": "aws_iam_role.dyn", "attr": "assume_role_policy", "resolved": false},
+  {"address": "aws_iam_policy.choice", "attr": "policy", "resolved": false}
+ ],
+ "findings": [
+  {"rule": "EXP008", "anchor": "aws_iam_role.irsa", "confidence": "possible", "present": true}
+ ]
+}

@@ -377,3 +377,149 @@ def test_show_never_leaks_the_account_arn_repr(tmp_path: Path) -> None:
         assert "AccountArn(" not in text and "AccountIdHole(" not in text, text
     md = render_show(payload, "markdown")
     assert "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root" in md
+
+
+# ---------------------------------------------------------------- policy attributes read through the IAM authority
+
+POLICY_CASE = Path(__file__).parent / "incidents" / "policy_views_follow_iam_authority" / "tf"
+
+
+@pytest.fixture(scope="module")
+def policy_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    db = tmp_path_factory.mktemp("policy") / "g.db"
+    sync_root(POLICY_CASE, db)
+    return db
+
+
+def _attr(db: Path, address: str, path: str) -> dict:
+    conn = store.connect(db)
+    try:
+        return next(a for a in show(conn, address)["attributes"] if a["path"] == path)
+    finally:
+        conn.close()
+
+
+def test_show_renders_the_statements_exposure_reads_from_a_policy_document(policy_db: Path) -> None:
+    attr = _attr(policy_db, "aws_iam_role_policy.read", "policy")
+    assert "unresolved" not in attr
+    assert attr["statements"] == [
+        {"effect": "Allow", "actions": ["s3:GetObject"], "resources": ["arn:aws:s3:::acme-artifacts/*"],
+         "source": "data.aws_iam_policy_document.read"},
+        {"effect": "Allow", "actions": ["s3:ListBucket"], "resources": ["arn:aws:s3:::acme-logs"],
+         "source": "data.aws_iam_policy_document.read"},
+    ]
+    trust = _attr(policy_db, "aws_iam_role.app", "assume_role_policy")
+    assert trust["statements"] == [{"effect": "Allow", "actions": ["sts:AssumeRole"], "principals": {"Service": ["ec2.amazonaws.com"]},
+                                    "source": "data.aws_iam_policy_document.trust"}]
+    inline = _attr(policy_db, "aws_iam_policy.inline", "policy")
+    assert inline["statements"] == [{"effect": "Allow", "actions": ["s3:GetObject"], "resources": ["arn:aws:s3:::acme-artifacts/*"]}]
+
+
+def test_a_hole_in_any_statement_field_keeps_the_policy_unresolved(policy_db: Path) -> None:
+    hole = _attr(policy_db, "aws_iam_policy.hole", "policy")
+    assert "statements" not in hole
+    # the hole is var.unset in the second statement, not the document the policy points at
+    assert hole["unresolved"] == "unknown value (statement 2: resources)"
+    irsa = _attr(policy_db, "aws_iam_role.irsa", "assume_role_policy")
+    assert irsa["unresolved"].startswith("condition key not evaluated: ${var.issuer}:sub")
+    assert "statement 1" in irsa["unresolved"]
+
+
+def test_policy_value_the_iam_reader_does_not_see_whole_stays_unresolved(policy_db: Path) -> None:
+    # source_policy_documents adds statements the reader does not parse; a statement built by an expression or a
+    # dynamic principals block is dropped by the parse; a choice between documents is not the union the reader
+    # returns. None may read as a complete, resolved policy.
+    for address, path in (("aws_iam_policy.merged", "policy"), ("aws_iam_policy.built", "policy"),
+                          ("aws_iam_role.dyn", "assume_role_policy"), ("aws_iam_policy.choice", "policy")):
+        attr = _attr(policy_db, address, path)
+        assert attr["unresolved"] and "statements" not in attr, address
+
+
+def test_show_never_calls_resolved_a_policy_exposure_reads_with_a_hole(policy_db: Path) -> None:
+    from infragraph_slicer import iam
+    from infragraph_slicer.exposure import _Graph  # pyright: ignore[reportPrivateUsage]
+
+    conn = store.connect(policy_db)
+    try:
+        graph = _Graph(conn)
+        checked = 0
+        for node in graph.nodes:
+            for attr in iam.POLICY_ATTRS.get(node.type, ()) if node.kind == "resource" else ():
+                if attr not in node.attrs:
+                    continue
+                shown = next(a for a in show(conn, node.id)["attributes"] if a["path"] == attr)
+                if any(s.holes() for s in graph.statements(node.id)):
+                    assert "unresolved" in shown, node.id
+                checked += 1
+    finally:
+        conn.close()
+    assert checked == 9
+
+
+def test_show_policy_markdown_lists_each_statement(policy_db: Path) -> None:
+    from infragraph_slicer.query import render_show
+
+    conn = store.connect(policy_db)
+    try:
+        md = render_show(show(conn, "aws_iam_role_policy.read"), "markdown")
+    finally:
+        conn.close()
+    assert "  policy = 2 statements (as exposure reads them)" in md
+    assert '"resources":["arn:aws:s3:::acme-logs"]' in md and '"actions":["s3:GetObject"]' in md
+
+
+def test_policy_statements_resolve_per_instance_and_per_module_instance(tmp_path: Path) -> None:
+    db = _sync(tmp_path, {
+        "main.tf": (
+            'variable "svcs" {\n  default = { a = "ec2.amazonaws.com", b = "lambda.amazonaws.com" }\n}\n'
+            'resource "aws_iam_role" "r" {\n  for_each = var.svcs\n  name = each.key\n'
+            '  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = each.value } }] })\n}\n'
+            'module "m" {\n  for_each = { x = "ecs-tasks.amazonaws.com", y = "events.amazonaws.com" }\n  source = "./m"\n  svc = each.value\n}\n'
+        ),
+        "m/main.tf": (
+            'variable "svc" {}\n'
+            'data "aws_iam_policy_document" "t" {\n  statement {\n    actions = ["sts:AssumeRole"]\n'
+            '    principals {\n      type = "Service"\n      identifiers = [var.svc]\n    }\n  }\n}\n'
+            'resource "aws_iam_role" "r" {\n  name = "m"\n  assume_role_policy = data.aws_iam_policy_document.t.json\n}\n'
+        ),
+    })
+    a = _attr(db, 'aws_iam_role.r["a"]', "assume_role_policy")
+    b = _attr(db, 'aws_iam_role.r["b"]', "assume_role_policy")
+    assert a["statements"][0]["principals"] == {"Service": ["ec2.amazonaws.com"]}
+    assert b["statements"][0]["principals"] == {"Service": ["lambda.amazonaws.com"]}
+    assert _attr(db, "aws_iam_role.r", "assume_role_policy")["varies"] is True
+    for key, svc in (("x", "ecs-tasks.amazonaws.com"), ("y", "events.amazonaws.com")):
+        m = _attr(db, f'module.m["{key}"].aws_iam_role.r', "assume_role_policy")
+        assert m["statements"] == [{"effect": "Allow", "actions": ["sts:AssumeRole"], "principals": {"Service": [svc]},
+                                    "source": "module.m.data.aws_iam_policy_document.t"}]
+
+
+def test_policy_principal_with_caller_account_shows_its_source_not_a_repr(tmp_path: Path) -> None:
+    db = _sync(tmp_path, {"main.tf": (
+        'data "aws_caller_identity" "current" {}\n'
+        'resource "aws_iam_role" "r" {\n  name = "x"\n'
+        '  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = "sts:AssumeRole",'
+        ' Principal = { AWS = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root" } }] })\n}\n'
+    )})
+    conn = store.connect(db)
+    try:
+        payload = show(conn, "aws_iam_role.r")
+    finally:
+        conn.close()
+    from infragraph_slicer.query import render_show
+
+    attr = next(a for a in payload["attributes"] if a["path"] == "assume_role_policy")
+    assert attr["statements"][0]["principals"] == {"AWS": ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"]}
+    for fmt in ("markdown", "json"):
+        assert "AccountArn(" not in render_show(payload, fmt)
+
+
+def test_policy_hole_names_the_resource_that_computes_it(tmp_path: Path) -> None:
+    db = _sync(tmp_path, {"main.tf": (
+        'resource "aws_s3_bucket" "b" {\n  bucket_prefix = "x"\n}\n'
+        'data "aws_iam_policy_document" "d" {\n  statement {\n    actions = ["s3:GetObject"]\n'
+        '    resources = ["${aws_s3_bucket.b.arn}/*"]\n  }\n}\n'
+        'resource "aws_iam_policy" "p" {\n  name = "p"\n  policy = data.aws_iam_policy_document.d.json\n}\n'
+    )})
+    # the document only carries the hole; the bucket computes it
+    assert _attr(db, "aws_iam_policy.p", "policy")["unresolved"] == "known after apply, from aws_s3_bucket.b (statement 1: resources)"

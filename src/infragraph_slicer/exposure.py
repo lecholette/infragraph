@@ -873,6 +873,23 @@ class _Graph:
         ctx = iam.IamContext(set(self.by_id), None, node.file, node.start_line, node.id)
         return [self._resolve_statement(s) for s in iam.parse_policy(value, ctx)]
 
+    def attribute_statements(
+        self, node: NodeRecord, attr: str, env: dict[str, Any] | None = None
+    ) -> list[tuple[iam.Statement, iam.Statement]] | None:
+        """(as written, as resolved) for each statement of one policy attribute of `node` (an instance variant with
+        its `env`, or the node itself), resolved field by field exactly as the rules read them; None when the IAM
+        reader does not see the whole value (iam.attribute_statements). For the show/coverage views only: the
+        rules keep reading statements()/instance_statement_sets()."""
+        written = iam.attribute_statements(node, attr, self.ctx, self.by_id)
+        if written is None:
+            return None
+        out: list[tuple[iam.Statement, iam.Statement]] = []
+        for statement in written:
+            # the rules resolve a plain node's statements in their source (the document), an instance in its variant
+            source = node if env or statement.source_node == node.id else self.by_id.get(statement.source_node, node)
+            out.append((statement, replace(statement, **self._resolve_statement_fields(source, statement, env))))
+        return out
+
     def _resolve_statement(self, statement: iam.Statement) -> iam.Statement:
         source = self.by_id.get(statement.source_node)
         if source is None:

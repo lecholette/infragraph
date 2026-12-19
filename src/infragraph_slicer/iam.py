@@ -135,6 +135,37 @@ class Statement:
     ref_only_resources: bool = False  # resources_unknown is explained by ref_resources alone
     uncertain_beyond_refs: bool = False  # the statement is uncertain for any reason other than those references
 
+    def holes(self) -> list[str]:
+        """Fields of this resolved statement whose value is not known; empty only when every field is.
+
+        A condition key that still carries an interpolation is a hole too: the key is kept as written, so which
+        context key the condition tests is not established (exposure says the same of an OIDC `sub` key)."""
+        flags = (
+            ("effect", self.effect_unknown), ("actions", self.actions_unknown),
+            ("not_actions", self.not_actions_unknown), ("resources", self.resources_unknown),
+            ("not_resources", self.not_resources_unknown), ("principals", self.principals_unknown),
+            ("not_principals", self.not_principals_unknown), ("conditions", self.conditions_unknown),
+            ("condition keys", bool(self.interpolated_condition_keys())),
+        )
+        return [name for name, unknown in flags if unknown]
+
+    def interpolated_condition_keys(self) -> list[str]:
+        out: list[str] = []
+        stack: list[Any] = [self.conditions]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, dict):
+                out.extend(str(k) for k in item if "${" in str(k))
+                stack.extend(item.values())
+        return sorted(out)
+
+
+@dataclass(frozen=True)
+class PolicyReading:
+    """A policy attribute read in full: every field of every statement resolved (no Statement.holes())."""
+
+    statements: tuple[Statement, ...]
+
 
 @dataclass
 class IamContext:
@@ -665,6 +696,61 @@ def statements_for_node(
     if node.type == "aws_lambda_permission":
         out.extend(_lambda_permission_statement(node, ctx))
     return out
+
+
+# The policy-document arguments the statement reader does not read: statements they add (or a repeat of the
+# document) are not in what statements_for_node returns, so the parse is not the whole policy.
+_DOCUMENT_PARTS_NOT_READ = (
+    "source_policy_documents", "override_policy_documents", "source_json", "override_json",
+    "dynamic", "count", "for_each",
+)
+_DOCUMENT_JSON_RE = re.compile(r"\$\{\s*(data\.aws_iam_policy_document\.[A-Za-z_][A-Za-z0-9_-]*)\.json\s*\}")
+
+
+def _whole_document(doc: Any) -> bool:
+    """Every statement of a parsed policy text is written out as an object (none comes from an expression)."""
+    items = _pick(doc, "Statement", "statement") if isinstance(doc, dict) else doc
+    if isinstance(items, dict):
+        items = [items]
+    return isinstance(items, list) and bool(items) and all(isinstance(item, dict) for item in items)
+
+
+def _whole_policy_document(doc: NodeRecord) -> bool:
+    """A policy document whose statement blocks are all there is to it, and all of them are literal blocks."""
+    if any(key in doc.attrs for key in _DOCUMENT_PARTS_NOT_READ):
+        return False
+    blocks = doc.attrs.get("statement")
+    items = blocks if isinstance(blocks, list) else [blocks]
+    return bool(items) and all(isinstance(b, dict) and "dynamic" not in b for b in items)
+
+
+def attribute_statements(
+    node: NodeRecord, attr: str, ctx: IamContext, nodes_by_id: dict[str, NodeRecord]
+) -> list[Statement] | None:
+    """The statements of one policy attribute, parsed as statements_for_node parses them, when they are the
+    whole value of the attribute; None otherwise.
+
+    None when: the attribute is not a policy attribute; the value picks between documents or wraps one in an
+    expression (only `data.aws_iam_policy_document.X.json` is taken whole); the document has parts the reader
+    does not read (_DOCUMENT_PARTS_NOT_READ, dynamic blocks); a statement is built by an expression; there is no
+    statement; or the text does not parse (a withheld, redacted text among them). A caller then falls back to its
+    own reading; it never treats None as an empty policy."""
+    if node.kind != "resource" or attr not in POLICY_ATTRS.get(node.type, ()) or attr not in node.attrs:
+        return None
+    value = node.attrs[attr]
+    if _policy_doc_refs(value):
+        match = _DOCUMENT_JSON_RE.fullmatch(value.strip()) if isinstance(value, str) else None
+        target = nodes_by_id.get(_qualified(match.group(1), node.module_path)) if match else None
+        if target is None or not _whole_policy_document(target):
+            return None
+        return _referenced_doc_statements(node, value, ctx, nodes_by_id)
+    try:
+        doc = value if isinstance(value, (dict, list)) else _parse_jsonencode_string(value) if isinstance(value, str) else None
+    except PARSE_ERRORS:
+        return None
+    if not _whole_document(doc):
+        return None
+    return parse_policy(value, node)
 
 
 def all_account_ids(nodes: list[NodeRecord]) -> set[str]:

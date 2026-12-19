@@ -20,7 +20,8 @@ from infragraph_slicer.exposure import evaluate, load_default_spec
 from infragraph_slicer.safe_text import safe_inline
 from infragraph_slicer.tf_extractor import sync_root
 
-TOP_KEYS = {"pending", "findings", "widening", "exit_code", "account", "drift", "controls"}
+TOP_KEYS = {"pending", "findings", "widening", "exit_code", "account", "drift", "controls", "attributes"}
+ATTRIBUTE_KEYS = {"address", "attr", "resolved"}
 DRIFT_ITEM_KEYS = {"kind", "name", "facet", "status"}
 DRIFT_STATUSES = {"match", "drift", "live-only", "code-only", "unresolved"}
 CONTROL_KEYS = {"rule", "identity", "live", "relation"}
@@ -42,6 +43,7 @@ class Expectation:
     drift_items: list[dict[str, Any]] | None = None
     drift_exit: int | None = None
     controls: list[dict[str, Any]] | None = None
+    attributes: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -95,7 +97,21 @@ def load_expectation(path: Path) -> Expectation:
     if account is not None and not (isinstance(account, str) and account.isdigit() and len(account) == 12):
         raise ExpectError("account must be a 12-digit string")
     items, drift_exit, controls = _load_drift(raw)
-    return Expectation(findings, widening, exit_code, pending, account, items, drift_exit, controls)
+    return Expectation(findings, widening, exit_code, pending, account, items, drift_exit, controls, _load_attributes(raw))
+
+
+def _load_attributes(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    entries = raw.get("attributes", [])
+    if not isinstance(entries, list):
+        raise ExpectError("attributes must be a list")
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict) or set(entry) != ATTRIBUTE_KEYS:
+            raise ExpectError(f"attributes[{index}]: needs exactly {sorted(ATTRIBUTE_KEYS)}")
+        if not (isinstance(entry["address"], str) and entry["address"] and isinstance(entry["attr"], str) and entry["attr"]):
+            raise ExpectError(f"attributes[{index}]: address and attr must be non-empty strings")
+        if not isinstance(entry["resolved"], bool):
+            raise ExpectError(f"attributes[{index}]: resolved must be true or false")
+    return entries
 
 
 def _load_drift(raw: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, int | None, list[dict[str, Any]] | None]:
@@ -148,6 +164,27 @@ def _check_findings(conn: Any, expect: Expectation) -> list[str]:
             mismatches.append(f"expected {label}, not found")
         if not entry["present"] and hits:
             mismatches.append(f"expected no {label}, found {len(hits)}")
+    return mismatches
+
+
+def _check_attributes(conn: Any, expect: Expectation) -> list[str]:
+    """`show` and `coverage` must both call each listed attribute resolved or unresolved, as expected."""
+    if not expect.attributes:
+        return []
+    from infragraph_slicer import coverage, query  # lazy: only cases that list attributes pay for these views
+
+    unresolved = {(p["address"], p["attr"]) for p in coverage.build_coverage(conn)["unresolved_policies"]}
+    mismatches: list[str] = []
+    for entry in expect.attributes:
+        label = f"{safe_inline(entry['address'])} {safe_inline(entry['attr'])}"
+        want = "resolved" if entry["resolved"] else "unresolved"
+        shown = next((a for a in query.show(conn, entry["address"])["attributes"] if a["path"] == entry["attr"]), None)
+        if shown is None:
+            mismatches.append(f"show {label}: no such attribute")
+        elif ("unresolved" not in shown) != entry["resolved"]:
+            mismatches.append(f"show {label}: expected {want}" + (f", got unresolved ({safe_inline(shown['unresolved'])})" if "unresolved" in shown else ", got resolved"))
+        if ((entry["address"], entry["attr"]) not in unresolved) != entry["resolved"]:
+            mismatches.append(f"coverage {label}: expected {want}")
     return mismatches
 
 
@@ -247,7 +284,9 @@ def run_case(case: Path, root: Path | None = None) -> CaseResult:
     with tempfile.TemporaryDirectory() as tmpname:
         tmp = Path(tmpname)
         try:
-            if (case / "live.json").is_file():
+            if expect.attributes and ((case / "live.json").is_file() or (case / "base").is_dir()):
+                mismatches = ["expect.json attributes apply to tree cases only (no live.json, no base/head)"]
+            elif (case / "live.json").is_file():
                 mismatches = _run_drift(case, expect, tmp)
             elif expect.drift_items is not None or expect.controls is not None:
                 mismatches = ["expect.json has drift/controls but the case has no live.json"]
@@ -258,7 +297,7 @@ def run_case(case: Path, root: Path | None = None) -> CaseResult:
                 sync_root(_tree_root(case), db)
                 conn = store.connect(db)
                 try:
-                    mismatches = _check_findings(conn, expect)
+                    mismatches = _check_findings(conn, expect) + _check_attributes(conn, expect)
                 finally:
                     conn.close()
         except Exception as exc:  # noqa: BLE001 - one broken case must not stop the run

@@ -377,3 +377,25 @@ def test_on_path_settle_command_outranks_a_wider_non_path_fix(tmp_path: Path) ->
     assert payload["best_action"]["cause"].startswith("access_")
     assert "get-role --role-name svc-b" in payload["best_action"]["action"]
     assert payload["best_action"]["on_path"] >= 1
+
+
+def test_policy_attributes_count_as_exposure_reads_them(tmp_path: Path) -> None:
+    # same IAM authority as exposure: a policy from a document (or jsonencode) whose statements all resolve is
+    # resolved; one hole in any statement field keeps it in the unresolved policy list, with the hole as the reason
+    db = tmp_path / "g.db"
+    sync_root(Path(__file__).parent / "incidents" / "policy_views_follow_iam_authority" / "tf", db)
+    payload = _cov(db)
+    pols = {(p["address"], p["attr"]): p for p in payload["unresolved_policies"] if not p["address"].startswith("data.")}
+    assert set(pols) == {("aws_iam_policy.hole", "policy"), ("aws_iam_role.irsa", "assume_role_policy"),
+                         ("aws_iam_policy.merged", "policy"), ("aws_iam_policy.built", "policy"),
+                         ("aws_iam_role.dyn", "assume_role_policy"), ("aws_iam_policy.choice", "policy")}
+    hole = pols[("aws_iam_policy.hole", "policy")]
+    assert hole["cause"] == "missing_ref" and hole["reason"] == "unknown value (statement 2: resources)"
+    assert hole["text"] == "data.aws_iam_policy_document.hole.json"
+    assert pols[("aws_iam_role.irsa", "assume_role_policy")]["cause"] == "unsupported_function"
+    # the documents behind read policies are no longer reported as data sources to read; what is left is what the
+    # reader does not take whole: the merged document (its source_policy_documents, the policy pointing at it)
+    # and the document with a dynamic block
+    data = next(c for c in payload["attributes_by_cause"] if c["cause"] == "data_source")
+    assert data["attributes"] == 3
+    assert {x["address"] for x in data["examples"]} == {"data.aws_iam_policy_document.merged", "aws_iam_policy.merged", "aws_iam_role.dyn"}
