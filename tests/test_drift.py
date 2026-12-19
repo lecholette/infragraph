@@ -422,3 +422,134 @@ resource "aws_iam_role_policy" "p" {
     rep = run(tmp_path, tf, live([role(inline={"p": {"Version": "2012-10-17", "Statement": [good, "oops"]}})]))
     assert status(rep, "role", "app", "inline:p") == "unresolved"
     assert rep.exit_code == 3
+
+
+# A policy value that is not one whole document (a choice between documents, a document merged from others, a
+# statement built by an expression) is not what the statement reader returns: comparing that reading against live
+# IAM would call a guess `match`. Each live document below is exactly what the reader returns, so only the
+# not-a-whole-document guard keeps it from matching.
+DOCS = '''
+variable "use_read" {
+  default = true
+}
+locals {
+  extra = { Effect = "Allow", Action = "iam:*", Resource = "*" }
+}
+data "aws_iam_policy_document" "read" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["*"]
+  }
+}
+data "aws_iam_policy_document" "write" {
+  statement {
+    actions   = ["s3:PutObject"]
+    resources = ["*"]
+  }
+}
+data "aws_iam_policy_document" "merged" {
+  source_policy_documents = [data.aws_iam_policy_document.read.json]
+  statement {
+    actions   = ["s3:DeleteObject"]
+    resources = ["*"]
+  }
+}
+'''
+_GET = {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}
+_PUT = {"Effect": "Allow", "Action": "s3:PutObject", "Resource": "*"}
+_DEL = {"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": "*"}
+NOT_WHOLE = {
+    "choice": ("var.use_read ? data.aws_iam_policy_document.read.json : data.aws_iam_policy_document.write.json",
+               [_GET, _PUT], "chooses between"),
+    "merged": ("data.aws_iam_policy_document.merged.json", [_DEL], "source_policy_documents"),
+    "built": ('jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Action="s3:GetObject", Resource="*"}, local.extra]})',
+              [_GET], "built by an expression"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOT_WHOLE))
+def test_a_policy_that_is_not_one_whole_document_is_unresolved_never_match(tmp_path, case):
+    value, read_as, why = NOT_WHOLE[case]
+    tf = PROVIDER + TF_ROLE + DOCS + f'''
+resource "aws_iam_role_policy" "pick" {{
+  name   = "pick"
+  role   = aws_iam_role.app.id
+  policy = {value}
+}}
+resource "aws_iam_policy" "pol" {{
+  name   = "pol"
+  policy = {value}
+}}
+'''
+    doc = {"Version": "2012-10-17", "Statement": read_as}
+    pol = {"PolicyName": "pol", "Path": "/", "Arn": f"arn:aws:iam::{ACCT}:policy/pol",
+           "PolicyVersionList": [{"IsDefaultVersion": True, "Document": doc}]}
+    snap = live([role(inline={"s3": S3_DOC, "pick": doc}, attached=["arn:aws:iam::aws:policy/ReadOnlyAccess"])], policies=[pol])
+    rep = run(tmp_path, tf, snap)
+    items = {(i.kind, i.name, i.facet): i for i in rep.items}
+    for key in (("role", "app", "inline:pick"), ("policy", f"{ACCT}:policy/pol", "identity")):
+        assert items[key].status == "unresolved", key
+        assert why in items[key].detail, items[key].detail
+        assert not items[key].live_unknown
+    assert status(rep, "role", "app") == "unresolved"
+    assert rep.exit_code == 3 and rep.incomplete
+
+
+def test_a_choice_reason_names_both_documents(tmp_path):
+    value = NOT_WHOLE["choice"][0]
+    tf = PROVIDER + DOCS + f'resource "aws_iam_policy" "pol" {{\n  name   = "pol"\n  policy = {value}\n}}\n'
+    rep = run(tmp_path, tf, live(policies=[{"PolicyName": "pol", "Path": "/", "Arn": f"arn:aws:iam::{ACCT}:policy/pol",
+                                            "PolicyVersionList": [{"IsDefaultVersion": True, "Document": {"Version": "2012-10-17", "Statement": [_GET, _PUT]}}]}]))
+    detail = next(i.detail for i in rep.items if i.kind == "policy" and i.facet == "identity")
+    assert "data.aws_iam_policy_document.read" in detail and "data.aws_iam_policy_document.write" in detail
+
+
+def test_an_inline_policy_block_built_by_an_expression_is_unresolved(tmp_path):
+    tf = PROVIDER + DOCS + '''
+resource "aws_iam_role" "app" {
+  name = "app"
+  assume_role_policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Principal={Service="ec2.amazonaws.com"}, Action="sts:AssumeRole"}]})
+  inline_policy {
+    name   = "blk"
+    policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Action="s3:GetObject", Resource="*"}, local.extra]})
+  }
+}
+'''
+    rep = run(tmp_path, tf, live([role(inline={"blk": {"Version": "2012-10-17", "Statement": [_GET]}})]))
+    assert status(rep, "role", "app", "inline:blk") == "unresolved"
+    assert rep.exit_code == 3
+
+
+def test_an_interpolated_condition_key_is_unresolved_never_compared(tmp_path):
+    tf = PROVIDER + '''
+variable "issuer" {
+  default = "oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE"
+}
+resource "aws_iam_role" "app" {
+  name = "app"
+  assume_role_policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Action="sts:AssumeRoleWithWebIdentity",
+    Principal={Federated="arn:aws:iam::111122223333:oidc-provider/${var.issuer}"},
+    Condition={StringEquals={"${var.issuer}:sub"="system:serviceaccount:app:web"}}}]})
+}
+'''
+    issuer = "oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE"
+    trust = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sts:AssumeRoleWithWebIdentity",
+             "Principal": {"Federated": f"arn:aws:iam::111122223333:oidc-provider/{issuer}"},
+             "Condition": {"StringEquals": {"${var.issuer}:sub": "system:serviceaccount:app:web"}}}]}
+    rep = run(tmp_path, tf, live([role(trust=trust)]))
+    assert status(rep, "role", "app", "trust") == "unresolved"
+    assert rep.exit_code == 3
+
+
+def test_a_caller_account_principal_is_unresolved_never_a_statement_without_principal(tmp_path):
+    tf = PROVIDER + '''
+data "aws_caller_identity" "current" {}
+resource "aws_iam_role" "app" {
+  name = "app"
+  assume_role_policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", Action="sts:AssumeRole",
+    Principal={AWS="arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"}}]})
+}
+'''
+    no_principal = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sts:AssumeRole"}]}
+    rep = run(tmp_path, tf, live([role(trust=no_principal)]))
+    assert status(rep, "role", "app", "trust") == "unresolved"

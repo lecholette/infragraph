@@ -69,7 +69,10 @@ def canon_statement(s: iam.Statement) -> str:
 
 
 def _stmt_unresolved(s: iam.Statement) -> bool:
-    return bool(s.possible or s.unresolved_reason or any(getattr(s, f) for f in _UNRESOLVED_FLAGS))
+    # an interpolated condition key is a hole as Statement.holes() says: which context key it tests is not known; an
+    # account ARN waiting for the caller's account (account_arns) is a principal not yet written into the statement
+    return bool(s.possible or s.unresolved_reason or any(getattr(s, f) for f in _UNRESOLVED_FLAGS)
+                or s.interpolated_condition_keys() or s.account_arns)
 
 
 def canon_policy(statements: list[iam.Statement] | tuple[iam.Statement, ...]) -> tuple[str, ...]:
@@ -97,6 +100,24 @@ def _src_doc(statements: list[iam.Statement], attr_present: bool) -> Doc:
     if any(_stmt_unresolved(s) for s in statements):
         return Doc(unresolved="source document has unresolved values")
     return Doc(canon_policy(statements))
+
+
+def policy_statements(graph: _Graph, node: NodeRecord, value: Any, *, block: bool = False) -> tuple[list[iam.Statement], str]:
+    """The resolved statements of one policy value of `node` (a policy attribute, or with `block` a role's
+    inline_policy block), or ([], why) when the value is not one whole document (iam.not_one_document). Drift and the
+    emulator seeding both read policies here: a choice between documents is never read as the union of its branches,
+    a merged or expression-built document never as the part the reader sees."""
+    why = iam.not_one_document(node, value, graph.by_id)
+    if why:
+        return [], why
+    return (graph.inline_policy_statements(node, value) if block else graph.statements(node.id)), ""
+
+
+def _policy_doc(graph: _Graph, node: NodeRecord, value: Any, *, block: bool = False) -> Doc:
+    statements, why = policy_statements(graph, node, value, block=block)
+    if why:
+        return Doc(unresolved=f"source policy is not one document: {why}")
+    return _src_doc(statements, True)
 
 
 def doc_item(kind: str, name: str, facet: str, src: Doc, live: Doc) -> Item | None:
@@ -216,7 +237,7 @@ def _inline_for(graph: _Graph, node: NodeRecord, out: SrcIdentity) -> None:
         if name is None:
             out.inline_unresolved.append("inline policy name not resolved")
             continue
-        out.inline[name] = _src_doc(graph.statements(pol.id), "policy" in pol.attrs)
+        out.inline[name] = _policy_doc(graph, pol, pol.attrs["policy"]) if "policy" in pol.attrs else _src_doc([], False)
     if node.type == "aws_iam_role" and "inline_policy" in node.attrs:
         raw = node.attrs["inline_policy"]
         for block in raw if isinstance(raw, list) else [raw]:
@@ -227,7 +248,7 @@ def _inline_for(graph: _Graph, node: NodeRecord, out: SrcIdentity) -> None:
             if not isinstance(name, str) or "${" in name:
                 out.inline_unresolved.append("inline_policy name not resolved")
                 continue
-            out.inline[name] = _src_doc(graph.inline_policy_statements(node, block["policy"]) if "policy" in block else [], True)
+            out.inline[name] = _policy_doc(graph, node, block["policy"], block=True) if "policy" in block else _src_doc([], True)
 
 
 def _groups_for(graph: _Graph, node: NodeRecord, out: SrcIdentity) -> None:
@@ -279,7 +300,7 @@ def source_view(graph: _Graph, account: str) -> SourceView:
         node = ident.node
         sid = SrcIdentity(ident.kind, ident.name or "", node.id, ident.path)
         if ident.kind == "role":
-            sid.trust = _src_doc(graph.statements(node.id), "assume_role_policy" in node.attrs) if "assume_role_policy" in node.attrs else None
+            sid.trust = _policy_doc(graph, node, node.attrs["assume_role_policy"]) if "assume_role_policy" in node.attrs else None
         _inline_for(graph, node, sid)
         _attached_for(graph, ag, node, account, sid)
         _boundary_for(graph, node, account, sid)
@@ -304,7 +325,7 @@ def source_view(graph: _Graph, account: str) -> SourceView:
         if arn is None:
             view.unplaced.append((pol.id, why))
             continue
-        view.policies[arn] = SrcPolicy(arn, pol.id, _src_doc(graph.statements(pol.id), "policy" in pol.attrs))
+        view.policies[arn] = SrcPolicy(arn, pol.id, _policy_doc(graph, pol, pol.attrs["policy"]) if "policy" in pol.attrs else _src_doc([], False))
     for node in graph.nodes:
         if node.kind != "resource":
             continue

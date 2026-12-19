@@ -715,41 +715,66 @@ def _whole_document(doc: Any) -> bool:
     return isinstance(items, list) and bool(items) and all(isinstance(item, dict) for item in items)
 
 
-def _whole_policy_document(doc: NodeRecord) -> bool:
-    """A policy document whose statement blocks are all there is to it, and all of them are literal blocks."""
-    if any(key in doc.attrs for key in _DOCUMENT_PARTS_NOT_READ):
-        return False
+def _policy_document_not_whole(doc: NodeRecord) -> str:
+    """'' for a policy document whose statement blocks are all there is to it, all of them literal blocks; else why."""
+    parts = [key for key in _DOCUMENT_PARTS_NOT_READ if key in doc.attrs]
+    if parts:
+        return f"{doc.id} has {', '.join(parts)}, which the statement reader does not merge"
     blocks = doc.attrs.get("statement")
     items = blocks if isinstance(blocks, list) else [blocks]
-    return bool(items) and all(isinstance(b, dict) and "dynamic" not in b for b in items)
+    if not items or not all(isinstance(b, dict) and "dynamic" not in b for b in items):
+        return f"a statement of {doc.id} is missing or dynamic"
+    return ""
+
+
+def not_one_document(node: NodeRecord, value: Any, nodes_by_id: dict[str, NodeRecord]) -> str:
+    """'' when the statement reader sees the whole policy in `value` (an attribute or an inline_policy block of `node`);
+    else why it does not. This is the one decision of whether a policy value is a single document: show/coverage
+    (attribute_statements), drift and the emulator seeding read it. Exposure keeps reading every branch.
+
+    Not whole: the value picks between documents or wraps one in an expression (only
+    `data.aws_iam_policy_document.X.json` is taken whole); the document has parts the reader does not read
+    (_DOCUMENT_PARTS_NOT_READ, dynamic blocks); a statement is built by an expression; there is no statement; or the
+    text does not parse (a withheld, redacted text among them)."""
+    if isinstance(value, str) and value.startswith(REDACTED_MARK):
+        return "the policy text was withheld"
+    refs = _policy_doc_refs(value)
+    if refs:
+        match = _DOCUMENT_JSON_RE.fullmatch(value.strip()) if isinstance(value, str) else None
+        if match is None:
+            names = sorted(set(refs))
+            if isinstance(value, str) and "?" in value:  # a conditional: wording only, every branch is unresolved
+                return (f"the value chooses between policy documents ({', '.join(names)})" if len(names) > 1
+                        else f"the value chooses between {names[0]} and another value")
+            if len(names) > 1:
+                return f"the value combines policy documents ({', '.join(names)})"
+            return f"the value wraps {names[0]} in an expression"
+        target = nodes_by_id.get(_qualified(match.group(1), node.module_path))
+        if target is None:
+            return f"{match.group(1)} is not in the graph"
+        return _policy_document_not_whole(target)
+    try:
+        doc = value if isinstance(value, (dict, list)) else _parse_jsonencode_string(value) if isinstance(value, str) else None
+    except PARSE_ERRORS:
+        return "the policy text does not parse"
+    if not _whole_document(doc):
+        return "a statement is built by an expression, or there is none"
+    return ""
 
 
 def attribute_statements(
     node: NodeRecord, attr: str, ctx: IamContext, nodes_by_id: dict[str, NodeRecord]
 ) -> list[Statement] | None:
     """The statements of one policy attribute, parsed as statements_for_node parses them, when they are the
-    whole value of the attribute; None otherwise.
-
-    None when: the attribute is not a policy attribute; the value picks between documents or wraps one in an
-    expression (only `data.aws_iam_policy_document.X.json` is taken whole); the document has parts the reader
-    does not read (_DOCUMENT_PARTS_NOT_READ, dynamic blocks); a statement is built by an expression; there is no
-    statement; or the text does not parse (a withheld, redacted text among them). A caller then falls back to its
-    own reading; it never treats None as an empty policy."""
+    whole value of the attribute; None otherwise (not a policy attribute, or not_one_document says why not). A
+    caller then falls back to its own reading; it never treats None as an empty policy."""
     if node.kind != "resource" or attr not in POLICY_ATTRS.get(node.type, ()) or attr not in node.attrs:
         return None
     value = node.attrs[attr]
+    if not_one_document(node, value, nodes_by_id):
+        return None
     if _policy_doc_refs(value):
-        match = _DOCUMENT_JSON_RE.fullmatch(value.strip()) if isinstance(value, str) else None
-        target = nodes_by_id.get(_qualified(match.group(1), node.module_path)) if match else None
-        if target is None or not _whole_policy_document(target):
-            return None
         return _referenced_doc_statements(node, value, ctx, nodes_by_id)
-    try:
-        doc = value if isinstance(value, (dict, list)) else _parse_jsonencode_string(value) if isinstance(value, str) else None
-    except PARSE_ERRORS:
-        return None
-    if not _whole_document(doc):
-        return None
     return parse_policy(value, node)
 
 
