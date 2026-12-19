@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # infragraph versus the AWS Emulator. See docs/emulator.md.
 #   scripts/emulator_smoke.sh [--no-build] [--corpus DIR] [--fixture DIR]
-# Exit: 0 all agree, 1 a disagreement, 2 the emulator could not be used. Always removes the containers it started.
+# Exit: 0 all agree, 1 a disagreement, 2 the emulator could not be used, the run compared no finding or skipped a
+# confirmed one, or a container it started could not be removed (named on stderr).
 # Client calls run inside a container that shares the emulator's network (docker exec), so nothing depends on a
 # published port being reachable from the host (colima, a remote daemon) and it behaves the same on Linux CI.
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-EMU=ig-v8b-emu
-CLI=ig-v8b-cli
+# per-run names: a concurrent run never touches this run's containers, and this run removes only its own
+EMU="ig-v8b-emu-$$"
+CLI="ig-v8b-cli-$$"
 IMAGE=ig-v8b-emu-img
 CLI_IMAGE=public.ecr.aws/aws-cli/aws-cli:latest
 PORT=9297
-build=1; corpus="$here/tests/incidents"; fixture="$here/tests/emulator/drift_fixture"
+build=1; corpus=""; fixture="$here/tests/emulator/drift_fixture"
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-build) build=0 ;;
@@ -25,11 +27,21 @@ command -v docker >/dev/null || { echo "docker not found" >&2; exit 2; }
 work="$(mktemp -d /tmp/ig-emu.XXXXXX)"
 mkdir "$work/bin"
 cleanup() {
-  dk rm -f "$CLI" "$EMU" >/dev/null 2>&1
+  local rc=$? c left=""
+  for c in "$CLI" "$EMU"; do
+    dk rm -f "$c" >/dev/null 2>"$work/rm.err" && continue
+    grep -qi "no such container" "$work/rm.err" || left="$left $c"
+  done
+  if [ -n "$left" ]; then
+    echo "containers still running:$left (remove with: docker rm -f$left)" >&2
+    [ "$rc" = 0 ] && rc=2
+  fi
   if [ -S "$work/cm" ]; then ssh -o ControlPath="$work/cm" -O exit ignored >/dev/null 2>&1; fi
   rm -rf "$work"
+  exit "$rc"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 # docker, retried only when the connection to a remote daemon dropped (never when docker itself said no)
 dk() {
@@ -50,7 +62,6 @@ if docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null | gr
   chmod +x "$work/bin/ssh"
 fi
 export PATH="$work/bin:$PATH"
-dk rm -f "$CLI" "$EMU" >/dev/null 2>&1
 
 if [ "$build" = 1 ]; then
   # --pull: the documented Dockerfile installs the latest LTS package, so the base and the package are always fresh
@@ -91,7 +102,9 @@ SHIM
 chmod +x "$work/bin/aws"
 
 cd "$here" || exit 2
+corpus_args=()
+[ -n "$corpus" ] && corpus_args=(--corpus "$corpus")  # default: tests/incidents and tests/emulator/cases
 PYTHONDONTWRITEBYTECODE=1 uv run python -m infragraph_slicer.emulator_smoke \
-  --corpus "$corpus" --fixture "$fixture" --endpoint "https://127.0.0.1:$PORT" --ca "$work/ca.pem"
+  ${corpus_args[@]+"${corpus_args[@]}"} --fixture "$fixture" --endpoint "https://127.0.0.1:$PORT" --ca "$work/ca.pem"
 rc=$?
 exit $rc

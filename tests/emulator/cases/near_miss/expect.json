@@ -1,0 +1,5 @@
+{"findings": [
+  {"rule": "ACC001", "anchor": "aws_iam_role.passrole_only", "present": false},
+  {"rule": "ACC001", "anchor": "aws_iam_role.launch_only", "present": false},
+  {"rule": "ACC001", "anchor": "aws_iam_role.denied", "confidence": "possible", "present": true}
+]}

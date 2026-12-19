@@ -153,7 +153,7 @@ def render_compact(result: ExposureResult, expand: str | None = None, scope: str
     show_mitigated = expand in ("mitigated", "all")
     lines = ["# Exposure", ""]
     if not result.findings:
-        lines.extend(["No findings.", ""])
+        lines.extend(["No findings shown." if result.omitted else "No findings.", ""])
     else:
         lines.extend(_counts(result))
     lines.extend(_omitted_lines(result))

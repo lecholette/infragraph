@@ -39,6 +39,8 @@ _ARN_RE = re.compile(r"arn:aws:iam::(?:\d{12}|aws):policy/[\w+=,./@-]{1,512}", r
 _ATTACHED_RE = re.compile(r"(\d{12}|aws):policy/([\w+=,./@-]{1,512})", re.ASCII)
 _IDENT_ARN_RE = re.compile(r"arn:aws:iam::(\d{12}):(role|user)/([\w+=,./@-]{1,512})", re.ASCII)
 AGREE, DISAGREE, INFO, SKIP = "agree", "DISAGREE", "info", "skip"
+WOULD_CONFIRM, EMU_DENIED = "emulator allowed (would confirm)", "emulator denied"
+FINDING_CHECKS = ("simulate", "analyzer", "role-caps")  # rows that compare a reported finding; the exit code needs one
 
 
 class EmulatorError(Exception):
@@ -83,6 +85,7 @@ class SeedIdentity:
     attached: list[str] = field(default_factory=list)  # ARNs, customer ones already in the emulator account
     boundary: str | None = None
     notes: list[str] = field(default_factory=list)  # why the emulator copy may differ from the code
+    node: str = ""  # the graph node it came from (a finding's anchor)
 
     @property
     def full_name(self) -> str:
@@ -125,8 +128,8 @@ def build_plan(graph: _Graph) -> SeedPlan:
         path = "/" + ident.path
         if not _NAME_RE.fullmatch(ident.name) or not _PATH_RE.fullmatch(path):
             continue
-        seed = SeedIdentity(ident.kind, ident.name, path)
         node = ident.node
+        seed = SeedIdentity(ident.kind, ident.name, path, node=node.id)
         if ident.kind == "role" and "assume_role_policy" in node.attrs:
             seed.trust = policy_json(graph.statements(node.id))
             # an unresolved trust policy gets a generic one at seed time: it does not change identity-policy decisions
@@ -198,6 +201,10 @@ def _seed_attached(graph: _Graph, ag: access.AccessGraph, node: Any, seed: SeedI
 class Emu:
     def __init__(self, run: Runner) -> None:
         self.run = run
+        # read-only answers that do not change while a case is seeded (AWS-managed documents, analyzer verdicts on
+        # a fixed document); each costs a docker exec round trip, and the corpus asks the same ones many times
+        self._managed: dict[str, str | None] = {}
+        self._grants: dict[tuple[str, tuple[str, ...]], bool] = {}
 
     def call(self, *argv: str, check: bool = True) -> Any:
         rc, out, err = self.run(["aws", *argv, "--output", "json"])
@@ -272,9 +279,18 @@ class Emu:
         return {r["EvalActionName"]: r["EvalDecision"] for r in (out or {}).get("EvaluationResults", [])}
 
     def managed_doc(self, arn: str) -> str | None:
-        """The default-version document of a managed policy as the emulator holds it."""
+        """The default-version document of a managed policy as the emulator holds it. AWS-managed ones are cached;
+        customer ones are re-seeded per case and always read again."""
         if not _ARN_RE.fullmatch(arn):
             return None
+        if arn in self._managed:
+            return self._managed[arn]
+        text = self._read_managed(arn)
+        if arn.startswith("arn:aws:iam::aws:"):
+            self._managed[arn] = text
+        return text
+
+    def _read_managed(self, arn: str) -> str | None:
         meta = self.call("iam", "get-policy", "--policy-arn", arn, check=False)
         version = ((meta or {}).get("Policy") or {}).get("DefaultVersionId")
         if not isinstance(version, str) or not re.fullmatch(r"v[0-9]{1,4}", version):
@@ -287,9 +303,13 @@ class Emu:
         """check-access-not-granted: True when the document grants any of the actions (the check FAILs)."""
         if not names or any(access._SIM_ACTION_RE.fullmatch(a) is None for a in names):  # pyright: ignore[reportPrivateUsage]
             raise EmulatorError("action names failed validation")
+        key = (doc, tuple(names))
+        if key in self._grants:
+            return self._grants[key]
         out = self.call("accessanalyzer", "check-access-not-granted", "--policy-document", doc,
                         "--access", json.dumps([{"actions": list(names)}]), "--policy-type", "IDENTITY_POLICY")
-        return (out or {}).get("result") == "FAIL"
+        self._grants[key] = (out or {}).get("result") == "FAIL"
+        return self._grants[key]
 
 
 # ---- judging ----
@@ -312,7 +332,7 @@ def judge(confirmed: bool, required: Sequence[str], any_of: Sequence[str], decis
     held = sorted(a for a, d in decisions.items() if d == "allowed")
     summary = f"allowed {len(held)}/{len(decisions)}" + (f" ({held[0]}{'...' if len(held) > 1 else ''})" if held else "")
     if not confirmed:
-        return INFO, summary + (", would confirm" if ok else "")
+        return INFO, f"{summary}; {WOULD_CONFIRM if ok else EMU_DENIED}"
     return (AGREE if ok else DISAGREE), summary
 
 
@@ -332,6 +352,20 @@ def _ident_of(argv: Sequence[str]) -> tuple[str, str] | None:
     return (m.group(2), m.group(3)) if m else None
 
 
+def _check_name(rule_id: str) -> str:
+    """ACC002 rows test what the reachable role itself can do, not the workload-to-role hop (the emulator has no view of
+    infragraph's trust and link reasoning), so the row says so."""
+    return "role-caps" if rule_id == "ACC002" else "simulate"
+
+
+def _label(f: Finding, who: tuple[str, str] | None) -> str:
+    label = f"{f.rule_id} {safe_inline(f.anchor, 70)}"
+    if f.rule_id != "ACC002":
+        return label
+    role = f"{who[0]}/{safe_inline(who[1], 60)}" if who else "an unnamed role"
+    return f"{label}: capability of {role}, hop not tested"
+
+
 def check_findings(case: str, findings: Sequence[Finding], plan: SeedPlan, emu: Emu) -> list[Row]:
     rows: list[Row] = []
     cache: dict[tuple[str, tuple[str, ...]], dict[str, str] | None] = {}
@@ -339,17 +373,18 @@ def check_findings(case: str, findings: Sequence[Finding], plan: SeedPlan, emu: 
         if f.rule_id not in ("ACC001", "ACC002"):
             continue
         cmd = (f.access or {}).get("simulate_cmd")
-        label = f"{f.rule_id} {safe_inline(f.anchor, 70)}"
         conf = f.confidence
+        check = _check_name(f.rule_id)
         if not cmd:
-            rows.append(Row(case, "simulate", f.rule_id, label, conf, "no simulate line (account or name not literal)", SKIP))
+            rows.append(Row(case, check, f.rule_id, _label(f, None), conf, "no simulate line (account or name not literal)", SKIP))
             continue
         who = _ident_of(cmd)
+        label = _label(f, who)
         seed = plan.find(*who) if who else None
         names = cmd[cmd.index("--action-names") + 1:cmd.index("--resource-arns")]
         if seed is None or not seed.complete:
             why = "not seeded" if seed is None else "; ".join(seed.notes)
-            rows.append(Row(case, "simulate", f.rule_id, label, conf, why, SKIP))
+            rows.append(Row(case, check, f.rule_id, label, conf, why, SKIP))
             continue
         arn = f"arn:aws:iam::{EMULATOR_ACCOUNT}:{seed.kind}/{seed.full_name}"
         key = (arn, tuple(names))
@@ -357,11 +392,11 @@ def check_findings(case: str, findings: Sequence[Finding], plan: SeedPlan, emu: 
             cache[key] = emu.simulate(arn, names)
         decisions = cache[key]
         if decisions is None:
-            rows.append(Row(case, "simulate", f.rule_id, label, conf, "simulate line refused", SKIP))
+            rows.append(Row(case, check, f.rule_id, label, conf, "simulate line refused", SKIP))
             continue
         required, any_of = entry_split(names) if f.rule_id == "ACC001" else ([], list(names))
         result, summary = judge(conf == "confirmed", required, any_of, decisions)
-        rows.append(Row(case, "simulate", f.rule_id, label, conf, summary, result))
+        rows.append(Row(case, check, f.rule_id, label, conf, summary, result))
         if f.rule_id == "ACC001":
             rows.append(_analyzer_row(case, f, seed, names, emu, plan))
     return rows
@@ -377,9 +412,48 @@ def _analyzer_row(case: str, f: Finding, seed: SeedIdentity, names: Sequence[str
     if not docs:
         return Row(case, "analyzer", "ACC001", label, f.confidence, "no seeded identity policy to analyze", SKIP)
     grants = any(emu.grants(d, names) for d in docs)
+    said = "grants" if grants else "no grant"
     if f.confidence != "confirmed":
-        return Row(case, "analyzer", "ACC001", label, f.confidence, "grants" if grants else "no grant", INFO)
-    return Row(case, "analyzer", "ACC001", label, f.confidence, "grants" if grants else "no grant", AGREE if grants else DISAGREE)
+        return Row(case, "analyzer", "ACC001", label, f.confidence, f"{said}; {WOULD_CONFIRM if grants else EMU_DENIED}", INFO)
+    return Row(case, "analyzer", "ACC001", label, f.confidence, said, AGREE if grants else DISAGREE)
+
+
+def check_no_finding(case: str, findings: Sequence[Finding], plan: SeedPlan, emu: Emu) -> list[Row]:
+    """The deny side. Every seeded identity infragraph reports no ACC001 on (as anchor or as the role holding the
+    grant) is simulated against the whole escalation catalog. The emulator must leave every entry incomplete; an
+    entry it allows in full is an escalation infragraph missed, so the row is DISAGREE."""
+    acc001 = [f for f in findings if f.rule_id == "ACC001"]
+    flagged = {f.anchor for f in acc001}
+    holders = {who for f in acc001 if (cmd := (f.access or {}).get("simulate_cmd")) and (who := _ident_of(cmd))}
+    catalog = access.load_escalation()
+    actions = list(dict.fromkeys(a for e in catalog for a in (*e.requires, *e.actions)))
+    step = access._SIM_MAX_ACTIONS  # pyright: ignore[reportPrivateUsage]
+    rows: list[Row] = []
+    for seed in plan.identities:
+        if seed.node in flagged or (seed.kind, seed.full_name) in holders:
+            continue
+        subject = f"{seed.kind} {safe_inline(seed.full_name, 70)}"
+        if not seed.complete:
+            rows.append(Row(case, "no-finding", "ACC001", subject, "no ACC001", "; ".join(seed.notes), SKIP))
+            continue
+        arn = f"arn:aws:iam::{EMULATOR_ACCOUNT}:{seed.kind}/{seed.full_name}"
+        decisions: dict[str, str] = {}
+        for i in range(0, len(actions), step):
+            got = emu.simulate(arn, actions[i:i + step])
+            if got is None:
+                break
+            decisions.update(got)
+        if len(decisions) < len(actions):
+            rows.append(Row(case, "no-finding", "ACC001", subject, "no ACC001", "simulate line refused or incomplete", SKIP))
+            continue
+        allowed = {a for a, d in decisions.items() if d == "allowed"}
+        held = [e.id for e in catalog if set(e.requires) <= allowed and (not e.actions or allowed & set(e.actions))]
+        if held:
+            summary = f"allows {', '.join(held[:3])}{'...' if len(held) > 3 else ''}: infragraph missed it"
+        else:
+            summary = f"denied: no catalog entry complete ({len(allowed)}/{len(decisions)} actions allowed)"
+        rows.append(Row(case, "no-finding", "ACC001", subject, "no ACC001", summary, DISAGREE if held else AGREE))
+    return rows
 
 
 # ---- drift ----
@@ -438,8 +512,24 @@ def render(rows: Sequence[Row]) -> str:
 
 
 def summarize(rows: Sequence[Row]) -> str:
-    counts = {k: sum(1 for r in rows if r.result == k) for k in (AGREE, DISAGREE, INFO, SKIP)}
-    return f"agree {counts[AGREE]}  DISAGREE {counts[DISAGREE]}  info(possible) {counts[INFO]}  skip(not comparable) {counts[SKIP]}"
+    """Each check is tallied on its own: a confirmed ACC001 gets a simulate row and an analyzer row on the same facts,
+    so adding them up would count one finding twice. Possible findings are split by what the emulator answered."""
+    parts: list[str] = []
+    for check in ("simulate", "analyzer", "role-caps", "no-finding", "drift"):
+        mine = [r for r in rows if r.check == check]
+        if mine:
+            parts.append(f"{check}: agree {sum(r.result == AGREE for r in mine)} DISAGREE {sum(r.result == DISAGREE for r in mine)}")
+    possible = []
+    for check in FINDING_CHECKS:
+        mine = [r for r in rows if r.check == check and r.result == INFO]
+        if mine:
+            possible.append(f"{check} {sum(r.emulator.endswith(WOULD_CONFIRM) for r in mine)} would confirm / "
+                            f"{sum(r.emulator.endswith(EMU_DENIED) for r in mine)} denied")
+    if possible:
+        parts.append("possible: " + ", ".join(possible))
+    skips = [r for r in rows if r.result == SKIP]
+    parts.append(f"skip {len(skips)} (confirmed {sum(r.infragraph == 'confirmed' for r in skips)})")
+    return " | ".join(parts)
 
 
 def make_runner(emulator: drift_live.Emulator) -> Runner:
@@ -452,14 +542,15 @@ def make_runner(emulator: drift_live.Emulator) -> Runner:
     return run
 
 
-def run_all(corpus: Path, fixture: Path | None, emu: Emu, endpoint: str, ca: str) -> list[Row]:
+def run_all(corpora: Sequence[Path], fixture: Path | None, emu: Emu, endpoint: str, ca: str) -> list[Row]:
     emu.require_emulator()
     emu.cleanup()
     rows: list[Row] = []
     try:
-        for case in case_dirs(corpus):
+        for case in [c for corpus in corpora for c in case_dirs(corpus)]:
             if (case / "base").exists():
-                continue  # delta cases compare two trees; there is no single account state to seed
+                rows.append(Row(case.name, "case", "-", "-", "-", "not compared: delta case (two trees, no single account state)", SKIP))
+                continue
             with tempfile.TemporaryDirectory() as tmp:
                 db = Path(tmp) / "g.db"
                 sync_root(_tree_root(case), db)
@@ -469,11 +560,13 @@ def run_all(corpus: Path, fixture: Path | None, emu: Emu, endpoint: str, ca: str
                     plan = build_plan(_Graph(conn, set()))
                 finally:
                     conn.close()
-            if not findings:
+            if not findings and not plan.identities:
+                rows.append(Row(case.name, "case", "-", "-", "-", "not compared: nothing to compare (no ACC001/ACC002, no identity)", SKIP))
                 continue
             emu.seed(plan)
             try:
                 rows.extend(check_findings(case.name, findings, plan, emu))
+                rows.extend(check_no_finding(case.name, findings, plan, emu))
             finally:
                 emu.unseed(plan)
         if fixture is not None:
@@ -493,7 +586,8 @@ def run_all(corpus: Path, fixture: Path | None, emu: Emu, endpoint: str, ca: str
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="emulator_smoke", description="infragraph versus the AWS Emulator (see docs/emulator.md)")
-    ap.add_argument("--corpus", type=Path, default=Path("tests/incidents"))
+    ap.add_argument("--corpus", type=Path, action="append", default=None,
+                    help="case directory (repeatable; default tests/incidents and tests/emulator/cases)")
     ap.add_argument("--fixture", type=Path, default=Path("tests/emulator/drift_fixture"))
     ap.add_argument("--endpoint", required=True)
     ap.add_argument("--ca", required=True)
@@ -501,13 +595,23 @@ def main(argv: list[str] | None = None) -> int:
     try:
         emulator = drift_live.emulator_config(args.endpoint, args.ca)
         emu = Emu(make_runner(emulator))
-        rows = run_all(args.corpus, args.fixture, emu, args.endpoint, args.ca)
+        corpora = args.corpus or [Path("tests/incidents"), Path("tests/emulator/cases")]
+        rows = run_all(corpora, args.fixture, emu, args.endpoint, args.ca)
     except (EmulatorError, drift_live.DriftRunError, subprocess.TimeoutExpired, OSError) as exc:
         print(f"emulator smoke: {safe_inline(exc, 400)}", file=sys.stderr)
         return 2
     print(render(rows))
     print(summarize(rows))
-    return 1 if any(r.result == DISAGREE for r in rows) else 0
+    if any(r.result == DISAGREE for r in rows):
+        return 1
+    # a run that compared no finding, or could not compare a confirmed one, is incomplete: never report it as a pass
+    lost = [r for r in rows if r.result == SKIP and r.infragraph == "confirmed"]
+    compared = any(r.result == AGREE and r.check in FINDING_CHECKS for r in rows)
+    if not compared or lost:
+        why = "no finding was compared" if not compared else f"{len(lost)} confirmed finding(s) could not be compared"
+        print(f"emulator smoke: incomplete run, {why}; this is not a pass", file=sys.stderr)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

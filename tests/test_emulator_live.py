@@ -25,6 +25,6 @@ def _have_image() -> bool:
 def test_emulator_smoke_agrees_with_infragraph() -> None:
     if not _have_image():
         pytest.skip(f"docker or image {IMAGE} not available")
-    done = subprocess.run([str(SCRIPT), "--no-build"], capture_output=True, text=True, timeout=900, check=False)
+    done = subprocess.run([str(SCRIPT), "--no-build"], capture_output=True, text=True, timeout=2400, check=False)  # ~15 min over a remote daemon
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-1000:]
     assert "DISAGREE 0" in done.stdout

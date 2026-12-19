@@ -74,7 +74,7 @@ def test_confidence_filter_states_omitted_possible_and_command(capsys, db: Path)
 
 def test_filters_never_change_fail_on_exit_code(capsys, db: Path) -> None:
     unfiltered, _ = _run(capsys, db, "--format", "json", "--fail-on", "low")
-    filtered, _ = _run(capsys, db, "--format", "json", "--fail-on", "low", "--rule", "NOSUCH")
+    filtered, _ = _run(capsys, db, "--format", "json", "--fail-on", "low", "--rule", "EXP001")
     assert unfiltered == 1 and filtered == 1
 
 
@@ -128,3 +128,36 @@ def test_markdown_gaps_section_dedupes_with_settle_commands(db: Path) -> None:
             assert " ".join(cmds[0]) in md
     assert md.count("## Gaps") == 1
     assert md.index("## Confirmed") < md.index("## Gaps") if "## Confirmed" in md else True
+
+
+def test_a_filter_that_hides_everything_does_not_read_as_clean(capsys, db: Path) -> None:
+    _, md = _run(capsys, db, "--rule", "EXP001")
+    assert "No findings." not in md
+    assert "No findings shown" in md and "omitted by filters" in md
+    _, unfiltered = _run(capsys, db)
+    assert "No findings" not in unfiltered
+
+
+def test_an_unknown_rule_id_is_an_error(capsys, db: Path) -> None:
+    with pytest.raises(SystemExit):
+        main(["exposure", "--db", str(db), "--quiet", "--rule", "NOPE"])
+    assert "NOPE" in capsys.readouterr().err
+
+
+def test_query_accepts_quiet_like_sync_and_exposure(capsys, db: Path) -> None:
+    assert main(["query", "--db", str(db), "--quiet", "--kind", "resource"]) == 0
+
+
+def test_markdown_says_when_the_workload_itself_lacks_a_capability(capsys, tmp_path: Path) -> None:
+    """tg_account: the dev role reaches prod-admin, which can rewrite trust policies; dev-app itself cannot."""
+    from infragraph_slicer.replay import _tree_root  # pyright: ignore[reportPrivateUsage]
+    out = tmp_path / "g.db"
+    sync_root(_tree_root(Path(__file__).parent / "incidents" / "tg_account"), out)
+    capsys.readouterr()
+    _, js = _run(capsys, out, "--format", "json", "--rule", "ACC002")
+    lacking = [c["what"] for f in json.loads(js)["findings"] for c in (f.get("access") or {}).get("capabilities", []) if c["lacking"]]
+    assert lacking
+    _, md = _run(capsys, out, "--rule", "ACC002")
+    marked = [ln for ln in md.splitlines() if "(the workload's own identity lacks this)" in ln]
+    assert marked
+    assert all(ln.split("] ", 1)[1].split(" (", 1)[0] in lacking for ln in marked)

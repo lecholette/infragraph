@@ -175,6 +175,7 @@ def _add_query_parser(subparsers: argparse._SubParsersAction) -> None:
     q.add_argument("--refs-to", dest="refs_to", default=None, metavar="ID")
     q.add_argument("--refs-from", dest="refs_from", default=None, metavar="ID")
     q.add_argument("--depth", type=int, default=1)
+    _add_quiet_argument(q)  # accepted like on sync/exposure; query prints no progress
     q.add_argument("--count", action="store_true")
     q.add_argument("--format", choices=("markdown", "ids", "json"), default="markdown")
     s = subparsers.add_parser(
@@ -308,6 +309,13 @@ def _add_delta_parser(subparsers: argparse._SubParsersAction) -> None:
     )
 
 
+def _rule_id(text: str) -> str:
+    from infragraph_slicer.exposure import _RULES  # pyright: ignore[reportPrivateUsage]
+    if text.upper() not in _RULES:
+        raise argparse.ArgumentTypeError(f"unknown rule id {safe_inline(text)} (known: {', '.join(_RULES)})")
+    return text.upper()
+
+
 def _positive_int(text: str) -> int:
     try:
         value = int(text)
@@ -369,7 +377,7 @@ def _add_exposure_parser(subparsers: argparse._SubParsersAction) -> None:
         help="show only this confidence; the output states how many were left out (possible ones are unresolved, not safe)",
     )
     exposure_parser.add_argument(
-        "--rule", action="append", default=None, metavar="RULE", help="show only this rule id (repeatable)",
+        "--rule", action="append", type=_rule_id, default=None, metavar="RULE", help="show only this rule id (repeatable)",
     )
     exposure_parser.add_argument(
         "--anchor", action="append", default=None, metavar="ANCHOR", help="show only this anchor (repeatable)",

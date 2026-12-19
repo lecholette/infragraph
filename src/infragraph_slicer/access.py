@@ -2209,7 +2209,7 @@ def _with_link_possible(res: "Acc002Result") -> "Acc002Result":
 def _cap_hop(cap: Capability, who: str, fallback: "NodeRecord") -> HopSpec:
     g = cap.grant
     node, file, line = (g.node_id, g.file, g.line) if g else (fallback.id, fallback.file, fallback.start_line)
-    return HopSpec(node, file, line, f"{safe_inline(who, 120)} can [{cap.tier}] {cap.what}" + (" (possible)" if cap.possible else ""))
+    return HopSpec(node, file, line, f"{safe_inline(who, 120)} can [{cap.tier}] {cap.what}" + (" (possible)" if cap.possible else "") + (" (the workload's own identity lacks this)" if cap.lacking else ""))
 
 
 def acc002_results(graph: "_Graph") -> list[Acc002Result]:

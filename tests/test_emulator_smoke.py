@@ -82,9 +82,9 @@ def test_judge_confirmed_needs_every_required_and_one_other() -> None:
 
 def test_judge_possible_never_disagrees_but_says_what_the_emulator_thinks() -> None:
     res, text = es.judge(False, [], ["iam:PutRolePolicy"], {"iam:PutRolePolicy": "implicitDeny"})
-    assert res == es.INFO and "would confirm" not in text
+    assert res == es.INFO and text.endswith(es.EMU_DENIED) and "would confirm" not in text
     res, text = es.judge(False, [], ["iam:PutRolePolicy"], {"iam:PutRolePolicy": "allowed"})
-    assert res == es.INFO and "would confirm" in text
+    assert res == es.INFO and text.endswith(es.WOULD_CONFIRM)
 
 
 def test_entry_split_finds_requires_for_the_passrole_entry() -> None:
@@ -190,6 +190,8 @@ def test_exit_status_is_nonzero_only_on_disagreement(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(es, "run_all", lambda *a, **k: rows)
     monkeypatch.setattr(es, "make_runner", lambda e: Fake())
     args = ["--endpoint", "https://127.0.0.1:9297", "--ca", str(ca)]
+    assert es.main(args) == 2  # a confirmed finding was skipped: incomplete, not a pass
+    rows.pop()
     assert es.main(args) == 0
     rows.append(es.Row("c", "simulate", "ACC001", "s", "confirmed", "e", es.DISAGREE))
     assert es.main(args) == 1
@@ -251,3 +253,127 @@ resource "aws_iam_role_policy_attachment" "att" {
     fake = Fake()
     es.Emu(fake).unseed(plan)
     assert fake.verbs() == ["delete-role-policy", "detach-role-policy", "delete-role", "delete-policy"]
+
+
+def _row(conf: str, result: str, case: str = "c", subject: str = "s") -> es.Row:
+    return es.Row(case, "simulate", "ACC001", subject, conf, "e", result)
+
+
+def _main_with(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rows: list[es.Row]) -> int:
+    ca = tmp_path / "ca.pem"
+    ca.write_text("x")
+    monkeypatch.setattr(es, "run_all", lambda *a, **k: rows)
+    monkeypatch.setattr(es, "make_runner", lambda e: Fake())
+    return es.main(["--endpoint", "https://127.0.0.1:9297", "--ca", str(ca)])
+
+
+def test_a_run_that_compared_nothing_is_not_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    assert _main_with(monkeypatch, tmp_path, []) == 2
+    assert _main_with(monkeypatch, tmp_path, [_row("confirmed", es.SKIP)]) == 2
+    assert _main_with(monkeypatch, tmp_path, [_row("possible", es.INFO)]) == 2
+
+
+def test_a_skipped_confirmed_finding_is_not_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    assert _main_with(monkeypatch, tmp_path, [_row("confirmed", es.AGREE), _row("confirmed", es.SKIP)]) == 2
+    assert _main_with(monkeypatch, tmp_path, [_row("confirmed", es.AGREE), _row("possible", es.SKIP)]) == 0
+
+
+def test_a_disagreement_still_wins_over_the_incomplete_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    assert _main_with(monkeypatch, tmp_path, [_row("confirmed", es.DISAGREE), _row("confirmed", es.SKIP)]) == 1
+
+
+def test_summary_tallies_each_check_separately_and_splits_possible_by_the_emulators_answer() -> None:
+    rows = [
+        es.Row("c", "simulate", "ACC001", "x", "confirmed", "allowed 3/3", es.AGREE),
+        es.Row("c", "analyzer", "ACC001", "x", "confirmed", "grants", es.AGREE),
+        es.Row("c", "simulate", "ACC001", "y", "possible", "allowed 3/3; " + es.WOULD_CONFIRM, es.INFO),
+        es.Row("c", "simulate", "ACC001", "z", "possible", "allowed 0/3; " + es.EMU_DENIED, es.INFO),
+        es.Row("c", "analyzer", "ACC001", "z", "possible", "no grant; " + es.EMU_DENIED, es.INFO),
+        es.Row("c", "no-finding", "ACC001", "role n", "no ACC001", "denied", es.AGREE),
+    ]
+    out = es.summarize(rows)
+    assert "simulate: agree 1 DISAGREE 0" in out and "analyzer: agree 1 DISAGREE 0" in out
+    assert "no-finding: agree 1 DISAGREE 0" in out
+    assert "simulate 1 would confirm / 1 denied" in out and "analyzer 0 would confirm / 1 denied" in out
+    assert "info" not in out  # no neutral bucket
+
+
+def test_only_finding_comparisons_count_as_compared(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    drift_only = [es.Row("drift_fixture", "drift", "-", "s", "all match", "exit 0", es.AGREE),
+                  es.Row("c", "no-finding", "ACC001", "role n", "no ACC001", "denied", es.AGREE)]
+    assert _main_with(monkeypatch, tmp_path, drift_only) == 2
+    assert _main_with(monkeypatch, tmp_path, [*drift_only, es.Row("c", "role-caps", "ACC002", "s", "confirmed", "e", es.AGREE)]) == 0
+
+
+def test_cases_that_were_not_compared_are_listed_as_skips(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus"
+    (corpus / "plain").mkdir(parents=True)
+    (corpus / "plain" / "main.tf").write_text(ACCT)
+    (corpus / "plain" / "expect.json").write_text("{}")
+    (corpus / "delta" / "base").mkdir(parents=True)
+    (corpus / "delta" / "head").mkdir(parents=True)
+    (corpus / "delta" / "expect.json").write_text("{}")
+    (corpus / "delta" / "base" / "main.tf").write_text(ACCT)
+    (corpus / "delta" / "head" / "main.tf").write_text(ACCT)
+    rows = es.run_all([corpus], None, es.Emu(Fake()), "https://127.0.0.1:9297", "x")
+    skips = {r.case: r.emulator for r in rows if r.check == "case"}
+    assert "plain" in skips and "delta" in skips
+    assert "two trees" in skips["delta"] and "nothing to compare" in skips["plain"]
+
+
+NEAR_MISS = Path(__file__).parent / "emulator" / "cases"
+
+
+def test_near_miss_case_holds_no_acc001_for_the_scoped_roles(tmp_path: Path) -> None:
+    """The premise of the deny rows: infragraph itself reports no ACC001 on these roles (replay expect.json)."""
+    from infragraph_slicer.cli import main
+    assert main(["replay", str(NEAR_MISS)]) == 0
+
+
+def test_an_identity_with_no_acc001_must_be_denied_by_the_emulator() -> None:
+    rows = es.run_all([NEAR_MISS], None, es.Emu(Fake()), "https://127.0.0.1:9297", "x")
+    neg = {r.subject: r for r in rows if r.check == "no-finding"}
+    assert {"role ig-near-passrole", "role ig-near-launch"} <= set(neg)
+    assert all(r.result == es.AGREE and r.infragraph == "no ACC001" for r in neg.values())
+    assert "role ig-near-denied" not in neg  # infragraph reports (possible) ACC001 there: compared as a finding
+
+
+def test_an_infragraph_false_negative_shows_as_disagree() -> None:
+    """If the emulator lets a role with no ACC001 finish an escalation entry, infragraph missed it."""
+    fake = Fake(decisions={"iam:PassRole": "allowed", "lambda:CreateFunction": "allowed"})
+    rows = es.run_all([NEAR_MISS], None, es.Emu(fake), "https://127.0.0.1:9297", "x")
+    bad = [r for r in rows if r.check == "no-finding" and r.result == es.DISAGREE]
+    assert bad and all("ESC-PASSROLE-COMPUTE" in r.emulator for r in bad)
+
+
+def test_acc002_rows_name_the_verified_role_and_say_the_hop_is_not_tested(tmp_path: Path) -> None:
+    from infragraph_slicer.exposure import Finding
+    plan = es.SeedPlan(identities=[es.SeedIdentity("role", "admin", "/", inline={"p": "{}"})])
+    cmd = ["aws", "iam", "simulate-principal-policy", "--policy-source-arn", "arn:aws:iam::111122223333:role/admin",
+           "--action-names", "iam:PutRolePolicy", "--resource-arns", "*"]
+    f = Finding("ACC002", "high", "t", "aws_lambda_function.fn", [], "r", access={"simulate_cmd": cmd})
+    rows = es.check_findings("c", [f], plan, es.Emu(Fake(decisions={"iam:PutRolePolicy": "allowed"})))
+    assert [r.check for r in rows] == ["role-caps"]
+    assert "role/admin" in rows[0].subject and "hop not tested" in rows[0].subject
+
+
+def test_a_role_flagged_only_through_another_holder_gets_no_deny_row(tmp_path: Path) -> None:
+    """oidc_ci_reaches_admin: ACC001 is anchored on `ci`, but the grant is held by `admin`. `ci` holds nothing itself,
+    so a deny row for it would claim infragraph said "no ACC001" when it reported one."""
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "c").symlink_to(Path(__file__).parent / "incidents" / "oidc_ci_reaches_admin")
+    rows = es.run_all([corpus], None, es.Emu(Fake()), "https://127.0.0.1:9297", "x")
+    assert not [r for r in rows if r.check == "no-finding" and r.subject == "role ci"]
+
+
+def test_aws_managed_documents_and_analyzer_verdicts_are_asked_once() -> None:
+    fake = Fake()
+    emu = es.Emu(fake)
+    for _ in range(3):
+        emu.managed_doc("arn:aws:iam::aws:policy/AdministratorAccess")
+        emu.grants('{"Version": "2012-10-17"}', ["iam:PutRolePolicy"])
+    assert fake.verbs().count("get-policy") == 1 and fake.verbs().count("check-access-not-granted") == 1
+    emu.managed_doc("arn:aws:iam::000000000000:policy/mine")
+    emu.managed_doc("arn:aws:iam::000000000000:policy/mine")
+    assert fake.verbs().count("get-policy") == 3  # customer policies are re-seeded per case: never cached
