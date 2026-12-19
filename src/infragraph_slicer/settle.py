@@ -123,8 +123,34 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+_CONTEXT_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9:/._-]{0,127}", re.ASCII)
+SIMULATE_NOTE = ("simulate; implicitDeny with MissingContextValues is unresolved (supply the key), not denied; "
+                 "`infragraph-slicer settle-simulate <output.json>` reads the result")
+
+
+def simulate_step(on: str, sim: tuple[str, ...], keys: Iterable[str]) -> Step:
+    """The simulate line with one --context-entries placeholder per Condition key of the granting statement. A key that
+    is not a plain condition key name is left out and said so, never put into the argv."""
+    good: list[str] = []
+    bad = 0
+    for key in dict.fromkeys(keys):
+        if _CONTEXT_KEY_RE.fullmatch(key):
+            good.append(f"ContextKeyName={key},ContextKeyValues=<value>,ContextKeyType=string")
+        else:
+            bad += 1
+    cmd = (*sim, "--context-entries", *good) if good else sim
+    note = SIMULATE_NOTE if good or not bad else "simulate"
+    if good:
+        note += "; replace each <value> with the request context you want to test"
+    if bad:
+        note += f"; {bad} condition key(s) are not a plain condition key name and are left out (see the statement)"
+    return command(on, cmd, note)
+
+
 def _step_for(label: str, ref: str, finding: Any) -> Step | None:
-    sim = tuple((getattr(finding, "access", None) or {}).get("simulate_cmd") or ())
+    access = getattr(finding, "access", None) or {}
+    sim = tuple(access.get("simulate_cmd") or ())
+    keys = tuple(access.get("condition_keys") or ())
     if label == "tg-get-env":
         return Step(INPUT, ref, text=f"{ref} comes from get_env(...): re-run sync with --tg-env NAME=VALUE (NAME is in the stack's get_env call; "
                                      f"`show` on the stack's var prints the input line)")
@@ -194,11 +220,11 @@ def _step_for(label: str, ref: str, finding: Any) -> Step | None:
                                                          "list it with the service's list API")
     if label == "scope":
         if sim:
-            return command("condition or scope", sim, "simulate; supply a --context-entries value for each condition key")
+            return simulate_step("condition or scope", sim, keys)
         return none("condition or scope", "a Condition narrows the grant and no read-only command evaluates a condition without request context")
     if label == "credential":
         if sim:
-            return command("stored credential read", sim, "simulate; supply a --context-entries value for each condition key")
+            return simulate_step("stored credential read", sim, keys)
         return none("stored credential read", "whether the role may read the stored credential depends on a grant not proven here")
     if label == "repeat":
         return none("repeat expansion", "the for_each or count behind this resource does not resolve or is over the expansion budget; "

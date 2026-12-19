@@ -85,11 +85,11 @@ def test_from_extra_admin_is_drift_exit_1(tmp_path, tree, capsys):
 def test_json_schema_keys_are_stable(tmp_path, tree, capsys):
     rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, snap(role()))), "--json"], capsys)
     p = json.loads(out)
-    assert sorted(p) == ["account", "controls", "exit", "incomplete", "items", "rules", "schema", "snapshot", "summary", "unattributed", "unplaced"]
+    assert sorted(p) == ["account", "controls", "exit", "incomplete", "items", "live_only_classes", "needs_a_look", "rules", "schema", "snapshot", "summary", "unattributed", "unplaced"]
     assert p["schema"] == 1 and p["snapshot"] == {"origin": "file"}
     assert sorted(p["summary"]["role"]) == ["code_only", "drift", "live_only", "match", "unresolved"]
     assert p["summary"]["role"]["match"] == 1
-    assert all(sorted(i) == ["detail", "facet", "kind", "name", "status"] for i in p["items"])
+    assert all(sorted(i) == ["detail", "facet", "kind", "name", "status"] for i in p["items"])  # "class" appears only on live-only identities
     assert all(sorted(c) == ["identity", "live", "relation", "rule", "source"] for c in p["controls"])
     assert out == json.dumps(p, separators=(",", ":"), sort_keys=True) + "\n"
 
@@ -363,3 +363,92 @@ def test_default_drift_still_strips_endpoint_and_keeps_real_env(tmp_path, tree, 
     rc, _, _ = drift([str(tree), "--account", ACCT, "--out", str(tmp_path / "o")], capsys)
     last = json.loads((tmp_path / "calls.log").read_text().splitlines()[-1])
     assert rc in (0, 1) and "AWS_ENDPOINT_URL" not in last["env"] and last["vals"] == {"AWS_PROFILE": "audit"}
+
+
+SSO = "AWSReservedSSO_Admin_0123456789abcdef"
+SLR = "AWSServiceRoleForSupport"
+ESCALATE = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "iam:PutRolePolicy", "Resource": "*"}]}
+
+
+def _with_path(r: dict[str, Any], path: str) -> dict[str, Any]:
+    r["Path"] = path
+    r["Arn"] = f"arn:aws:iam::{ACCT}:role{path}{r['RoleName']}"
+    return r
+
+
+def _sso_by_name(name: str) -> dict[str, Any]:
+    """A role in path / that only the name and the Identity Center SAML trust mark as reserved."""
+    r = role(name, attached=())
+    saml = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Federated": f"arn:aws:iam::{ACCT}:saml-provider/AWSSSO_0123abcd_DO_NOT_DELETE"},
+                                                     "Action": "sts:AssumeRoleWithSAML"}]}
+    r["AssumeRolePolicyDocument"] = urllib.parse.quote(json.dumps(saml))
+    return r
+
+
+def classed(tmp_path, tree, capsys, *extra_roles):
+    raw = snap(role(), *extra_roles)
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, raw)), "--json"], capsys)
+    return rc, json.loads(out)
+
+
+def test_reserved_and_service_linked_live_only_roles_are_classed_and_do_not_drive_exit_1(tmp_path, tree, capsys):
+    rc, p = classed(tmp_path, tree, capsys,
+                    _with_path(role(SSO, attached=()), "/aws-reserved/sso.amazonaws.com/"),
+                    _with_path(role("ByNameOnly", attached=()), "/aws-reserved/sso.amazonaws.com/us-west-2/"),
+                    _with_path(role(SLR, attached=()), "/aws-service-role/support.amazonaws.com/"),
+                    _sso_by_name("AWSReservedSSO_Other_1"))
+    assert p["live_only_classes"] == {"aws-reserved": 3, "service-linked": 1, "not-in-code": 0}
+    by = {i["name"]: i.get("class") for i in p["items"] if i["facet"] == "identity" and i["status"] == "live-only"}
+    assert by == {SSO: "aws-reserved", "ByNameOnly": "aws-reserved", SLR: "service-linked", "AWSReservedSSO_Other_1": "aws-reserved"}
+    assert rc == 0 and p["exit"] == 0 and p["needs_a_look"] == []
+    assert p["summary"]["role"]["live_only"] == 4  # nothing hidden: JSON keeps every identity
+
+
+def test_not_in_code_live_only_still_exits_1_and_escalation_leads_the_look_list(tmp_path, tree, capsys):
+    rc, p = classed(tmp_path, tree, capsys, role("plain", attached=()), role("ops", attached=(), inline={"p": ESCALATE}))
+    assert rc == 1 and p["live_only_classes"]["not-in-code"] == 2
+    look = {(n["kind"], n["name"]): n["why"] for n in p["needs_a_look"]}
+    assert ("role", "ops") in look and "escalat" in look[("role", "ops")]
+    assert ("role", "plain") not in look  # live-only without escalation stays counted and keeps exit 1, but is not in the look list
+
+
+def test_reserved_role_that_escalates_live_still_fails_the_control(tmp_path, tree, capsys):
+    rc, p = classed(tmp_path, tree, capsys, _with_path(role(SSO, attached=(), inline={"p": ESCALATE}), "/aws-reserved/sso.amazonaws.com/"))
+    assert rc == 1 and any(c["rule"] == "ACC001" and c["live"] == "fails" for c in p["controls"])
+    assert any(n["name"] == SSO for n in p["needs_a_look"])
+
+
+def test_drifted_identity_is_in_the_look_list(tmp_path, tree, capsys):
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, snap(role(attached=(RO, ADMIN))))), "--json"], capsys)
+    p = json.loads(out)
+    assert rc == 1 and [(n["kind"], n["name"]) for n in p["needs_a_look"]] == [("role", "app")]
+
+
+def test_markdown_leads_with_needs_a_look_and_lists_reserved_in_their_own_section(tmp_path, tree, capsys):
+    raw = snap(role(), _with_path(role(SSO, attached=()), "/aws-reserved/sso.amazonaws.com/"),
+               _with_path(role(SLR, attached=()), "/aws-service-role/support.amazonaws.com/"), role("ops", attached=(), inline={"p": ESCALATE}))
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, raw))], capsys)
+    assert rc == 1
+    assert out.index("## Needs a look") < out.index("## Summary") < out.index("## AWS-managed live-only")
+    section = out[out.index("## AWS-managed live-only"):]
+    assert SSO in section and SLR in section and "aws-reserved 1" in out and "service-linked 1" in out and "not-in-code 1" in out
+    assert SSO not in out[:out.index("## AWS-managed live-only")].split("## Items that are not a match")[-1]  # not repeated among the items
+
+
+def test_markdown_with_only_reserved_live_only_says_no_drift(tmp_path, tree, capsys):
+    raw = snap(role(), _with_path(role(SSO, attached=()), "/aws-reserved/sso.amazonaws.com/"))
+    rc, out, _ = drift([str(tree), "--from", str(write(tmp_path, raw))], capsys)
+    assert rc == 0 and "no drift found" in out and "Needs a look\n\nNothing." in out
+
+
+def test_live_run_through_the_fake_aws_classes_live_only_roles(tmp_path, tree, capsys, fake):
+    configure, _calls = fake
+    configure(snap(role(), _with_path(role(SSO, attached=()), "/aws-reserved/sso.amazonaws.com/")))
+    rc, out, _ = drift([str(tree), "--account", ACCT, "--out", str(tmp_path / "o"), "--json"], capsys)
+    assert rc == 0 and json.loads(out)["live_only_classes"]["aws-reserved"] == 1
+
+
+def test_a_role_that_only_borrows_the_reserved_name_is_not_exempt(tmp_path, tree, capsys):
+    """The name is free for anyone to pick: without the path or the Identity Center SAML trust it is not-in-code and drives exit 1."""
+    rc, p = classed(tmp_path, tree, capsys, role("AWSReservedSSO_Admin_deadbeef", attached=()))
+    assert rc == 1 and p["live_only_classes"] == {"aws-reserved": 0, "service-linked": 0, "not-in-code": 1}

@@ -55,8 +55,10 @@ def report_payload(report: DriftReport, origin: str) -> dict[str, Any]:
         "snapshot": {"origin": origin},
         "incomplete": report.incomplete,
         "summary": summary,
-        "items": [{"kind": i.kind, "name": i.name, "facet": i.facet, "status": i.status, "detail": i.detail}
-                  for i in report.items],
+        "items": [{"kind": i.kind, "name": i.name, "facet": i.facet, "status": i.status, "detail": i.detail,
+                   **({"class": i.live_class} if i.live_class else {})} for i in report.items],
+        "live_only_classes": report.live_only_classes(),
+        "needs_a_look": [{"kind": k, "name": n, "why": w} for k, n, w in report.needs_a_look],
         "controls": [{"rule": c.rule, "identity": c.identity, "live": c.live, "source": c.source, "relation": c.relation}
                      for c in report.controls],
         "rules": report.rules,
@@ -75,9 +77,14 @@ def render_markdown(report: DriftReport, origin: str) -> str:
     lines = [f"# Drift: account {s(report.account)} ({origin} snapshot)", ""]
     verdict = {0: "no drift found", 3: "UNKNOWN: a live policy could not be read"}.get(report.exit_code, "DRIFT FOUND")
     lines.append(f"Result: {verdict}." + (" INCOMPLETE: some values are unresolved, code-only or unplaced; that is not a clean bill." if report.incomplete else ""))
+    look = report.needs_a_look
+    lines += ["", "## Needs a look", ""]
+    lines += [f"- {s(k)} {s(n)}: {s(w)}" for k, n, w in look] if look else ["Nothing."]
+    classes = report.live_only_classes()
     lines += ["", "## Summary", "", "| kind | match | drift | live-only | code-only | unresolved |", "|---|---|---|---|---|---|"]
     for kind, row in report.summary().items():
         lines.append(f"| {kind} | " + " | ".join(str(row[x]) for x in ("match", "drift", "live-only", "code-only", "unresolved")) + " |")
+    lines += ["", "Live-only identities by class: " + ", ".join(f"{c} {classes[c]}" for c in drift.LIVE_CLASSES) + "."]
     lines += ["", "## Controls (ACC001 self-escalation, ACC002 workload credentials)", ""]
     for rule in drift.CONTROL_RULES:
         r = report.rules.get(rule, {"live": "holds", "relation": "same"})
@@ -87,12 +94,16 @@ def render_markdown(report: DriftReport, origin: str) -> str:
         lines.append("")
         for c in bad:
             lines.append(f"  - {s(c.rule)} {s(c.identity)}: live {s(c.live)}, source {s(c.source)} ({s(c.relation)})")
-    notable = [i for i in report.items if i.status != "match"]
+    notable = [i for i in report.items if i.status != "match" and not i.managed_live_only]
     lines += ["", "## Items that are not a match", ""]
     if not notable:
         lines.append("None.")
     for i in notable:
         lines.append(f"- {s(i.status)} {s(i.kind)} {s(i.name)} [{s(i.facet)}] {s(i.detail)}".rstrip())
+    managed = [i for i in report.items if i.managed_live_only]
+    if managed:
+        lines += ["", "## AWS-managed live-only (reserved or service-linked; AWS creates these, they do not drive the exit code)", ""]
+        lines += [f"- {s(i.live_class)} {s(i.kind)} {s(i.name)}" for i in managed]
     if report.unplaced:
         lines += ["", "## Unplaced source identities (account or name unresolved)", ""]
         lines += [f"- {s(k)} {s(n)}" for k, n in report.unplaced]

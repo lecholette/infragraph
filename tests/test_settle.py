@@ -209,3 +209,58 @@ def test_corpus_every_possible_group_has_a_settle_line():
 def test_a_way_to_settle_is_listed_before_a_statement_that_there_is_none():
     steps = _settled("service principal without aws:SourceArn/aws:SourceAccount scoping; aws_s3_bucket.b.arn is known after apply")
     assert [s.kind for s in steps] == [settle.COMMAND, settle.NONE]
+
+
+SIM = ("aws", "iam", "simulate-principal-policy", "--policy-source-arn", "arn:aws:iam::111122223333:role/r",
+       "--action-names", "iam:PutRolePolicy", "--resource-arns", "*")
+
+
+def _scoped(keys):
+    f = _mk("condition or scope not proven")
+    f.access = {"simulate_cmd": list(SIM), "condition_keys": list(keys)}
+    settle.complete(f)
+    return f.settle[0]
+
+
+def test_simulate_line_adds_a_context_entry_per_condition_key():
+    step = _scoped(["aws:sourceip", "aws:PrincipalTag/team"])
+    assert step.cmd[:len(SIM)] == SIM
+    tail = step.cmd[len(SIM):]
+    assert tail[0] == "--context-entries" and len(tail) == 3
+    assert tail[1] == "ContextKeyName=aws:sourceip,ContextKeyValues=<value>,ContextKeyType=string"
+    assert tail[2].startswith("ContextKeyName=aws:PrincipalTag/team,")
+    assert "implicitDeny" in step.text and "MissingContextValues" in step.text and "unresolved" in step.text
+    assert "settle-simulate" in step.text
+
+
+def test_simulate_line_without_condition_keys_is_unchanged():
+    step = _scoped([])
+    assert step.cmd == SIM and "--context-entries" not in step.cmd
+
+
+def test_hostile_condition_key_never_reaches_the_command():
+    step = _scoped(["aws:sourceip", "x; rm -rf /", "$(id)", "-evil"])
+    assert not any("rm" in a or "$(" in a for a in step.cmd)
+    assert sum(a.startswith("ContextKeyName=") for a in step.cmd) == 1
+    assert "not a plain condition key" in step.text
+
+
+def test_acc001_through_a_conditioned_grant_carries_the_condition_keys(tmp_path):
+    tf = ('provider "aws" {\n  allowed_account_ids = ["111122223333"]\n}\n'
+          'resource "aws_iam_role" "a" {\n  name = "svc-a"\n  assume_role_policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", '
+          'Principal={Service="ec2.amazonaws.com"}, Action="sts:AssumeRole"}]})\n}\n'
+          'resource "aws_iam_role_policy" "p" {\n  role = aws_iam_role.a.id\n  policy = jsonencode({Version="2012-10-17", Statement=[{Effect="Allow", '
+          'Action=["iam:PutRolePolicy"], Resource="*", Condition={StringEquals={"aws:RequestedRegion"="us-east-1"}}}]})\n}\n')
+    root = tmp_path / "t"
+    root.mkdir()
+    (root / "main.tf").write_text(tf)
+    db = tmp_path / "g.db"
+    sync_root(root, db)
+    conn = store.connect(db)
+    try:
+        fs = [f for f in evaluate(conn).findings if f.rule_id == "ACC001" and f.anchor == "aws_iam_role.a"]
+    finally:
+        conn.close()
+    assert fs
+    keys = {k for f in fs for k in (f.access or {}).get("condition_keys", ())}
+    assert keys == {"aws:requestedregion"}

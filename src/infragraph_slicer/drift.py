@@ -18,6 +18,10 @@ from .live_model import LiveIdentity, LivePolicyDoc, LiveSnapshot
 
 MATCH, DRIFT, LIVE_ONLY, CODE_ONLY, UNRESOLVED = "match", "drift", "live-only", "code-only", "unresolved"
 KINDS = ("role", "user", "group", "policy")
+# live-only identities, by what they are: AWS creates the first two, so they are listed apart and do not by themselves drive exit 1
+AWS_RESERVED, SERVICE_LINKED, NOT_IN_CODE = "aws-reserved", "service-linked", "not-in-code"
+LIVE_CLASSES = (AWS_RESERVED, SERVICE_LINKED, NOT_IN_CODE)
+_SSO_SAML = re.compile(r"^arn:aws[a-z-]*:iam::\d{12}:saml-provider/AWSSSO_[0-9a-f]+_DO_NOT_DELETE$")
 CONTROL_RULES = ("ACC001", "ACC002")
 _ARN_TAIL = re.compile(r"^arn:[^:]*:iam::")
 _UNRESOLVED_FLAGS = (
@@ -318,6 +322,20 @@ def source_view(graph: _Graph, account: str) -> SourceView:
 
 # ---- comparison ----
 
+def live_class(path: str, name: str, trust: LivePolicyDoc | None) -> str:
+    """What a live-only identity is. The path decides (/aws-reserved/ for Identity Center roles, /aws-service-role/ for
+    service-linked roles); a bare AWSReservedSSO_ name counts only when the role also trusts the Identity Center SAML
+    provider, because a name anyone can pick must never move an identity out of the exit code."""
+    if path.startswith("/aws-service-role/"):
+        return SERVICE_LINKED
+    if path.startswith("/aws-reserved/"):
+        return AWS_RESERVED
+    if name.startswith("AWSReservedSSO_") and trust is not None and trust.parsed and any(
+            kind == "Federated" and _SSO_SAML.fullmatch(value) for st in trust.statements for kind, value in st.principals):
+        return AWS_RESERVED
+    return NOT_IN_CODE
+
+
 @dataclass(frozen=True)
 class Item:
     kind: str
@@ -326,6 +344,11 @@ class Item:
     status: str
     detail: str = ""
     live_unknown: bool = False  # the live side could not be read: the state of the account is unknown
+    live_class: str = ""  # live-only identities only: aws-reserved | service-linked | not-in-code
+
+    @property
+    def managed_live_only(self) -> bool:
+        return self.facet == "identity" and self.status == LIVE_ONLY and self.live_class in (AWS_RESERVED, SERVICE_LINKED)
 
 
 @dataclass(frozen=True)
@@ -358,9 +381,41 @@ class DriftReport:
         return bool(self.unplaced) or any(it.status in (UNRESOLVED, CODE_ONLY) for it in self.items) or any(
             c.relation == "unresolved" for c in self.controls)
 
+    def live_only_classes(self) -> dict[str, int]:
+        out = {c: 0 for c in LIVE_CLASSES}
+        for it in self.items:
+            if it.facet == "identity" and it.status == LIVE_ONLY:
+                out[it.live_class or NOT_IN_CODE] += 1
+        return out
+
+    @property
+    def needs_a_look(self) -> list[tuple[str, str, str]]:
+        """(kind, name, why): drifted identities, not-in-code live-only identities that can escalate, and anything whose
+        live ACC001/ACC002 control fails. AWS-reserved and service-linked identities appear only through a failing control."""
+        why: dict[tuple[str, str], list[str]] = {}
+        facets: dict[tuple[str, str], list[str]] = {}
+        for it in self.items:
+            if it.facet != "identity" and it.status in (DRIFT, LIVE_ONLY, CODE_ONLY, UNRESOLVED):
+                facets.setdefault((it.kind, it.name), []).append(it.facet)
+        failing = {c.identity: c for c in self.controls if c.live == "fails"}
+        for it in self.items:
+            key = (it.kind, it.name)
+            if it.facet != "identity":
+                continue
+            if it.status == DRIFT:
+                why.setdefault(key, []).append("drifted: " + ", ".join(facets.get(key, ["see items"])[:6]))
+            elif it.status == LIVE_ONLY and it.live_class == NOT_IN_CODE and f"{it.kind}:{it.name}" in failing:
+                why.setdefault(key, []).append("live-only, not in this code, and can escalate privileges (ACC001 fails live)")
+        for label, c in failing.items():
+            kind, _, name = label.partition(":")
+            if (kind, name) in why and c.rule == "ACC001" and any("escalate" in w for w in why[(kind, name)]):
+                continue
+            why.setdefault((kind, name), []).append(f"{c.rule} fails live ({'can escalate privileges' if c.rule == 'ACC001' else 'workload reaches broader credentials'})")
+        return sorted((k, n, "; ".join(w)) for (k, n), w in why.items())
+
     @property
     def exit_code(self) -> int:
-        if any(it.facet == "identity" and it.status in (DRIFT, LIVE_ONLY) for it in self.items):
+        if any(it.facet == "identity" and (it.status == DRIFT or (it.status == LIVE_ONLY and not it.managed_live_only)) for it in self.items):
             return 1
         if any(c.live == "fails" and c.source != "fails" for c in self.controls) or any(c.relation == "differs" for c in self.controls):
             return 1
@@ -440,7 +495,8 @@ def compare(view: SourceView, snapshot: LiveSnapshot) -> list[Item]:
             out.append(Item(kind, name, "identity", CODE_ONLY, "in code, absent live"))
         elif src is None:
             note = f" ({len(view.unplaced)} source identity(ies) could not be placed in an account)" if view.unplaced else ""
-            out.append(Item(kind, name, "identity", LIVE_ONLY, "present live, absent in code" + note))
+            out.append(Item(kind, name, "identity", LIVE_ONLY, "present live, absent in code" + note,
+                            live_class=live_class(live.path, live.name, live.trust)))
         else:
             facets = _compare_identity(src, live)
             out.append(Item(kind, name, "identity", _rollup(facets)))
@@ -451,7 +507,8 @@ def compare(view: SourceView, snapshot: LiveSnapshot) -> list[Item]:
         if live_p is None:
             out.append(Item("policy", arn, "identity", CODE_ONLY, "in code, absent live"))
         elif src_p is None:
-            out.append(Item("policy", arn, "identity", LIVE_ONLY, "present live, absent in code"))
+            out.append(Item("policy", arn, "identity", LIVE_ONLY, "present live, absent in code",
+                            live_class=live_class(live_p.path, live_p.name, None)))
         else:
             status, why = compare_docs(src_p.doc, _live_doc(live_p.document))
             unknown = status == UNRESOLVED and not src_p.doc.unresolved

@@ -1489,6 +1489,7 @@ class EscalationResult:
     workloads_omitted: int = 0
     holder: Identity | None = None  # the identity whose own policy grants the entry; differs from `identity` across an assume chain
     settle: tuple[settle.Step, ...] = ()  # how to settle the trust that is only possible (settle.py); empty when the trust is proven
+    condition_keys: tuple[str, ...] = ()  # Condition keys of the statements that grant the entry (lower case), for the simulate line
 
 
 MAX_WORKLOADS_NAMED = 5  # rendering only: workloads named on one ACC001 finding; the rest is a count
@@ -1755,8 +1756,17 @@ def escalation_results(graph: "_Graph") -> list[EscalationResult]:
             touched = {ident.id, rid} | {h.node for h in hops}
             results.append(EscalationResult(ident, entry, hops, possible, gaps_touching(graph, touched),
                                             "; ".join(dict.fromkeys(reasons)) if possible else "", shown, omitted, ag.identities.get(rid),
-                                            _trust_steps(ag, edges) if possible else ()))
+                                            _trust_steps(ag, edges) if possible else (), _condition_keys(hit[1])))
     return results
+
+
+def _condition_keys(grants: Sequence[Grant]) -> tuple[str, ...]:
+    """The Condition keys the granting statements test: simulate-principal-policy needs a context value for each."""
+    keys: dict[str, None] = {}
+    for g in grants:
+        for variable, _op, _values in iam.normalized_conditions(g.statement):
+            keys[variable] = None
+    return tuple(keys)
 
 
 def _hops(ag: AccessGraph, ident: Identity, entry: EscalationEntry, rid: str, path: tuple[Edge, ...],

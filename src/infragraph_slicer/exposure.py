@@ -3458,6 +3458,8 @@ def _rule_acc001(graph: _Graph, meta: RuleMeta, out: list[Finding]) -> None:
             finding.access = {"gaps": list(res.gaps), "workloads": list(res.workloads), "workloads_omitted": res.workloads_omitted}
             if sim:
                 finding.access["simulate_cmd"] = [safe_inline(a, 300) for a in sim]
+                if res.condition_keys:
+                    finding.access["condition_keys"] = [safe_inline(k, 200) for k in res.condition_keys]
         out.append(finding)
 
 
