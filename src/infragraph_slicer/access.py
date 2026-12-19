@@ -870,8 +870,6 @@ _WEB_IDENTITY_ACTIONS = ("sts:AssumeRoleWithWebIdentity", "sts:AssumeRoleWithSAM
 # pass when the key is absent.
 _SUB_PINNING_OPERATOR_RE = re.compile(r"^(?:foranyvalue:)?string(?:equals|equalsignorecase|like)$", re.I)
 _GITHUB_OIDC_HOST = "token.actions.githubusercontent.com"
-_CONDITION_OPERATOR_RE = re.compile(
-    r"^(?:for(?:any|all)value:)?(?:string|arn|numeric|date|bool|binary|ipaddress|notipaddress|null)[a-z]*$", re.I)
 _OIDC_PROVIDER_ARN_RE = re.compile(r"oidc-provider/(.+)$")
 
 
@@ -892,7 +890,7 @@ class FederatedTrust:
 
 
 def _condition_entries(conditions: Any) -> list[tuple[str, str, list[str]]]:
-    """(operator, condition key, values) from either nesting of a trust-policy Condition block."""
+    """(operator, condition key, values) from a trust-policy Condition block, IAM's {operator: {key: values}}."""
     out: list[tuple[str, str, list[str]]] = []
     if not isinstance(conditions, dict):
         return out
@@ -900,14 +898,11 @@ def _condition_entries(conditions: Any) -> list[tuple[str, str, list[str]]]:
     def values_of(v: Any) -> list[str]:
         return [str(x) for x in (v if isinstance(v, list) else [v])]
 
-    for a, b in cast("dict[Any, Any]", conditions).items():
-        if not isinstance(b, dict):
+    for operator, inner in cast("dict[Any, Any]", conditions).items():
+        if not isinstance(inner, dict):
             continue
-        for c, d in cast("dict[Any, Any]", b).items():
-            if _CONDITION_OPERATOR_RE.match(str(a)):
-                out.append((str(a), str(c), values_of(d)))
-            else:
-                out.append((str(c), str(a), values_of(d)))
+        for key, value in cast("dict[Any, Any]", inner).items():
+            out.append((str(operator), str(key), values_of(value)))
     return out
 
 

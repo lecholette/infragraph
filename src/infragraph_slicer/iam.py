@@ -36,38 +36,6 @@ RESTRICTING_CONDITION_KEYS = frozenset(
 RESTRICTING_CONDITION_OPERATORS = frozenset(
     {"stringequals", "stringlike", "arnequals", "arnlike", "ipaddress"}
 )
-KNOWN_CONDITION_OPERATORS = frozenset(
-    {
-        "stringequals",
-        "stringnotequals",
-        "stringequalsignorecase",
-        "stringnotequalsignorecase",
-        "stringlike",
-        "stringnotlike",
-        "numericequals",
-        "numericnotequals",
-        "numericlessthan",
-        "numericlessthanequals",
-        "numericgreaterthan",
-        "numericgreaterthanequals",
-        "dateequals",
-        "datenotequals",
-        "datelessthan",
-        "datelessthanequals",
-        "dategreaterthan",
-        "dategreaterthanequals",
-        "boolequals",
-        "bool",
-        "binaryequals",
-        "null",
-        "ipaddress",
-        "notipaddress",
-        "arnequals",
-        "arnnotequals",
-        "arnlike",
-        "arnnotlike",
-    }
-)
 PUBLIC_CIDRS = frozenset({"0.0.0.0/0", "::/0"})
 WILDCARD_CHARS = frozenset({"*", "?"})
 JSONENCODE_PREFIX = "${jsonencode("
@@ -276,22 +244,13 @@ def _condition_values(value: Any) -> list[str]:
 
 
 def normalized_conditions(statement: Statement) -> list[tuple[str, str, list[str]]]:
-    """Return (variable, operator, values) for both stored condition forms."""
+    """Return (variable, operator, values) from IAM's {operator: {variable: values}}."""
     out: list[tuple[str, str, list[str]]] = []
-    for outer, inner in statement.conditions.items():
+    for operator, inner in statement.conditions.items():
         if not isinstance(inner, dict):
             continue
-        outer_str = str(outer)
-        if _base_operator(outer_str) in KNOWN_CONDITION_OPERATORS:
-            for variable, value in inner.items():
-                out.append(
-                    (str(variable).lower(), outer_str, _condition_values(value))
-                )
-        else:
-            for operator, value in inner.items():
-                out.append(
-                    (outer_str.lower(), str(operator), _condition_values(value))
-                )
+        for variable, value in inner.items():
+            out.append((str(variable).lower(), str(operator), _condition_values(value)))
     return out
 
 
@@ -345,13 +304,15 @@ def _document_principals(
 
 
 def _document_conditions(block: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
-    conditions: dict[str, Any] = {}
+    """IAM's {test: {variable: values}}, the shape a JSON policy carries. A repeated test + variable appends its
+    values, as the provider's IAMPolicyStatementConditionSet.MarshalJSON does."""
+    conditions: dict[str, dict[str, list[Any]]] = {}
     for cond in _as_dicts(block.get("condition")):
         variable = str(cond.get("variable", ""))
         if not variable:
             continue
         test = str(cond.get("test", ""))
-        conditions.setdefault(variable, {})[test] = _as_list(cond.get("values"))
+        conditions.setdefault(test, {}).setdefault(variable, []).extend(_as_list(cond.get("values")))
     return tuple(conditions.items())
 
 

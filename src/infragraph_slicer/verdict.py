@@ -396,16 +396,11 @@ _P5_ACCOUNT = re.compile(r"\d{12}")
 
 def _p5_entries(statement: iam.Statement) -> list[tuple[str, str, Any]]:
     entries: list[tuple[str, str, Any]] = []
-    for outer, inner in statement.conditions.items():
+    for operator, inner in statement.conditions.items():
         if not isinstance(inner, dict):
             continue
-        outer_text = str(outer)
-        if iam._base_operator(outer_text) in iam.KNOWN_CONDITION_OPERATORS:
-            for key, value in inner.items():
-                entries.append((outer_text, str(key), value))
-        else:
-            for operator, value in inner.items():
-                entries.append((str(operator), outer_text, value))
+        for key, value in inner.items():
+            entries.append((str(operator), str(key), value))
     return entries
 
 
