@@ -18,7 +18,6 @@ per node. `nearest` is the keyed version of `witness`: next-hop pointers to the 
 from __future__ import annotations
 
 import heapq
-from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Collection, Iterable, Mapping, Sequence, TypeVar
 
@@ -108,16 +107,21 @@ class Condensed:
                 for v in vs:
                     pred.setdefault(v, []).append(u)
             self._pred = pred
+        # Breadth-first one layer at a time, each layer in node order: u's next hop is the least-named node one step
+        # closer to a holder. Seeding from the holder set as iterated let PYTHONHASHSEED pick between equally near
+        # holders, which changed the path text and so the finding ids.
         nxt: dict[Node, Node] = {}
-        seen = {n for n, mask in self._local.items() if mask >> bit & 1}
-        queue = deque(seen)
-        while queue:
-            v = queue.popleft()
-            for u in self._pred.get(v, ()):
-                if u not in seen:
-                    seen.add(u)
-                    nxt[u] = v
-                    queue.append(u)
+        layer = sorted(n for n, mask in self._local.items() if mask >> bit & 1)
+        seen = set(layer)
+        while layer:
+            found: list[Node] = []
+            for v in layer:
+                for u in self._pred.get(v, ()):
+                    if u not in seen:
+                        seen.add(u)
+                        nxt[u] = v
+                        found.append(u)
+            layer = sorted(found)
         self._witness[bit] = nxt
         return nxt
 
