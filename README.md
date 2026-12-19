@@ -106,7 +106,7 @@ Each pinned commit is checked out once, as a sparse worktree under `~/infragraph
 | `query` | List nodes by kind, type, module, name, attribute or references |
 | `show` | One node: attributes with source file:line, refs, instances, module chain |
 | `map` | Repo overview: stacks, modules, counts |
-| `slice` | A token-budgeted slice of the graph around targets, for feeding an LLM (falls back to stubs when the budget is too small) |
+| `slice` | A token-budgeted slice of the graph around targets, for feeding an LLM (markdown by default; falls back to stubs when the budget is too small) |
 | `route` | Suggests which command answers a question |
 | `impact` | Blast radius of changing a resource or module |
 | `coverage` | Unresolved values and diagnostics by stack and root cause |
@@ -128,6 +128,10 @@ Every possible finding carries a `possible_reason` and every finding a stable `i
 The default markdown is compact: confirmed findings first with full evidence, then possible and mitigated findings collapsed by identity and granting statement, each group with its top reason and the read-only command that settles it. `--expand possible|mitigated|all` shows every member, and `--format jsonl` gives one finding per line for `grep` or `jq`. JSON always keeps every finding.
 
 Each finding is tagged `prod`, `nonprod` or `unknown`, inferred from paths like `aws/prod/<account>/` and from the stack that instantiates a shared module. `--prod` and `--nonprod` filter the markdown only and say how many findings they hid; `unknown` never counts as nonprod.
+
+JSON output is minified (add `--pretty` for people) and stores each rule's text and each unresolved-value gap once. `--confidence`, `--rule`, `--anchor` and `--limit` narrow the output, and every narrowed view says how many findings it left out, how many of those were unresolved, and the command that shows the rest. `--fail-on` always looks at every finding.
+
+ACC001/ACC002 settle commands include a read-only `aws iam simulate-principal-policy` line naming the role that holds the permission. Run it against your account to settle a possible finding with AWS's own evaluator, including your SCPs and permission boundaries.
 
 Rules cover public exposure, cross-account trust, wildcard grants, hardening (IMDSv2, encryption, logging, WAF log redaction of Authorization and Cookie headers) and access paths:
 
@@ -171,6 +175,10 @@ With an agent, a good loop is: ask infragraph, take the few resources it points 
 - AWS rules only. Other providers (Kubernetes, Vault, Grafana and so on) are parsed into the graph but have no security rules.
 - Permission boundaries, SCPs and session policies aren't subtracted from reach, so access findings can be overstated.
 - `terragrunt.stack.hcl` isn't supported yet.
+
+## Checked against AWS's own policy evaluator
+
+`scripts/emulator_smoke.sh` builds the official [AWS Emulator](https://github.com/aws/aws-emulator) (latest LTS, telemetry off) in Docker, loads the IAM policies infragraph parsed from the replay corpus, and asks the emulator's `simulate-principal-policy` and Access Analyzer `check-access-not-granted` whether each ACC001/ACC002 verdict holds. It also checks the other direction: identities infragraph reports no escalation for must be denied. It exits nonzero on any disagreement, when nothing was compared, or when it couldn't clean up its containers. It never touches a real AWS account. See [docs/emulator.md](docs/emulator.md).
 
 ## Development
 
