@@ -173,9 +173,10 @@ def test_gap_cmds_refuses_hostile_inline_values():
         assert all(bad not in c for c in got)
 
 
-def test_arn_unresolved_settles_with_state_show_of_the_resource_address():
+def test_arn_unresolved_has_no_command_it_reads_trusted_state():
+    """terraform state show would run the scanned stack's backend and providers: the gap says what to read instead."""
     rec = access._record(None, access.Gap("aws_iam_role.x", "attachment principal not resolved", "m.tf", 3, Q.ARN_UNRESOLVED), True)  # pyright: ignore[reportArgumentType,reportPrivateUsage]
-    assert rec.settle_cmd == ("terraform", "state", "show", "aws_iam_role.x")
+    assert rec.settle_cmd is None and "state or plan JSON you trust" in rec.evidence_needed
 
 
 def test_arn_unresolved_refuses_an_address_that_is_not_plain():

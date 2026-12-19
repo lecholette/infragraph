@@ -72,12 +72,13 @@ def test_every_vocabulary_phrase_gets_a_step_not_the_fallback():
 
 
 def test_templates_per_kind():
+    # values that live in a stack's state are inputs, never a terraform command (test_settle_no_repo_tooling.py)
     s = _settled("module.m.out is unresolved (module output not resolved)")
-    assert s[0].cmd == ("terraform", "state", "list", "module.m")
+    assert s[0].kind == settle.INPUT and not s[0].cmd and "module.m" in s[0].text
     s = _settled("aws_s3_bucket.b.arn is known after apply")
-    assert s[0].cmd == ("terraform", "state", "show", "aws_s3_bucket.b")
+    assert s[0].kind == settle.INPUT and not s[0].cmd and "read aws_s3_bucket.b " in s[0].text
     s = _settled("data.aws_iam_role.r is a data source (read at plan time)")
-    assert s[0].cmd == ("terraform", "state", "show", "data.aws_iam_role.r")
+    assert s[0].kind == settle.INPUT and "read data.aws_iam_role.r " in s[0].text
     s = _settled("data.aws_caller_identity.current.account_id is unresolved (account not decided)")
     assert s[0].cmd == settle.GET_CALLER
     s = _settled("prefix list pl-12345678 is not resolved in this stack")
@@ -135,7 +136,7 @@ def test_group_line_prefers_a_command_over_none_and_never_blank():
     none = _mk("var.x has no value (no default; no caller or input passes it)")
     for f in (cmd, none):
         settle.complete(f)
-    assert "terraform state show aws_s3_bucket.b" in settle.group_line([none, cmd])
+    assert "read aws_s3_bucket.b from a state or plan JSON you trust" in settle.group_line([none, cmd])
     line = settle.group_line([none])
     assert line.startswith("settle: " + settle.NO_PREFIX)
     assert settle.group_line([Finding("EXP001", "high", "t", "a", [], "r")]) == ""
@@ -208,7 +209,7 @@ def test_corpus_every_possible_group_has_a_settle_line():
 
 def test_a_way_to_settle_is_listed_before_a_statement_that_there_is_none():
     steps = _settled("service principal without aws:SourceArn/aws:SourceAccount scoping; aws_s3_bucket.b.arn is known after apply")
-    assert [s.kind for s in steps] == [settle.COMMAND, settle.NONE]
+    assert [s.kind for s in steps] == [settle.INPUT, settle.NONE]
 
 
 SIM = ("aws", "iam", "simulate-principal-policy", "--policy-source-arn", "arn:aws:iam::111122223333:role/r",

@@ -2472,9 +2472,6 @@ _TEMPLATES: dict[GapQuestion, dict[str, tuple[tuple[str, ...], re.Pattern[str], 
         "instance_profile": (("aws", "iam", "get-instance-profile", "--instance-profile-name"), _NAME_RE, ()),
         "ecs_task": (("aws", "ecs", "describe-task-definition", "--task-definition"), _FUNCTION_RE, ("--query", "taskDefinition.taskRoleArn")),
     },
-    GapQuestion.ARN_UNRESOLVED: {  # the value is the address of the resource whose principal or reference did not resolve
-        "": (("terraform", "state", "show"), settle._ADDR_RE, ()),  # pyright: ignore[reportPrivateUsage]
-    },
     GapQuestion.RESOURCE_POLICY_UNRESOLVED: {
         "bucket": (("aws", "s3api", "get-bucket-policy", "--bucket"), _BUCKET_RE, ()),
         "key": (("aws", "kms", "get-key-policy", "--key-id"), _KEY_ID_RE, ("--policy-name", "default")),
@@ -2495,7 +2492,8 @@ _FIXED_COMMAND: dict[GapQuestion, tuple[str, ...]] = {
 }
 
 _NO_COMMAND = {
-    GapQuestion.ARN_UNRESOLVED: "no AWS call settles this; read the address's applied state (terraform state show <address>) or the referenced module's outputs, or pin the literal ARN in the code",
+    # no command: reading applied state means running terraform in the scanned stack, which runs the repo's code
+    GapQuestion.ARN_UNRESOLVED: "no AWS call settles this; read the address's applied value " + settle.TRUSTED_STATE + ", or pin the literal ARN in the code",
 }
 
 

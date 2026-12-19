@@ -408,13 +408,13 @@ def test_reserved_and_service_linked_live_only_roles_are_classed_and_do_not_driv
     rc, p = classed(tmp_path, tree, capsys,
                     _reserved(SSO),
                     _reserved("ByNameOnly", "/aws-reserved/sso.amazonaws.com/us-west-2/"),
-                    _with_path(role(SLR, attached=()), "/aws-service-role/support.amazonaws.com/"),
-                    _sso_by_name("AWSReservedSSO_Other_1"))
-    assert p["live_only_classes"] == {"aws-reserved": 3, "service-linked": 1, "not-in-code": 0}
+                    _with_path(role(SLR, attached=()), "/aws-service-role/support.amazonaws.com/"))
+    assert p["live_only_classes"] == {"aws-reserved": 2, "service-linked": 1, "not-in-code": 0}
     by = {i["name"]: i.get("class") for i in p["items"] if i["facet"] == "identity" and i["status"] == "live-only"}
-    assert by == {SSO: "aws-reserved", "ByNameOnly": "aws-reserved", SLR: "service-linked", "AWSReservedSSO_Other_1": "aws-reserved"}
+    assert by == {SSO: "aws-reserved", "ByNameOnly": "aws-reserved", SLR: "service-linked"}
     assert rc == 0 and p["exit"] == 0 and p["needs_a_look"] == []
-    assert p["summary"]["role"]["live_only"] == 4  # nothing hidden: JSON keeps every identity
+    assert p["summary"]["role"]["live_only"] == 3  # nothing hidden: JSON keeps every identity
+    # the AWSReservedSSO_ name with the SAML trust but outside the Identity Center path is not exempt (test_drift_live_class.py)
 
 
 def test_not_in_code_live_only_still_exits_1_and_escalation_leads_the_look_list(tmp_path, tree, capsys):

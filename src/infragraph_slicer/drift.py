@@ -21,7 +21,8 @@ KINDS = ("role", "user", "group", "policy")
 # live-only identities, by what they are: AWS creates the first two, so they are listed apart and do not by themselves drive exit 1
 AWS_RESERVED, SERVICE_LINKED, NOT_IN_CODE = "aws-reserved", "service-linked", "not-in-code"
 LIVE_CLASSES = (AWS_RESERVED, SERVICE_LINKED, NOT_IN_CODE)
-_SSO_SAML = re.compile(r"^arn:aws[a-z-]*:iam::\d{12}:saml-provider/AWSSSO_[0-9a-f]+_DO_NOT_DELETE$")
+_SSO_SAML = re.compile(r"arn:aws[a-z-]*:iam::(\d{12}):saml-provider/AWSSSO_[0-9a-f]+_DO_NOT_DELETE")
+SERVICE_ROLE_PATH, SSO_PATH = "/aws-service-role/", "/aws-reserved/sso.amazonaws.com/"
 CONTROL_RULES = ("ACC001", "ACC002")
 _ARN_TAIL = re.compile(r"^arn:[^:]*:iam::")
 _UNRESOLVED_FLAGS = (
@@ -322,26 +323,44 @@ def source_view(graph: _Graph, account: str) -> SourceView:
 
 # ---- comparison ----
 
-def _trust_kinds(trust: LivePolicyDoc | None) -> list[tuple[str, str]] | None:
-    """Every (kind, value) principal the role's trust names; None when the trust was not read or names nothing."""
+def _allow_principals(trust: LivePolicyDoc | None) -> list[tuple[str, str]] | None:
+    """Every (kind, value) principal the trust's Allow statements name. None when the trust was not read, when any
+    statement is not read exactly (NotPrincipal, unknown principals, an effect other than Allow or Deny), when an Allow
+    names no principal or a non-string one, or when nothing is allowed. Deny statements only narrow, so they never decide."""
     if trust is None or not trust.parsed or not trust.statements:
         return None
-    found = [pair for st in trust.statements for pair in st.principals]
+    found: list[tuple[str, str]] = []
+    for st in trust.statements:
+        if (st.not_principals or st.not_principals_unknown or st.principals_unknown or st.effect_unknown
+                or st.effect not in ("Allow", "Deny")):
+            return None
+        if st.effect != "Allow":
+            continue
+        if not st.principals or not all(isinstance(kind, str) and isinstance(value, str) for kind, value in st.principals):  # pyright: ignore[reportUnnecessaryIsInstance]
+            return None
+        found.extend(st.principals)
     return found or None
 
 
-def live_class(path: str, name: str, trust: LivePolicyDoc | None) -> str:
+def _own_sso_provider(value: str, account: str) -> bool:
+    match = _SSO_SAML.fullmatch(value)
+    return match is not None and match.group(1) == account
+
+
+def live_class(kind: str, path: str, trust: LivePolicyDoc | None, account: str) -> str:
     """What a live-only identity is. A path or a name is free for anyone to pick, so neither moves an identity out of
-    the exit code alone: a service-linked role must trust only service principals, an Identity Center role only the
-    Identity Center SAML provider. Anything else (a foreign account, a mix, an unread trust, a user, a policy) is
-    not-in-code."""
-    principals = _trust_kinds(trust)
+    the exit code alone. Only a role can be AWS-made: service-linked needs the service-role path and only service
+    principals; aws-reserved needs the Identity Center path and only the Identity Center SAML provider of `account`
+    (the snapshot's). Anything else (a user, group or policy, a foreign account, a mix, an unread or inexact trust)
+    is not-in-code."""
+    if kind != "role":
+        return NOT_IN_CODE
+    principals = _allow_principals(trust)
     if principals is None:
         return NOT_IN_CODE
-    if path.startswith("/aws-service-role/") and all(kind == "Service" for kind, _ in principals):
+    if path.startswith(SERVICE_ROLE_PATH) and all(pk == "Service" for pk, _ in principals):
         return SERVICE_LINKED
-    if (path.startswith("/aws-reserved/") or name.startswith("AWSReservedSSO_")) and all(
-            kind == "Federated" and _SSO_SAML.fullmatch(value) for kind, value in principals):
+    if path.startswith(SSO_PATH) and all(pk == "Federated" and _own_sso_provider(value, account) for pk, value in principals):
         return AWS_RESERVED
     return NOT_IN_CODE
 
@@ -506,7 +525,7 @@ def compare(view: SourceView, snapshot: LiveSnapshot) -> list[Item]:
         elif src is None:
             note = f" ({len(view.unplaced)} source identity(ies) could not be placed in an account)" if view.unplaced else ""
             out.append(Item(kind, name, "identity", LIVE_ONLY, "present live, absent in code" + note,
-                            live_class=live_class(live.path, live.name, live.trust)))
+                            live_class=live_class(kind, live.path, live.trust, snapshot.account)))
         else:
             facets = _compare_identity(src, live)
             out.append(Item(kind, name, "identity", _rollup(facets)))
@@ -518,7 +537,7 @@ def compare(view: SourceView, snapshot: LiveSnapshot) -> list[Item]:
             out.append(Item("policy", arn, "identity", CODE_ONLY, "in code, absent live"))
         elif src_p is None:
             out.append(Item("policy", arn, "identity", LIVE_ONLY, "present live, absent in code",
-                            live_class=live_class(live_p.path, live_p.name, None)))
+                            live_class=live_class("policy", live_p.path, None, snapshot.account)))
         else:
             status, why = compare_docs(src_p.doc, _live_doc(live_p.document))
             unknown = status == UNRESOLVED and not src_p.doc.unresolved

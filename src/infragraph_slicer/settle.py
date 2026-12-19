@@ -1,8 +1,12 @@
 """Settle paths: for every possible finding, what would settle it.
 
 A possible finding says WHAT is unresolved (unresolved.py). This module says what to do about it, one of:
-  command  a read-only argv built from a fixed template; every substituted value full-matches an anchored pattern
-  input    a fixed instruction that supplies a value to this tool (a sync flag) and needs no AWS call
+  command  a read-only argv built from a fixed template; every substituted value full-matches an anchored pattern.
+           Only read-only AWS CLI calls, the fixed kubectl listing and this tool's own commands: never terraform, tofu or
+           terragrunt, which load the scanned stack's backend and providers (terragrunt also runs its hooks) and so run
+           the repo's code
+  input    a fixed instruction that supplies a value to this tool (a sync flag) and needs no AWS call; a value that lives
+           in a stack's state is read from a state or plan JSON the user trusts and passed to sync
   none     "no read-only command settles this: <why>", said out loud, never left blank
 
 Steps come from two places: structured evidence the access layer already holds (the role whose trust is unproven, the
@@ -27,7 +31,7 @@ MAX_STEPS = 4
 FALLBACK_ON = "this finding"  # a none step on this subject means no phrase of the reason was recognised: counted, never silent
 
 _NAME_RE = re.compile(r"[\w+=,.@-]{1,64}", re.ASCII)
-_IDX = r"(?:\[(?:\d+|\"[\w.\- /]{0,64}\")\])?"
+_IDX = r"(?:\[(?:\d+|\"[\w.-]{0,64}\")\])?"  # [0] or ["key"]: no space, no unquoted key, no half bracket
 _ADDR_RE = re.compile(
     rf"(?:module\.[\w-]{{1,64}}{_IDX}\.){{0,4}}(?:data\.)?[a-z][a-z0-9_]{{0,80}}\.[\w-]{{1,64}}{_IDX}", re.ASCII)
 _MODULE_RE = re.compile(rf"(?:module\.[\w-]{{1,64}}{_IDX}\.){{0,3}}module\.[\w-]{{1,64}}{_IDX}", re.ASCII)
@@ -80,11 +84,16 @@ def trust_step(role_name: str | None, role_id: str) -> Step:
     return none(on, f"the name of {role_id} is not a literal in the code (known only after apply); read it from the plan or state first")
 
 
+TRUSTED_STATE = ("from a state or plan JSON you trust (for example `terraform show -json` output you produced from a trusted "
+                 "checkout; this tool never runs terraform or terragrunt in the scanned stack) and pass it with sync --state "
+                 "(or --plan)")
+
+
 def state_step(on: str, address: str) -> Step:
-    """terraform state show <address>: what the stack applied (read-only; needs the stack's backend)."""
+    """What the stack applied at <address>: an input read from state the user trusts, never a command run in the stack."""
     if not address.startswith("-") and _ADDR_RE.fullmatch(address):
-        return command(on, ("terraform", "state", "show", address), "run in the stack that applied it")
-    return none(on, f"{safe_inline(address, 80)} is not a plain resource address, so no command is built from it")
+        return Step(INPUT, on, text=f"read {address} {TRUSTED_STATE}")
+    return none(on, f"{safe_inline(address, 80)} is not a plain resource address, so nothing is read for it")
 
 
 def link_step(workload_id: str) -> Step:
@@ -190,19 +199,19 @@ def _step_for(label: str, ref: str, finding: Any) -> Step | None:
                                      f"the input line and the include file:line to fix")
     if label == "tg-dependency":
         return Step(INPUT, ref, text=f"{ref} comes from a Terragrunt dependency output: sync the dependency stack, or read the output "
-                                     f"from its existing state with `terraform output -json NAME` in that stack's directory")
+                                     f"value {TRUSTED_STATE}")
     if label == "var":
         return none(ref, f"{ref} has no default and nothing in the code passes it; its value is set outside the code (tfvars, "
-                         f"workspace, CI). Supply it by syncing a plan (`terraform show -json <plan>` into sync --plan)")
+                         f"workspace, CI). Supply it by syncing a plan JSON you trust (sync --plan)")
     if label == "module":
         head, _, _out = ref.rpartition(".")
         module = head if head and _MODULE_RE.fullmatch(head) else ref
         if _MODULE_RE.fullmatch(module):
-            # a child module's output is not a root output, so no command prints it: this lists what the module applied
-            return command(ref, ("terraform", "state", "list", module),
-                           f"run in the stack that calls {module}; it lists what the module applied, the output's value is the expression "
-                           f"in the module's source")
-        return none(ref, f"{ref} is not a plain module reference, so no command is built from it")
+            # a child module's output is not a root output: read what the module applied; the output's value is the expression
+            # in the module's source
+            return Step(INPUT, ref, text=f"read the resources of {module} {TRUSTED_STATE}; the output's value is the expression in "
+                                         f"the module's source")
+        return none(ref, f"{ref} is not a plain module reference, so nothing is read for it")
     if label == "data":
         parts = ref.split(".")
         addr = ".".join(parts[:3])

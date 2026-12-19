@@ -44,11 +44,14 @@ is `unresolved`, never `holds`.
 
 A live account holds many identities no source defines. Each `live-only` identity is classed:
 
-- `aws-reserved`: an Identity Center role (path `/aws-reserved/` or an `AWSReservedSSO_*` name) whose trust names only the
-  Identity Center SAML provider (`saml-provider/AWSSSO_..._DO_NOT_DELETE`).
-- `service-linked`: path `/aws-service-role/` and a trust that names only service principals.
-  A path or a name is free for anyone to pick, so neither classes an identity alone: a role with that path and a foreign
-  account, a mixed trust, an unread trust, or any user or policy is `not-in-code`.
+- `aws-reserved`: a role under `/aws-reserved/sso.amazonaws.com/` whose trust's Allow statements name only the Identity
+  Center SAML provider of the snapshot's own account (`saml-provider/AWSSSO_..._DO_NOT_DELETE`). An `AWSReservedSSO_*`
+  name alone counts for nothing.
+- `service-linked`: a role under `/aws-service-role/` whose trust's Allow statements name only service principals.
+  Only a role can take either class, and only Allow statements decide it (a Deny only narrows). A path or a name is free
+  for anyone to pick, so neither classes an identity alone: a foreign account or provider, a mixed trust, an unread trust,
+  a statement with NotPrincipal, unknown principals or an effect other than Allow/Deny, an Allow with no principal, or any
+  user, group or policy is `not-in-code`.
 - `not-in-code`: everything else.
 
 The JSON carries `live_only_classes` (counts) and a `class` key on each live-only identity item; nothing is dropped.
