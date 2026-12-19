@@ -28,6 +28,7 @@ MAX_CHOICES = 64
 @dataclass(frozen=True)
 class AccountIdHole:
     source: str
+    inferred: str = ""  # account the stack's path convention names; shown, never used to decide anything
 
 
 @dataclass(frozen=True)
@@ -452,6 +453,11 @@ class ValueResolver:
         self._memo_off = 0
         self._truncation_cache: dict[str, str] = {}
         self._stack_possible: Any = None
+        # module path -> (account, inferred, path prefix) of the stack it lives in, when one is established; set by the
+        # graph that can read provider blocks. A decided account resolves caller_identity / get_aws_account_id();
+        # an inferred (path-only) one never does.
+        self.stack_account: Callable[[str], tuple[str, bool, str] | None] | None = None
+        self._binding = False
 
     def resolve(self, node: NodeRecord, value: Any, env: dict[str, Any] | None = None) -> Resolution:
         """Fully-known values only: anything holding an unknown leaf is UNRESOLVED."""
@@ -868,7 +874,11 @@ class ValueResolver:
             bound = target.attrs.get("account_id")
             if isinstance(bound, str) and re.fullmatch(r"\d{12}", bound):
                 return resolved(bound)
-        return resolved(AccountIdHole(f"data.aws_caller_identity.{data_name}.account_id"))
+        source = f"data.aws_caller_identity.{data_name}.account_id"
+        bound = self._bound_account(node.module_path)
+        if bound is not None and not bound[1]:
+            return resolved(bound[0])
+        return resolved(AccountIdHole(source, bound[0] if bound is not None else ""))
 
     def _eval_module_output(self, node: NodeRecord, steps: list[tuple[str, str]], env: dict[str, Any], depth: int) -> Resolution:
         if len(steps) < 2 or steps[0][0] != "attr": return failed("unknown value")
@@ -1032,7 +1042,21 @@ class ValueResolver:
         result = self._with_type_defaults(target, raw, depth)
         if result.unresolved:
             self._note_first(*_var_failure(name, result.reason))
+            if "get_aws_account_id" in result.reason:
+                bound = self._bound_account(target.module_path)
+                if bound is not None and not bound[1]:
+                    return resolved(bound[0])
         return result
+
+    def _bound_account(self, module_path: str) -> tuple[str, bool, str] | None:
+        """(account, inferred, path prefix) of the stack `module_path` lives in; None when none or while it is being decided."""
+        if self.stack_account is None or self._binding:
+            return None
+        self._binding = True
+        try:
+            return self.stack_account(module_path)
+        finally:
+            self._binding = False
 
     def _without_null(self, target: NodeRecord, result: Resolution, depth: int) -> Resolution:
         """A `nullable = false` variable takes its default when the caller passes null."""

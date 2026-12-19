@@ -422,6 +422,8 @@ class ProviderFacts:
     region: str | None = None  # literal region when known
     region_set: bool = False  # a region is configured (literal or not)
     instance: tuple[str, str] | None = None  # (module path, alias) of the provider block in force; None when not determinable
+    inferred_account: str | None = None  # account the stack's path convention names; never fills `account`, never clears a finding
+    inferred_path: str = ""  # the path prefix that names it
 
     @property
     def partition(self) -> tuple[str | None, bool]:
@@ -458,6 +460,8 @@ def _provider_of(graph: "_Graph", scope: str, alias: str | None) -> ProviderFact
         return facts
     fact = found[1]
     value = fact.get("value")
+    if fact.get("inferred"):  # path convention only: shown and used for settle, but the account stays undecided here
+        return replace(facts, inferred_account=value, inferred_path=str(fact.get("path", "")))
     if isinstance(value, str) and _ACCOUNT_RE.match(value):
         return replace(facts, account=value, instance=facts.instance or (scope, ""))
     if "via" in fact:  # configured but conflicting / unresolved: not the parent's or --account-id's to fill in
@@ -1245,15 +1249,15 @@ def build_access_graph(graph: "_Graph") -> AccessGraph:
 def _stack_account_gaps(graph: "_Graph", ag: AccessGraph) -> None:
     """An identity in a Terragrunt stack whose account is still unknown after the stack's provider was read: say why,
     so "may assume into another account" is a named unknown and not a silent one."""
-    from . import coverage
+    from . import coverage, deploy
 
     for ident in ag.identities.values():
         if ident.account is not None:
             continue
         found = coverage.stack_account_of(graph, ident.node.module_path)
-        if found is None or "value" in found[1]:
+        if found is None or ("value" in found[1] and not found[1].get("inferred")):
             continue
-        why = safe_inline(str(found[1].get("unresolved", "not decided")), 160)
+        why = safe_inline(deploy.inferred_text(found[1]) if found[1].get("inferred") else str(found[1].get("unresolved", "not decided")), 160)
         ag.gaps.append(Gap(ident.id, f"account of its stack is not established ({why}); cross-account cannot be confirmed or ruled out",
                            ident.node.file, ident.node.start_line, GapQuestion.ACCOUNT_UNRESOLVED, quiet=True))
 

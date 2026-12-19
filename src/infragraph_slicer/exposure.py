@@ -573,7 +573,17 @@ class _Graph:
         self._attachment_basis: list[NodeRecord] | None = None
         self._apply_plan_data(conn)
         self.resolver = values.ValueResolver(self.by_id, _load_root_tfvars(conn))
+        self.resolver.stack_account = self._stack_account
         self._prune_zero_instances()
+
+    def _stack_account(self, module_path: str) -> tuple[str, bool, str] | None:
+        from . import coverage
+
+        found = coverage.stack_account_of(self, module_path)
+        value = found[1].get("value") if found else None
+        if found is None or not isinstance(value, str):
+            return None
+        return value, bool(found[1].get("inferred")), str(found[1].get("path", ""))
 
     def _prune_zero_instances(self) -> None:
         kept = [n for n in self.nodes if not (
@@ -2160,8 +2170,10 @@ def _principal_account(principal_id: str) -> str | None:
 
 def _foreign_principals(
     graph: _Graph, statement: iam.Statement, role: NodeRecord
-) -> tuple[list[str], bool, bool]:
-    """(foreign principals, possible, ownership established). Our accounts are --account-id plus the role's own
+) -> tuple[list[str], bool, bool, str, bool]:
+    """(foreign principals, possible, ownership established, inferred path, inferred hit). `inferred path` is non-empty
+    when the stack's account comes only from its path; a principal in that account (`inferred hit`) is then not cleared
+    as ours (a convention never decides ownership) and the finding is possible, naming the path. Our accounts are --account-id plus the role's own
     account from the access graph's provider facts (the stack account in Terragrunt); with neither, who is foreign
     cannot be told, and the finding says so instead of calling the account foreign."""
     from . import access
@@ -2169,9 +2181,11 @@ def _foreign_principals(
     foreign: list[str] = []
     possible = False
     own = set(graph.accounts)
-    role_account = access._provider_facts(graph, role).account  # pyright: ignore[reportPrivateUsage]
-    if role_account:
-        own.add(role_account)
+    facts = access._provider_facts(graph, role)  # pyright: ignore[reportPrivateUsage]
+    if facts.account:
+        own.add(facts.account)
+    note = facts.inferred_path if facts.inferred_account and not facts.account else ""
+    hit = False
     for ptype, pid in statement.principals:
         if ptype not in ("AWS", "*"):
             continue
@@ -2180,10 +2194,11 @@ def _foreign_principals(
             continue
         if account not in own:
             foreign.append(pid)
+            hit = hit or bool(note and account == facts.inferred_account)
     for account_arn in statement.account_arns:
         foreign.append(account_arn.display())
         possible = True
-    return foreign, possible, bool(own)
+    return foreign, possible or hit, bool(own), note, hit
 
 
 def _action_pattern_matches(pattern: str, target: str) -> bool:
@@ -2255,7 +2270,7 @@ def _emit_exp003(
     allows, allows_possible = _trust_allows_assume(statement)
     if not allows or _has_concrete_trust_condition(statement):
         return
-    foreign, foreign_possible, owned = _foreign_principals(graph, statement, role)
+    foreign, foreign_possible, owned, inferred, inferred_hit = _foreign_principals(graph, statement, role)
     if not foreign:
         return
     path = [
@@ -2276,11 +2291,12 @@ def _emit_exp003(
     out.append(
         _finding(
             meta, anchor, path, possible=possible,
-            reason=_first_reason(
+            reason=(_first_reason(
                 statement,
-                "the trusted principal's account id is unresolved" if foreign_possible else "",
+                (f"the principal's account equals the account inferred from path {inferred}; a path convention never decides ownership"
+                 if inferred_hit else "the trusted principal's account id is unresolved") if foreign_possible else "",
                 "sts:AssumeRole is matched only through an unresolved or wildcard action" if allows_possible else "",
-            ) if possible else "",
+            ) + (f"; account inferred from path {inferred} (a path convention never decides ownership)" if inferred and foreign_possible and not inferred_hit else "")) if possible else "",
         )
     )
 
@@ -3628,6 +3644,7 @@ def evaluate(
     omitted: dict[str, int] = {}
     findings = _filter_min_severity(findings, min_severity)
     findings = _annotate_sources(graph, findings)
+    _annotate_inferred_account(graph, findings)
     for finding in findings:
         finding.module_src = _module_src(graph, finding)
         settle_mod.complete(finding)
@@ -3652,6 +3669,22 @@ def evaluate(
         policy_diagnostics=graph.policy_diagnostics,
         omitted=omitted,
     )
+
+
+_ACCOUNT_REASON = re.compile(r"account|get_aws_account_id|caller_identity", re.I)
+
+
+def _annotate_inferred_account(graph: _Graph, findings: list[Finding]) -> None:
+    """A possible finding about an account that is unresolved, in a stack whose account is known only from its path,
+    names that path: the convention is shown, but it never decides the account."""
+    for finding in findings:
+        if finding.confidence != "possible" or "account inferred from path" in finding.possible_reason:
+            continue
+        if not _ACCOUNT_REASON.search(finding.possible_reason):
+            continue
+        bound = graph._stack_account(finding.anchor)  # pyright: ignore[reportPrivateUsage]
+        if bound is not None and bound[1]:
+            finding.possible_reason += f"; account inferred from path {bound[2]} (a path convention never decides the account)"
 
 
 def _finding_group_key(finding: Finding) -> tuple[Any, ...]:

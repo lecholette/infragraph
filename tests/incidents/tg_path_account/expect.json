@@ -1,0 +1,16 @@
+{
+ "findings": [
+  {
+   "rule": "EXP003",
+   "anchor": "module.stack_live__aws__prod__111111111111__us_east_1__app.aws_iam_role.same",
+   "confidence": "possible",
+   "present": true
+  },
+  {
+   "rule": "EXP003",
+   "anchor": "module.stack_live__aws__prod__111111111111__us_east_1__app.aws_iam_role.caller",
+   "confidence": "possible",
+   "present": true
+  }
+ ]
+}

@@ -103,6 +103,7 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("module", re.compile(rf"{_REF} is unresolved \(module output not resolved\)")),
     ("data", re.compile(rf"{_REF} is a data source \(read at plan time\)")),
     ("account", re.compile(rf"{_REF} is unresolved \(account not decided\)")),
+    ("inferred-account", re.compile(r"account inferred from path (?P<ref>[\w./-]{1,200})")),
     ("after-apply", re.compile(rf"{_REF} is known after apply")),
     ("function", re.compile(r"function (?P<ref>[\w-]+\(\.\.\.\)|call) cannot be evaluated here")),
     ("iteration", re.compile(rf"{_REF} depends on a for_each or count that does not resolve")),
@@ -127,6 +128,12 @@ def _step_for(label: str, ref: str, finding: Any) -> Step | None:
     if label == "tg-get-env":
         return Step(INPUT, ref, text=f"{ref} comes from get_env(...): re-run sync with --tg-env NAME=VALUE (NAME is in the stack's get_env call; "
                                      f"`show` on the stack's var prints the input line)")
+    if label == "inferred-account":
+        found = re.search(r"(?:^|/)(\d{12})(?:/|$)", ref)
+        if found is None:
+            return none("account of the stack", f"no 12-digit account in {safe_inline(ref, 80)}")
+        return command("account of the stack", GET_CALLER, f"run with the stack's credentials; the path names {found.group(1)}, "
+                       "and only allowed_account_ids or assume_role on the provider decides it")
     if label == "tg-account-id":
         return Step(INPUT, ref, text=f"{ref} comes from get_aws_account_id(), read at run time: pass the account with --tg-env or set "
                                      f"allowed_account_ids on the stack's aws provider")
